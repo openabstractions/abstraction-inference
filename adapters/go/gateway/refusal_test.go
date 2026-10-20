@@ -210,7 +210,8 @@ func nativeErrorRoute(t *testing.T, leaf *nativeErrorLeaf, principal identity.Us
 					t.Error(err)
 					return
 				}
-				if err := call.Reply(reply); err != nil {
+				// The test's end cancels a reply its caller has already read.
+				if err := call.Reply(reply); err != nil && t.Context().Err() == nil {
 					t.Error(err)
 				}
 			}()

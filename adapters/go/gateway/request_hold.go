@@ -125,7 +125,7 @@ func (w *Window) refuseSize(rw http.ResponseWriter, r *http.Request, limit int64
 	switch {
 	case errors.Is(err, listen.ErrRequestBusy):
 		answer = refusal{status: http.StatusServiceUnavailable, code: "busy", retryAfter: busyRetry,
-			message: "busy:request_bytes: too many large requests are open; send this one again"}
+			message: "busy:request_bytes: the receiver did not take this request now; send it again"}
 	case errors.Is(err, os.ErrDeadlineExceeded):
 		rw.Header().Set("Connection", "close")
 		write(rw, http.StatusRequestTimeout, "timeout", fmt.Sprintf("the request body stopped arriving: under %d MiB came within %v", listen.DefaultMaxFrame>>20, w.bodyPace))

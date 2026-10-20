@@ -893,7 +893,7 @@ func (c *chatRead) refuseBody(err error) {
 	switch {
 	case errors.Is(err, listen.ErrRequestBusy):
 		c.rw.Header().Set("Retry-After", retryAfterHeader(busyRetry))
-		c.answer(http.StatusServiceUnavailable, "busy", "busy:request_bytes: too many large requests are open; send this one again")
+		c.answer(http.StatusServiceUnavailable, "busy", "busy:request_bytes: the receiver did not take this request now; send it again")
 	case errors.Is(err, listen.ErrFrameTooLarge), errors.Is(err, jsonstream.ErrTooLarge):
 		c.writeRefusal(chatOverflow)
 	case errors.Is(err, os.ErrDeadlineExceeded):
