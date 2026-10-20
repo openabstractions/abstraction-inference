@@ -38,6 +38,9 @@ const (
 	FeatureTools       = "abstraction.inference/tools@1"
 	FeatureJSONSchema  = "abstraction.inference/json-schema@1"
 	FeatureVision      = "abstraction.inference/vision@1"
+	// SleepInterruptedReason ends a call that the computer's sleep
+	// interrupted. The outcome is unavailable; the caller may repeat it.
+	SleepInterruptedReason = "sleep:interrupted"
 )
 
 // ResourceHost is the rights resource of complete for one host.
@@ -490,6 +493,14 @@ type Config struct {
 	SurveyAge time.Duration
 	// Now is the clock; nil uses time.Now.
 	Now func() time.Time
+	// Wake holds the machine awake for a running operation in subject's name.
+	// The returned function ends the hold; it is nil when nothing is held. A
+	// nil Wake holds nothing awake; an error is reported and never fails the call.
+	Wake func(ctx context.Context, subject Subject, why string) (func(), error)
+	// Resume, when non-nil, delivers one value each time the computer resumes
+	// from sleep. Hosted operations running then end unavailable with
+	// SleepInterruptedReason; an operation on this machine goes on.
+	Resume <-chan struct{}
 	// SingleSend makes hosted requests use the provider's own HTTP/1.1
 	// client, with a new connection for each request. HTTP must be nil.
 	// This client is independent of changes to http.DefaultTransport.
@@ -632,7 +643,34 @@ func New(cfg Config) (*Provider, error) {
 		}
 	}
 	go p.watch()
+	if cfg.Resume != nil {
+		p.runs.Add(1)
+		go func() {
+			defer p.runs.Done()
+			for {
+				select {
+				case <-cfg.Resume:
+					p.interruptSleep()
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
 	return p, nil
+}
+
+// interruptSleep tells every running operation that the computer resumed.
+func (p *Provider) interruptSleep() {
+	p.mu.Lock()
+	ops := make([]*operation, 0, len(p.ops))
+	for _, op := range p.ops {
+		ops = append(ops, op)
+	}
+	p.mu.Unlock()
+	for _, op := range ops {
+		op.interruptSleep()
+	}
 }
 
 // validateEngineHosts refuses an image, transcription or speech engine set

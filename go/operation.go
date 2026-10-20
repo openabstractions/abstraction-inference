@@ -3,6 +3,7 @@ package inference
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -79,6 +80,9 @@ type operation struct {
 	// resume after its own pause (Provider.limits).
 	resumable  bool
 	stopReason string
+	// slept is set when the computer resumed while a call to a host on this
+	// machine ran. That call goes on; if it fails, sleep is the reason.
+	slept      bool
 	generation generationProgress
 	timing     requestClock // operation.mu owns all timing facts
 	resources  []string     // the resource-table names the engine's lease held
@@ -251,6 +255,62 @@ func (op *operation) stopped() string {
 	return op.stopReason
 }
 
+// interruptSleep ends a call to a hosted provider that was running when the
+// computer resumed from sleep: its connection did not survive. A host on this
+// machine slept too and continues, so its call goes on. An operation still
+// authorizing is not yet a model call.
+func (op *operation) interruptSleep() bool {
+	op.mu.Lock()
+	if op.ended || op.finishing || op.authorizing || op.stopReason != "" || op.cancel == nil {
+		op.mu.Unlock()
+		return false
+	}
+	if !op.host.Hosted {
+		op.slept = true
+		op.mu.Unlock()
+		return false
+	}
+	op.stopReason = SleepInterruptedReason
+	cancel := op.cancel
+	op.mu.Unlock()
+	cancel()
+	return true
+}
+
+// afterSleep names sleep as the reason of a call that failed after the
+// computer resumed during it, so the caller repeats it.
+func (op *operation) afterSleep(end wire.Reply) wire.Reply {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if op.slept && end.Outcome == wire.ReplyOutcomeUnavailable {
+		end.Reason = SleepInterruptedReason
+	}
+	return end
+}
+
+// holdAwake holds the machine awake in the caller's name until the returned
+// function runs. The model call never waits for the hold.
+func (p *Provider) holdAwake(ctx context.Context, op *operation) func() {
+	if p.cfg.Wake == nil {
+		return func() {}
+	}
+	ended := make(chan struct{})
+	p.runs.Add(1)
+	go func() {
+		defer p.runs.Done()
+		release, err := p.cfg.Wake(ctx, op.subject, "model call "+op.model+" on "+op.host.Name)
+		if err != nil {
+			p.report(fmt.Errorf("inference: wake for %s: %w", op.subject.Program, err))
+		}
+		if release == nil {
+			return
+		}
+		<-ended
+		release()
+	}()
+	return func() { close(ended) }
+}
+
 // emit appends one delta, numbering it, and wakes observers. The end delta
 // marks the operation ended.
 func (op *operation) emit(d wire.Delta, now time.Time) {
@@ -368,6 +428,7 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 		nativeCaller = op.chat3.nativeCaller
 		defer nativeCaller.close()
 	}
+	defer p.holdAwake(ctx, op)()
 	op.mu.Lock()
 	op.timing.begin(op.started, p.cfg.Now())
 	op.mu.Unlock()
@@ -473,11 +534,17 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 		uncertain = true
 	}
 	if reason := op.stopped(); reason != "" && !uncertain {
-		end.Outcome, end.Reason, end.StopReason = wire.ReplyOutcomeCancelled, reason, wire.StopReasonNoStop
+		outcome := wire.ReplyOutcomeCancelled
+		if reason == SleepInterruptedReason {
+			outcome = wire.ReplyOutcomeUnavailable
+		}
+		end.Outcome, end.Reason, end.StopReason = outcome, reason, wire.StopReasonNoStop
 	} else if p.ctx.Err() != nil && !uncertain {
 		end.Outcome, end.Reason, end.StopReason = wire.ReplyOutcomeCancelled, "caller", wire.StopReasonNoStop
 	} else if end.Outcome == wire.ReplyOutcomeRefused {
 		end.Reason = p.withObservedWindow(end.Reason, op.host.Name, op.model)
+	} else if !uncertain {
+		end = op.afterSleep(end)
 	}
 	end.Host, end.Model = op.host.Name, op.model
 	end.Message = wire.Message{Role: wire.RoleAssistant, Parts: []wire.Part{}}
