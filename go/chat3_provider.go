@@ -10,6 +10,7 @@ import (
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/chatversion"
 	"github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	rights "github.com/openabstractions/abstraction-rights/go/abstraction/rights/api"
 	router "github.com/openabstractions/abstraction-router/go"
@@ -18,16 +19,24 @@ import (
 
 type chat3RunKey struct{}
 type chat3Run struct {
-	request            wire.RequestV3
-	history            *chat3HistoryEntry
-	accepted           bool             // the Start transferred this reservation to a run
-	events             []wire.ChatEvent // operation.mu owns the retained window
-	result             chat3UpstreamResult
-	body               chat3Digest
-	admission          *wire.ChatAdmission
-	relayEnd           *wire.ChatResult
-	operationCaller    chatOperationCaller
-	startFrame         *listen.FramedCall
+	request wire.RequestV4
+	// version is the chat contract the request arrived on, 3 or 4; the
+	// audit record names it.
+	version         int
+	history         *chat3HistoryEntry
+	accepted        bool             // the Start transferred this reservation to a run
+	events          []wire.ChatEvent // operation.mu owns the retained window
+	result          chat3UpstreamResult
+	body            chat3Digest
+	admission       *wire.ChatAdmission
+	relayEnd        *wire.ChatResult
+	operationCaller chatOperationCaller
+	startFrame      *listen.FramedCall
+	stored          *chat3StoredSource // the stored message lists, nil when every message is inline
+	// toolsRelease ends the count of the tools read from the request's
+	// tool lists; strictTools says the model declares strict tools.
+	toolsRelease       func()
+	strictTools        bool
 	nativeCaller       *nativeChatCaller
 	windowCaller       *windowChatCaller // operation.mu owns the pending Window reference
 	measureNativeInput bool              // The ordinary native ingress attested the exact subject.
@@ -66,11 +75,27 @@ func (p *Provider) GetChatHistoryWindow(subject Subject) wire.ChatHistoryRead {
 	return wire.ChatHistoryRead{Outcome: wire.ChatHistoryOutcomeAvailable, Window: &window}
 }
 
-// StartV3 shares routing, authorization, admission, standing and resource owners
-// with existing chat. Identity reservation precedes that path and is never retry.
+// StartV3 starts a chat@3 request as the chat@4 request it reads as: its
+// reasoning effort is the same level, and it carries no stored lists. A
+// text, tool call or tool result by digest stays invalid in chat@3.
 func (p *Provider) StartV3(ctx context.Context, subject Subject, request wire.RequestV3) wire.ChatAdmission {
+	if chatversion.TextByDigest(request.Content.Messages) {
+		p.record(Record{ChatVersion: 3, Account: subject.Account, Program: subject.Program, Outcome: wire.ChatStartOutcomeInvalid.String(), Reason: "part:text"})
+		return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeInvalid, Reason: "part:text"}
+	}
+	return p.startV4(ctx, subject, chatversion.Up(request), 3)
+}
+
+// StartV4 shares routing, authorization, admission, standing and resource owners
+// with existing chat. Identity reservation precedes that path and is never retry.
+func (p *Provider) StartV4(ctx context.Context, subject Subject, request wire.RequestV4) wire.ChatAdmission {
+	return p.startV4(ctx, subject, request, 4)
+}
+
+// startV4 starts request, which arrived on chat@version.
+func (p *Provider) startV4(ctx context.Context, subject Subject, request wire.RequestV4, version int) wire.ChatAdmission {
 	refuse := func(outcome wire.ChatStartOutcome, reason string) wire.ChatAdmission {
-		p.record(Record{ChatVersion: 3, Account: subject.Account, Program: subject.Program, Outcome: outcome.String(), Reason: reason})
+		p.record(Record{ChatVersion: version, Account: subject.Account, Program: subject.Program, Outcome: outcome.String(), Reason: reason})
 		return wire.ChatAdmission{Outcome: outcome, Reason: reason}
 	}
 	if subject.Account == "" || subject.Program == "" {
@@ -122,7 +147,7 @@ func (p *Provider) StartV3(ctx context.Context, subject Subject, request wire.Re
 			return refuse(wire.ChatStartOutcomeUnavailable, "history:wait")
 		}
 	}
-	state := &chat3Run{request: request, body: body}
+	state := &chat3Run{request: request, version: version, body: body}
 	if routeOf(ctx).name == RouteWindow {
 		if _, extension := ExtensionFromContext(ctx); !extension {
 			switch caller := ctx.(type) {
@@ -187,10 +212,45 @@ func (p *Provider) StartV3(ctx context.Context, subject Subject, request wire.Re
 	return a
 }
 
+// reserveChat3 reserves a hosted Start's key in the history before anything
+// is asked or applied, so one key sent to
+// both endpoints at once asks the person about at most one call. A Start that
+// finds the key taken waits for that admission and replays it; it asks
+// nothing and applies no credential. settled reports that the Start ends
+// here with state.admission. Every refusal of the owner releases the key
+// (startV4's abort), so a Start re-entered after the person's yes reserves
+// it again. A history that must rotate first leaves the key to the commit.
+func (p *Provider) reserveChat3(ctx context.Context, subject Subject, state *chat3Run) (wire.Admission, bool) {
+	e, owner, outcome, retry, plan := p.chat3History.reserve(subject, state.request.Identity, state.body, p.cfg.Now())
+	if owner {
+		state.history = e
+		return wire.Admission{}, false
+	}
+	if plan != nil {
+		return wire.Admission{}, false
+	}
+	a := wire.ChatAdmission{Outcome: outcome, Reason: "history:" + outcome.String(), RetryAfterMs: chat3RetryHint(outcome, retry)}
+	if e != nil {
+		select {
+		case <-e.done:
+			a = e.admission
+		case <-ctx.Done():
+			a = wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable, Reason: "history:wait"}
+		}
+	}
+	state.admission = &a
+	return wire.Admission{Outcome: wire.StartOutcomeUnavailable, Reason: "history:resolved"}, true
+}
+
 // commitChat3 arbitrates concurrent fresh preflights at the operation commit.
 // A duplicate recovers the original admission and can never start another run.
+// A key reserveChat3 already holds is this Start's.
 func (p *Provider) commitChat3(ctx context.Context, start *startAdmission, state *chat3Run) (bool, wire.StartOutcome, string) {
 	h := p.chat3History
+	if state.history != nil {
+		h.begin(state.history)
+		return true, wire.StartOutcomeAccepted, ""
+	}
 	a := wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable, Reason: "history:unavailable"}
 	var next *chat3Epoch
 	// A stale rotation plan gets one return to ordinary history admission.
@@ -245,7 +305,7 @@ func chat3Authority(reason string) *rights.RefusalDetail {
 	return &rights.RefusalDetail{Source: rights.RefusalSourceRights, Decision: decision, Ask: rights.RefusalAskNone}
 }
 
-func chat3Legacy(request wire.RequestV3) (wire.RequestV2, string) {
+func chat3Legacy(request wire.RequestV4) (wire.RequestV2, string) {
 	if request.ModelRef != "" {
 		return wire.RequestV2{}, "feature:model_ref"
 	}
@@ -265,12 +325,7 @@ func chat3Legacy(request wire.RequestV3) (wire.RequestV2, string) {
 		out.Content.Guarantees = append(out.Content.Guarantees, wire.RequestGuarantee(guarantee))
 	}
 	for _, message := range c.Messages {
-		m := wire.Message{Role: message.Role}
-		for _, part := range message.Parts {
-			m.Parts = append(m.Parts, wire.Part{Kind: part.Kind, Text: part.Text, Digest: part.Digest,
-				MediaType: part.MediaType, CallID: part.CallID, Name: part.Name, Arguments: part.Arguments})
-		}
-		out.Content.Messages = append(out.Content.Messages, m)
+		out.Content.Messages = append(out.Content.Messages, chat3LegacyMessage(message))
 	}
 	for _, tool := range c.Tools {
 		out.Content.Tools = append(out.Content.Tools, wire.Tool{Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters})
@@ -282,7 +337,39 @@ func chat3Legacy(request wire.RequestV3) (wire.RequestV2, string) {
 	return out, ""
 }
 
-func validateChat3Request(request wire.RequestV3) string {
+// chat3LegacyMessage is message in the legacy request's words; its strings
+// are shared, not copied.
+func chat3LegacyMessage(message wire.ChatMessage) wire.Message {
+	m := wire.Message{Role: message.Role}
+	for i := range message.Parts {
+		m.Parts = append(m.Parts, chat3LegacyPart(&message.Parts[i]))
+	}
+	return m
+}
+
+// validateChat3Message checks one message's chat@3 rules beyond the legacy
+// request's, inline or stored alike.
+func validateChat3Message(message wire.ChatMessage) string {
+	if len(message.Parts)+len(message.Reasoning) > MaxMessageParts {
+		return "messages:parts"
+	}
+	if len(message.Reasoning) != 0 && message.Role != wire.RoleAssistant {
+		return "reasoning:role"
+	}
+	blocks := map[int64]bool{}
+	for _, replay := range message.Reasoning {
+		if blocks[replay.Block] {
+			return "reasoning:block"
+		}
+		blocks[replay.Block] = true
+	}
+	return ""
+}
+
+func validateChat3Request(request wire.RequestV4) string {
+	if len(request.Content.Messages) == 0 && len(request.Content.MessageLists) == 0 {
+		return "messages:none"
+	}
 	guarantees := map[wire.ChatGuarantee]bool{}
 	for _, guarantee := range request.Content.Guarantees {
 		if guarantees[guarantee] {
@@ -317,24 +404,16 @@ func validateChat3Request(request wire.RequestV3) string {
 		}
 	}
 	for _, message := range request.Content.Messages {
-		if len(message.Parts)+len(message.Reasoning) > MaxMessageParts {
-			return "messages:parts"
-		}
-		if len(message.Reasoning) != 0 && message.Role != wire.RoleAssistant {
-			return "reasoning:role"
-		}
-		blocks := map[int64]bool{}
-		for _, replay := range message.Reasoning {
-			if blocks[replay.Block] {
-				return "reasoning:block"
-			}
-			blocks[replay.Block] = true
+		if reason := validateChat3Message(message); reason != "" {
+			return reason
 		}
 	}
 	if options := request.Content.Options; options != nil && options.ToolChoice != nil {
 		choice := options.ToolChoice
+		// A named choice among listed tools is checked once they are read
+		// (chat3Run.checkTools).
 		if choice.Kind == wire.ChatToolChoiceKindNamed {
-			found := false
+			found := len(request.Content.ToolLists) > 0
 			for _, tool := range request.Content.Tools {
 				found = found || tool.Name == choice.Name
 			}
@@ -348,9 +427,22 @@ func validateChat3Request(request wire.RequestV3) string {
 	return ""
 }
 
-func chat3Supported(host *router.Host, caps *router.ModelCapabilities, request wire.RequestV3) string {
+func chat3Supported(host *router.Host, caps *router.ModelCapabilities, request wire.RequestV4) string {
 	if host.Wire != router.WireOpenAICompatible && host.Wire != router.WireAnthropicMessages && host.Wire != "" && host.Wire != router.WireNative && host.Wire != router.WireRemote {
 		return "wire:chat3"
+	}
+	// Stored lists and part texts stream into an OpenAI-compatible or
+	// Anthropic body. The other wires refuse them as a feature they lack.
+	// A paired runtime receives the stored text through its own store.
+	streams := host.Wire == router.WireOpenAICompatible || host.Wire == router.WireAnthropicMessages || host.Wire == "" || host.Wire == router.WireRemote
+	if len(request.Content.MessageLists) > 0 && !streams {
+		return "feature:message_lists"
+	}
+	if len(request.Content.ToolLists) > 0 && !streams {
+		return "feature:tool_lists"
+	}
+	if chat3PartDigests(request.Content.Messages) && !streams {
+		return "feature:part_digests"
 	}
 	if _, marked := request.Content.Extensions[anthropicCacheExtension]; marked &&
 		host.Wire != router.WireAnthropicMessages && host.Wire != router.WireNative && host.Wire != router.WireRemote {
@@ -460,8 +552,11 @@ func (p *Provider) runChat3(ctx context.Context, op *operation, req wire.Request
 	if op.host.Wire == router.WireNative || op.host.Wire == router.WireRemote {
 		return p.relayChat3(ctx, op, req, images)
 	}
-	ctx = withChat3Replay(ctx, op.chat3.request.Content.Messages, func(audit chat3ReplayAudit) {
-		p.record(Record{ChatVersion: 3, Operation: op.id, Account: op.subject.Account, Program: op.subject.Program, Host: op.host.Name, Placement: op.placement, Outcome: "seal_omitted", Reason: string(audit.Reason)})
+	ctx = withChat3Stored(ctx, op.chat3.stored)
+	options := op.chat3.request.Content.Options
+	off := options != nil && options.Reasoning != nil && options.Reasoning.Level == wire.ChatReasoningLevelNone
+	ctx = withChat3Replay(ctx, op.chat3.request.Content.Messages, off, func(audit chat3ReplayAudit) {
+		p.record(Record{ChatVersion: op.chat3.version, Operation: op.id, Account: op.subject.Account, Program: op.subject.Program, Host: op.host.Name, Placement: op.placement, Outcome: "seal_omitted", Reason: string(audit.Reason)})
 	})
 	seals := map[int64]*chat3SealBuilder{}
 	kinds := map[int64]wire.ChatPartKind{}
@@ -532,7 +627,7 @@ func (p *Provider) runChat3(ctx context.Context, op *operation, req wire.Request
 				delete(seals, block)
 			}
 			if omitted != nil {
-				p.record(Record{ChatVersion: 3, Operation: op.id, Account: op.subject.Account, Program: op.subject.Program, Host: op.host.Name, Placement: op.placement, Outcome: "seal_omitted", Reason: string(*omitted)})
+				p.record(Record{ChatVersion: op.chat3.version, Operation: op.id, Account: op.subject.Account, Program: op.subject.Program, Host: op.host.Name, Placement: op.placement, Outcome: "seal_omitted", Reason: string(*omitted)})
 			}
 			return op.emitChat3(wire.ChatEvent{Kind: wire.ChatEventKindBlockEnd, BlockEnd: &wire.ChatBlockEnd{Block: block, SealOmitted: omitted}}, p.cfg.Now())
 		}}

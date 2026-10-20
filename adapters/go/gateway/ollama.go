@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/openabstractions/abstraction-facade/go-core/jsonstream"
+	"io"
 	"net"
 	"net/http"
 	"reflect"
@@ -392,17 +394,13 @@ type ollamaGenerateRequest struct {
 func ollamaImages(texts []string, images *inlineImages) ([]wire.ChatInputPart, error) {
 	var parts []wire.ChatInputPart
 	for _, text := range texts {
-		var data []byte
+		var part wire.ChatInputPart
 		var err error
 		if strings.HasPrefix(strings.ToLower(text), "data:") || strings.HasPrefix(strings.ToLower(text), "http") {
-			data, err = dataURL("images", text)
+			part, err = images.dataURL("images", text)
 		} else {
-			data, err = decodeBase64("images", text)
+			part, err = images.base64("images", text)
 		}
-		if err != nil {
-			return nil, err
-		}
-		part, err := images.part("images", data)
 		if err != nil {
 			return nil, err
 		}
@@ -415,7 +413,7 @@ func ollamaImages(texts []string, images *inlineImages) ([]wire.ChatInputPart, e
 // options Ollama's clients set, format, and think. model holds the facts the
 // router reports for the requested model: its context, 0 when unknown, and
 // its default reasoning effort.
-func ollamaContent(c *wire.ChatContent, in ollamaCommon, model ollamaModel) error {
+func ollamaContent(c *wire.ChatContentV4, in ollamaCommon, model ollamaModel) error {
 	contextLength := model.contextLength()
 	var unknown []string
 	for name, raw := range in.Options {
@@ -486,18 +484,18 @@ func ollamaContent(c *wire.ChatContent, in ollamaCommon, model ollamaModel) erro
 		var word string
 		switch {
 		case json.Unmarshal(in.Think, &on) == nil && on:
-			// chat@3 has no word for thinking at the model's own depth;
-			// medium is the nearest.
-			options(c).Reasoning = &wire.ChatReasoning{Effort: wire.ChatReasoningEffortMedium}
+			// Thinking at the model's own depth is the level on.
+			options(c).Reasoning = &wire.ChatReasoningV4{Level: wire.ChatReasoningLevelOn}
 		case json.Unmarshal(in.Think, &on) == nil:
-			options(c).Reasoning = &wire.ChatReasoning{Effort: wire.ChatReasoningEffortNone}
+			options(c).Reasoning = &wire.ChatReasoningV4{Level: wire.ChatReasoningLevelNone}
 		case json.Unmarshal(in.Think, &word) == nil:
 			// Ollama's own think words are low, medium and high.
-			effort, ok := wire.ParseChatReasoningEffort(word)
-			if !ok || effort == wire.ChatReasoningEffortNone {
+			switch level := wire.ChatReasoningLevel(word); level {
+			case wire.ChatReasoningLevelLow, wire.ChatReasoningLevelMedium, wire.ChatReasoningLevelHigh:
+				options(c).Reasoning = &wire.ChatReasoningV4{Level: level}
+			default:
 				return unsupported(fmt.Sprintf("think %q", word))
 			}
-			options(c).Reasoning = &wire.ChatReasoning{Effort: effort}
 		default:
 			return errors.New("think is neither a boolean nor an effort")
 		}
@@ -511,75 +509,97 @@ func jsonObject(raw json.RawMessage) bool {
 }
 
 // fromOllamaChat translates an /api/chat request into chat@3, with the images
-// its user messages carry. A tool call without an id gets one; a tool
-// message names its call by tool_call_id, by tool_name, or else takes the
-// earliest call not yet answered.
-func fromOllamaChat(in ollamaChatRequest, model string, facts ollamaModel, images *inlineImages) (wire.RequestV3, error) {
-	req := wire.RequestV3{Target: wire.ChatTarget{Model: model}}
-	c := &req.Content
-	type call struct{ id, name string }
-	var pending []call
-	for i, m := range in.Messages {
-		if len(m.Images) > 0 && m.Role != "user" {
-			return req, unsupported("images in a " + m.Role + " message")
+// its user messages carry.
+func fromOllamaChat(in ollamaChatRequest, model string, facts ollamaModel, images *inlineImages) (wire.RequestV4, error) {
+	req := wire.RequestV4{Target: wire.ChatTarget{Model: model}}
+	var calls ollamaMessages
+	for _, m := range in.Messages {
+		message, err := calls.message(m, images)
+		if err != nil {
+			return req, err
 		}
-		switch m.Role {
-		case "system":
-			c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleSystem, Parts: textParts([]string{m.Content})})
-		case "user":
-			parts := []wire.ChatInputPart{{Kind: wire.PartKindText, Text: m.Content}}
-			more, err := ollamaImages(m.Images, images)
-			if err != nil {
-				return req, err
-			}
-			c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleUser, Parts: append(parts, more...)})
-		case "assistant":
-			var parts []wire.ChatInputPart
-			if m.Content != "" || len(m.ToolCalls) == 0 {
-				parts = append(parts, wire.ChatInputPart{Kind: wire.PartKindText, Text: m.Content})
-			}
-			pending = pending[:0]
-			for j, tc := range m.ToolCalls {
-				id := tc.ID
-				if id == "" {
-					id = fmt.Sprintf("call_%d_%d", i, j)
-				}
-				args := "{}"
-				if present(tc.Function.Arguments) {
-					args = strings.TrimSpace(string(tc.Function.Arguments))
-					var text string
-					if json.Unmarshal(tc.Function.Arguments, &text) == nil {
-						args = text
-					}
-				}
-				parts = append(parts, wire.ChatInputPart{Kind: wire.PartKindToolCall, CallID: id, Name: tc.Function.Name, Arguments: args})
-				pending = append(pending, call{id: id, name: tc.Function.Name})
-			}
-			c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleAssistant, Parts: parts})
-		case "tool":
-			at := -1
-			for k, p := range pending {
-				if m.ToolCallID != "" && p.id == m.ToolCallID || m.ToolCallID == "" && (m.ToolName == "" || p.name == m.ToolName) {
-					at = k
-					break
-				}
-			}
-			id := m.ToolCallID
-			if at >= 0 {
-				id = pending[at].id
-				pending = slices.Delete(pending, at, at+1)
-			}
-			if id == "" {
-				return req, fmt.Errorf("tool message %d answers no tool call before it", i)
-			}
-			c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleTool, Parts: []wire.ChatInputPart{{Kind: wire.PartKindToolResult, CallID: id, Text: m.Content}}})
-		default:
-			return req, fmt.Errorf("message role %q", m.Role)
-		}
+		req.Content.Messages = append(req.Content.Messages, message)
 	}
+	return req, ollamaChatTail(in, &req.Content, facts)
+}
+
+// ollamaMessages reads an /api/chat request's messages in order. A tool call
+// without an id gets one; a tool message names its call by tool_call_id, by
+// tool_name, or else takes the earliest call not yet answered.
+type ollamaMessages struct {
+	pending []ollamaCall
+	// i is the place of the next message.
+	i int
+}
+
+type ollamaCall struct{ id, name string }
+
+// message is the next message as a chat@3 message.
+func (s *ollamaMessages) message(m ollamaMessage, images *inlineImages) (wire.ChatMessage, error) {
+	i := s.i
+	s.i++
+	if len(m.Images) > 0 && m.Role != "user" {
+		return wire.ChatMessage{}, unsupported("images in a " + m.Role + " message")
+	}
+	switch m.Role {
+	case "system":
+		return wire.ChatMessage{Role: wire.RoleSystem, Parts: textParts([]string{m.Content})}, nil
+	case "user":
+		parts := []wire.ChatInputPart{{Kind: wire.PartKindText, Text: m.Content}}
+		more, err := ollamaImages(m.Images, images)
+		if err != nil {
+			return wire.ChatMessage{}, err
+		}
+		return wire.ChatMessage{Role: wire.RoleUser, Parts: append(parts, more...)}, nil
+	case "assistant":
+		var parts []wire.ChatInputPart
+		if m.Content != "" || len(m.ToolCalls) == 0 {
+			parts = append(parts, wire.ChatInputPart{Kind: wire.PartKindText, Text: m.Content})
+		}
+		s.pending = s.pending[:0]
+		for j, tc := range m.ToolCalls {
+			id := tc.ID
+			if id == "" {
+				id = fmt.Sprintf("call_%d_%d", i, j)
+			}
+			args := "{}"
+			if present(tc.Function.Arguments) {
+				args = strings.TrimSpace(string(tc.Function.Arguments))
+				var text string
+				if json.Unmarshal(tc.Function.Arguments, &text) == nil {
+					args = text
+				}
+			}
+			parts = append(parts, wire.ChatInputPart{Kind: wire.PartKindToolCall, CallID: id, Name: tc.Function.Name, Arguments: args})
+			s.pending = append(s.pending, ollamaCall{id: id, name: tc.Function.Name})
+		}
+		return wire.ChatMessage{Role: wire.RoleAssistant, Parts: parts}, nil
+	case "tool":
+		at := -1
+		for k, p := range s.pending {
+			if m.ToolCallID != "" && p.id == m.ToolCallID || m.ToolCallID == "" && (m.ToolName == "" || p.name == m.ToolName) {
+				at = k
+				break
+			}
+		}
+		id := m.ToolCallID
+		if at >= 0 {
+			id = s.pending[at].id
+			s.pending = slices.Delete(s.pending, at, at+1)
+		}
+		if id == "" {
+			return wire.ChatMessage{}, fmt.Errorf("tool message %d answers no tool call before it", i)
+		}
+		return wire.ChatMessage{Role: wire.RoleTool, Parts: []wire.ChatInputPart{{Kind: wire.PartKindToolResult, CallID: id, Text: m.Content}}}, nil
+	}
+	return wire.ChatMessage{}, fmt.Errorf("message role %q", m.Role)
+}
+
+// ollamaChatTail reads an /api/chat request's tools and options into c.
+func ollamaChatTail(in ollamaChatRequest, c *wire.ChatContentV4, facts ollamaModel) error {
 	for _, t := range in.Tools {
 		if t.Type != "" && t.Type != "function" {
-			return req, unsupported(fmt.Sprintf("tool type %q", t.Type))
+			return unsupported(fmt.Sprintf("tool type %q", t.Type))
 		}
 		params := string(t.Function.Parameters)
 		if !present(t.Function.Parameters) {
@@ -587,14 +607,14 @@ func fromOllamaChat(in ollamaChatRequest, model string, facts ollamaModel, image
 		}
 		c.Tools = append(c.Tools, wire.ChatTool{Name: t.Function.Name, Description: t.Function.Description, Parameters: params})
 	}
-	return req, ollamaContent(c, in.ollamaCommon, facts)
+	return ollamaContent(c, in.ollamaCommon, facts)
 }
 
 // fromOllamaGenerate translates an /api/generate request into chat@3: its
 // system text and its prompt with its images. Ollama's raw prompt, template,
 // returned context and fill-in-the-middle suffix are refused.
-func fromOllamaGenerate(in ollamaGenerateRequest, model string, facts ollamaModel, images *inlineImages) (wire.RequestV3, error) {
-	req := wire.RequestV3{Target: wire.ChatTarget{Model: model}}
+func fromOllamaGenerate(in ollamaGenerateRequest, model string, facts ollamaModel, images *inlineImages) (wire.RequestV4, error) {
+	req := wire.RequestV4{Target: wire.ChatTarget{Model: model}}
 	c := &req.Content
 	var refused []string
 	if in.Suffix != "" {
@@ -625,6 +645,52 @@ func fromOllamaGenerate(in ollamaGenerateRequest, model string, facts ollamaMode
 	return req, ollamaContent(c, in.ollamaCommon, facts)
 }
 
+// ollamaChatDialect is how an /api/chat body's messages are read as they
+// arrive. Ollama matches field names as written.
+var ollamaChatDialect = chatDialect{
+	picture: func(p []jsonstream.Step) pictureForm {
+		if pathIs(p, "images", 0) {
+			return pictureEither
+		}
+		return notPicture
+	},
+	text: func(p []jsonstream.Step) bool {
+		return pathIs(p, "content") || pathIs(p, "tool_calls", 0, "function", "arguments")
+	},
+	messages: "messages",
+	exact:    true,
+	decode: func(raw json.RawMessage) (any, error) {
+		var in []ollamaMessage
+		b := make([]byte, 0, len(raw)+2)
+		err := json.Unmarshal(append(append(append(b, '['), raw...), ']'), &in)
+		if err != nil || len(in) != 1 {
+			return nil, err
+		}
+		return in[0], nil
+	},
+	convert: func(c *chatRead, m any) ([]wire.ChatMessage, error) {
+		message, err := c.served.message(m.(ollamaMessage), &c.images)
+		if err != nil {
+			return nil, err
+		}
+		return []wire.ChatMessage{message}, nil
+	},
+}
+
+// ollamaGenerateDialect is how an /api/generate body is read as it
+// arrives: its pictures and a long prompt or system text are stored while
+// read.
+var ollamaGenerateDialect = chatDialect{
+	exact: true,
+	topPicture: func(p []jsonstream.Step) pictureForm {
+		if pathIs(p, "images", 0) {
+			return pictureEither
+		}
+		return notPicture
+	},
+	topText: func(p []jsonstream.Step) bool { return pathIs(p, "prompt") || pathIs(p, "system") },
+}
+
 // ollamaRead reads an Ollama request body of at most limit bytes into into,
 // after which the top-level fields modeled names are carried and keep_alive
 // is logged; any other set field is refused naming it. The body is parsed
@@ -635,7 +701,7 @@ func (w *Window) ollamaRead(rw http.ResponseWriter, r *http.Request, b Bound, wi
 	if !w.readBodyWithin(rw, r, b, &fields, limit) {
 		return "", false
 	}
-	if err := decodeFields(fields, reflect.ValueOf(into).Elem()); err != nil {
+	if err := decodeFields(fields, reflect.ValueOf(into).Elem(), nil); err != nil {
 		writeOllamaError(rw, http.StatusBadRequest, "the request body is not an Ollama "+wireName+" request: "+err.Error())
 		return "", false
 	}
@@ -654,15 +720,54 @@ func (w *Window) ollamaRead(rw http.ResponseWriter, r *http.Request, b Bound, wi
 	return model, true
 }
 
+// ollamaReadChat is ollamaRead for a chat or generate body, read as it
+// arrives. The caller releases the read.
+func (w *Window) ollamaReadChat(rw http.ResponseWriter, r *http.Request, b Bound, wireName string, dia chatDialect, modeled map[string]bool, into any) (c *chatRead, model string, ok bool) {
+	c, ok = w.readChat(rw, r, b, dia)
+	if !ok {
+		return nil, "", false
+	}
+	refused := func() (*chatRead, string, bool) {
+		c.release()
+		return nil, "", false
+	}
+	if c.notObject != nil {
+		within := ""
+		if !c.staging() {
+			within = fmt.Sprintf(" within %d MiB", maxChatBodyBytes>>20)
+		}
+		writeOllamaError(rw, http.StatusBadRequest, "the request body is not a JSON object"+within+": "+c.notObject.Error())
+		return refused()
+	}
+	if err := decodeFields(c.fields, reflect.ValueOf(into).Elem(), c.lastMessagesErr()); err != nil {
+		writeOllamaError(rw, http.StatusBadRequest, "the request body is not an Ollama "+wireName+" request: "+err.Error())
+		return refused()
+	}
+	//unchecked: a model that is no string reads as empty and is refused below
+	json.Unmarshal(c.fields["model"], &model)
+	if model == "" {
+		writeOllamaError(rw, http.StatusBadRequest, "model is required")
+		return refused()
+	}
+	kept, unknown := topFields(c.fields, modeled, ollamaBookkeeping)
+	if len(unknown) > 0 {
+		w.requestRefusal(b, model, unsupported(unknown...)).writeOllama(rw)
+		return refused()
+	}
+	logBookkeeping("ollama "+wireName, b, model, kept)
+	return c, model, true
+}
+
 // decodeFields decodes each top-level field of a request into the field of
 // v, a struct, whose json name it carries; the structs v embeds are searched
-// too. A field v does not name is left for topFields to judge.
-func decodeFields(fields map[string]json.RawMessage, v reflect.Value) error {
+// too. A field v does not name is left for topFields to judge. messagesErr
+// is the type error of messages that were decoded as they arrived.
+func decodeFields(fields map[string]json.RawMessage, v reflect.Value, messagesErr error) error {
 	t := v.Type()
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
 		if f.Anonymous && f.Type.Kind() == reflect.Struct {
-			if err := decodeFields(fields, v.Field(i)); err != nil {
+			if err := decodeFields(fields, v.Field(i), messagesErr); err != nil {
 				return err
 			}
 			continue
@@ -671,6 +776,9 @@ func decodeFields(fields map[string]json.RawMessage, v reflect.Value) error {
 		raw, ok := fields[name]
 		if name == "" || name == "-" || !ok || !f.IsExported() {
 			continue
+		}
+		if name == "messages" && messagesErr != nil {
+			return fmt.Errorf("%s: %w", name, messagesErr)
 		}
 		if err := json.Unmarshal(raw, v.Field(i).Addr().Interface()); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
@@ -681,26 +789,46 @@ func decodeFields(fields map[string]json.RawMessage, v reflect.Value) error {
 
 func (w *Window) ollamaChat(rw http.ResponseWriter, r *http.Request, b Bound, grant Grant) {
 	var in ollamaChatRequest
-	name, ok := w.ollamaRead(rw, r, b, "chat", ollamaChatModeled, &in, maxChatBodyBytes)
+	c, name, ok := w.ollamaReadChat(rw, r, b, "chat", ollamaChatDialect, ollamaChatModeled, &in)
 	if !ok {
 		return
 	}
+	defer c.release()
 	model, facts := w.ollamaTarget(r.Context(), b.Subject(), name)
-	var images inlineImages
-	req, err := fromOllamaChat(in, model, facts, &images)
+	var req wire.RequestV4
+	var images []inlineImage
+	var err error
+	if c.staging() {
+		if c.answerStaged(model, ollamaReasonFields) {
+			return
+		}
+		req = wire.RequestV4{Target: wire.ChatTarget{Model: model}}
+		if err = ollamaChatTail(in, &req.Content, facts); err == nil {
+			if req, err = c.finish(nil, req); err != nil {
+				c.fail(nil, err)
+				c.answerStaged(model, ollamaReasonFields)
+				return
+			}
+		}
+	} else {
+		var inline inlineImages
+		req, err = fromOllamaChat(in, model, facts, &inline)
+		images = inline.list
+	}
 	if err != nil {
 		w.requestRefusal(b, model, err).writeOllama(rw)
 		return
 	}
-	w.ollamaAnswer(rw, r, b, grant, model, req, images.list, in.Stream == nil || *in.Stream, false)
+	w.ollamaAnswer(rw, r, b, grant, model, req, images, in.Stream == nil || *in.Stream, false)
 }
 
 func (w *Window) ollamaGenerate(rw http.ResponseWriter, r *http.Request, b Bound, grant Grant) {
 	var in ollamaGenerateRequest
-	name, ok := w.ollamaRead(rw, r, b, "generate", ollamaGenerateModeled, &in, maxChatBodyBytes)
+	c, name, ok := w.ollamaReadChat(rw, r, b, "generate", ollamaGenerateDialect, ollamaGenerateModeled, &in)
 	if !ok {
 		return
 	}
+	defer c.release()
 	model, facts := w.ollamaTarget(r.Context(), b.Subject(), name)
 	if in.Prompt == "" && len(in.Images) == 0 && in.System == "" {
 		// An empty prompt is how clients of this API ask for a model to be
@@ -712,13 +840,26 @@ func (w *Window) ollamaGenerate(rw http.ResponseWriter, r *http.Request, b Bound
 		writeOllamaJSON(rw, map[string]any{"model": ollamaName(model), "created_at": time.Now().UTC().Format(time.RFC3339Nano), "response": "", "done": true, "done_reason": "load"})
 		return
 	}
-	var images inlineImages
-	req, err := fromOllamaGenerate(in, model, facts, &images)
+	if c.staging() && c.answerStaged(model, ollamaReasonFields) {
+		return
+	}
+	req, err := fromOllamaGenerate(in, model, facts, &c.images)
+	if err == nil && c.staging() {
+		if err = c.resolve(req.Content.Messages); err == nil {
+			front := req.Content.Messages
+			req.Content.Messages = nil
+			if req, err = c.finish(front, req); err != nil {
+				c.fail(nil, err)
+				c.answerStaged(model, ollamaReasonFields)
+				return
+			}
+		}
+	}
 	if err != nil {
 		w.requestRefusal(b, model, err).writeOllama(rw)
 		return
 	}
-	w.ollamaAnswer(rw, r, b, grant, model, req, images.list, in.Stream == nil || *in.Stream, true)
+	w.ollamaAnswer(rw, r, b, grant, model, req, c.images.list, in.Stream == nil || *in.Stream, true)
 }
 
 func ollamaDoneReason(end *wire.ChatResult) string {
@@ -760,9 +901,9 @@ func ollamaCalls(calls []wire.ChatPart) []map[string]any {
 // ollamaAnswer admits req and answers it on Ollama's chat or generate wire:
 // one JSON object, or a stream of newline-delimited objects ending with one
 // whose done is true.
-func (w *Window) ollamaAnswer(rw http.ResponseWriter, r *http.Request, b Bound, grant Grant, model string, req wire.RequestV3, images []inlineImage, stream, generate bool) {
+func (w *Window) ollamaAnswer(rw http.ResponseWriter, r *http.Request, b Bound, grant Grant, model string, req wire.RequestV4, images []inlineImage, stream, generate bool) {
 	started := time.Now()
-	admission, stored := w.startChat(r, b, grant, req, images)
+	admission, stored := w.startChat(r, b, grant, req, images, nil)
 	if answer, accepted := w.chatRefusal(b, model, admission, stored, ollamaReasonFields); !accepted {
 		answer.writeOllama(rw)
 		return
@@ -888,7 +1029,7 @@ func (w *Window) ollamaEmbed(rw http.ResponseWriter, r *http.Request, b Bound, g
 		Options    map[string]json.RawMessage `json:"options"`
 		Dimensions int64                      `json:"dimensions"`
 	}
-	name, ok := w.ollamaRead(rw, r, b, "embed", map[string]bool{"model": true, "input": true, "truncate": true, "options": true, "dimensions": true}, &in, MaxBodyBytes)
+	name, ok := w.ollamaRead(rw, r, b, "embed", map[string]bool{"model": true, "input": true, "truncate": true, "options": true, "dimensions": true}, &in, w.bodyShare())
 	if !ok {
 		return
 	}
@@ -937,4 +1078,59 @@ func (w *Window) ollamaEmbed(rw http.ResponseWriter, r *http.Request, b Bound, g
 	}
 	writeOllamaJSON(rw, map[string]any{"model": ollamaName(reply.Model), "embeddings": vectors,
 		"total_duration": time.Since(started).Nanoseconds(), "load_duration": int64(0), "prompt_eval_count": reply.Usage.Input})
+}
+
+// windowProtocol is the served protocol every window speaks: Ollama's API
+// (GATEWAY-OLLAMA-SURFACE).
+var windowProtocol servedProtocol = ollamaProtocol{}
+
+// servedMessages is the message state of a served protocol's chat body.
+type servedMessages = ollamaMessages
+
+type ollamaProtocol struct{}
+
+func (ollamaProtocol) prefix() string { return "/api/" }
+
+func (ollamaProtocol) writeError(rw http.ResponseWriter, status int, message string) {
+	writeOllamaError(rw, status, message)
+}
+
+func (ollamaProtocol) writeRefusal(rw http.ResponseWriter, f refusal) { f.writeOllama(rw) }
+
+// liveness is Ollama's own liveness answer, which its clients probe before
+// any call. It carries no data.
+func (ollamaProtocol) liveness(rw http.ResponseWriter) {
+	rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	//unchecked: terminal write of a fixed liveness answer; there is no caller to report a failed write to
+	io.WriteString(rw, "Ollama is running")
+}
+
+func (ollamaProtocol) onlyRefusal(rw http.ResponseWriter) {
+	writeOllamaError(rw, http.StatusNotFound, "this address answers Ollama's API only: the /api routes, HEAD / and GET /")
+}
+
+func (ollamaProtocol) catalogPath(path string) bool { return ollamaCatalogPaths[path] }
+
+func (ollamaProtocol) route(w *Window, method, path string) func(http.ResponseWriter, *http.Request, Bound, Grant) {
+	switch {
+	case method == http.MethodGet && path == "/api/tags":
+		return w.ollamaTags
+	case method == http.MethodPost && path == "/api/show":
+		return w.ollamaShow
+	case method == http.MethodGet && path == "/api/ps":
+		return w.ollamaPS
+	case method == http.MethodPost && path == "/api/chat":
+		return w.ollamaChat
+	case method == http.MethodPost && path == "/api/generate":
+		return w.ollamaGenerate
+	case method == http.MethodPost && path == "/api/embed" && w.embeds():
+		return w.ollamaEmbed
+	case method == http.MethodGet && path == "/api/version":
+		return w.ollamaVersion
+	}
+	return nil
+}
+
+func (ollamaProtocol) routeList() string {
+	return "Ollama's GET /api/tags, POST /api/show, GET /api/ps, POST /api/chat, POST /api/generate, POST /api/embed and GET /api/version"
 }

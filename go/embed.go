@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -22,12 +23,15 @@ import (
 // EmbedContract is the embeddings profile this provider serves.
 const EmbedContract = "abstraction.inference/embed@1"
 
-// Bounds of one embed@1 call.
+// Bounds of one embed@1 call, both the reply frame's.
+// MaxEmbedValues is the float32 count whose base64 still fits one reply
+// frame with its envelope; a vector is at most that wide, and a call has at
+// most that many inputs, each answered by a vector of one value or more. The
+// texts' own lengths are the model's to take: a text past its context is the
+// host's overflow.
 const (
-	MaxEmbedInputs     = 64
-	MaxEmbedInputBytes = 32768
-	MaxEmbedDimensions = 4096
 	MaxEmbedValues     = 131072
+	MaxEmbedDimensions = MaxEmbedValues
 	// embedReplyBytes bounds an upstream reply body read.
 	embedReplyBytes = 32 << 20
 )
@@ -37,11 +41,11 @@ func validateEmbed(req wire.EmbedRequest) string {
 	if req.Model == "" || len(req.Model) > 256 {
 		return "model"
 	}
-	if len(req.Inputs) < 1 || len(req.Inputs) > MaxEmbedInputs {
+	if len(req.Inputs) < 1 || len(req.Inputs) > MaxEmbedValues {
 		return "inputs"
 	}
 	for _, in := range req.Inputs {
-		if len(in) < 1 || len(in) > MaxEmbedInputBytes {
+		if len(in) < 1 {
 			return "inputs"
 		}
 	}
@@ -218,7 +222,11 @@ func embedOpenAI(ctx context.Context, client *http.Client, address, model string
 		//unchecked: best-effort drain for connection reuse; the outcome is already decided by the status code below
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 		outcome := wire.EmbedOutcomeRefused
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		switch {
+		case resp.StatusCode == http.StatusRequestEntityTooLarge:
+			// The texts are larger than the host takes in one call.
+			return embedFailed(wire.EmbedOutcomeInvalid, imageTooLarge)
+		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 			outcome = wire.EmbedOutcomeUnavailable
 		}
 		return embedFailed(outcome, "upstream:"+strconv.Itoa(resp.StatusCode))
@@ -297,7 +305,14 @@ func embedRemote(ctx context.Context, host *router.Host, model string, req wire.
 	forwarded := req
 	forwarded.Model = model
 	forwarded.Extensions, _ = forwardedRemoteExtensions(req.Extensions, nil, subject.Program)
-	result, err := wire.NewEmbedderClient(transport.WithContext(ctx)).Embed(forwarded)
+	client := wire.NewEmbedderClient(transport.WithContext(ctx))
+	var result wire.Embeddings
+	var err error
+	if batches := embedBatches(forwarded); len(batches) > 1 {
+		result, err = embedInBatches(client, forwarded, batches)
+	} else {
+		result, err = client.Embed(forwarded)
+	}
 	if err != nil {
 		return embedFailed(wire.EmbedOutcomeUnavailable, remoteRequestReason(err))
 	}
@@ -336,4 +351,70 @@ func nativeEmbed(ctx context.Context, host *router.Host, model string, req wire.
 		return embedFailed(outcome, "native:"+result.Reason)
 	}
 	return result
+}
+
+// embedBatches cuts a request's inputs into runs whose request each fits one
+// frame, in input order. An input too large for a frame alone travels alone.
+func embedBatches(req wire.EmbedRequest) [][]string {
+	whole := req
+	if embedSize(whole) <= relayFrame {
+		return [][]string{req.Inputs}
+	}
+	var batches [][]string
+	var current []string
+	for _, input := range req.Inputs {
+		next := req
+		next.Inputs = append(slices.Clone(current), input)
+		if len(current) > 0 && embedSize(next) > relayFrame {
+			batches = append(batches, current)
+			current = nil
+		}
+		current = append(current, input)
+	}
+	if len(current) > 0 {
+		batches = append(batches, current)
+	}
+	return batches
+}
+
+func embedSize(req wire.EmbedRequest) (n int) {
+	defer func() {
+		if recover() != nil {
+			n = relayFrame + 1
+		}
+	}()
+	return len(wire.EncodeEmbedRequestAt(&req, 0))
+}
+
+// embedInBatches embeds each batch in order and joins the vectors, usage and
+// cost into one reply. The first batch that does not complete answers for all.
+func embedInBatches(client *wire.EmbedderClient, req wire.EmbedRequest, batches [][]string) (wire.Embeddings, error) {
+	var joined wire.Embeddings
+	for i, inputs := range batches {
+		one := req
+		one.Inputs = inputs
+		result, err := client.Embed(one)
+		if err != nil || result.Outcome != wire.EmbedOutcomeCompleted {
+			return result, err
+		}
+		if i == 0 {
+			joined = result
+			joined.Vectors = slices.Clone(result.Vectors)
+			continue
+		}
+		if result.Dimensions != joined.Dimensions {
+			return wire.Embeddings{Outcome: wire.EmbedOutcomeUnavailable, Reason: "batches:dimensions"}, nil
+		}
+		joined.Vectors = append(joined.Vectors, result.Vectors...)
+		joined.Usage.Input += result.Usage.Input
+		joined.Usage.Output += result.Usage.Output
+		joined.Usage.Cached += result.Usage.Cached
+		if result.Cost != nil {
+			if joined.Cost == nil {
+				joined.Cost = &wire.Cost{Currency: result.Cost.Currency}
+			}
+			joined.Cost.Micros += result.Cost.Micros
+		}
+	}
+	return joined, nil
 }

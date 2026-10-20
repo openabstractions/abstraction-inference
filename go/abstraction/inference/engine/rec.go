@@ -520,7 +520,7 @@ func (v *Media) decodeCompact(r *compactReader, depth int) error {
 			if err != nil {
 				return err
 			}
-			if int64(n) < 0 || int64(n) > 63 {
+			if int64(n) < 0 || int64(n) > 255 {
 				return r.failAt(at, "bad_value")
 			}
 			v.View = int32(n)
@@ -543,11 +543,15 @@ func (v *Media) decodeCompact(r *compactReader, depth int) error {
 }
 
 // One tool call an assistant made: its id, the tool's name and its arguments as
-// JSON text.
+// JSON text. arguments carries a call's arguments up to 32 KiB. Larger
+// arguments leave arguments empty and set arguments_bytes, their length: a call
+// of the history sends them on generate's texts stream after its message's text
+// and reasoning, and a generated call on generate's arguments stream.
 type ToolCall struct {
-	ID        string
-	Name      string
-	Arguments string
+	ID             string
+	Name           string
+	Arguments      string
+	ArgumentsBytes *int32
 }
 
 // AppendCompact appends v in Apache Thrift's compact protocol.
@@ -559,6 +563,10 @@ func (v *ToolCall) AppendCompact(out []byte) []byte {
 	out = appendBytes(out, v.Name)
 	out = appendField(out, &last, 3, 8)
 	out = appendBytes(out, v.Arguments)
+	if v.ArgumentsBytes != nil {
+		out = appendField(out, &last, 4, 5)
+		out = appendZigzag(out, int64(*v.ArgumentsBytes))
+	}
 	return append(out, 0)
 }
 
@@ -587,7 +595,7 @@ func (v *ToolCall) decodeCompact(r *compactReader, depth int) error {
 		return r.fail("depth_exceeded")
 	}
 	*v = ToolCall{}
-	var seen [3]bool
+	var seen [4]bool
 	last := 0
 	for {
 		at := r.pos
@@ -647,6 +655,23 @@ func (v *ToolCall) decodeCompact(r *compactReader, depth int) error {
 				return r.failAt(at, "bad_value")
 			}
 			v.Arguments = string(raw)
+		case 4:
+			if seen[3] {
+				return r.failAt(at, "duplicate_field")
+			}
+			seen[3] = true
+			if typ != 5 {
+				return r.failAt(at, "wrong_type")
+			}
+			n, err := r.zigzag(32)
+			if err != nil {
+				return err
+			}
+			if int64(n) < 0 || int64(n) > 2147483647 {
+				return r.failAt(at, "bad_value")
+			}
+			x := int32(n)
+			v.ArgumentsBytes = &x
 		default:
 			if err := r.skip(typ, depth+1); err != nil {
 				return err
@@ -668,9 +693,13 @@ func (v *ToolCall) decodeCompact(r *compactReader, depth int) error {
 // One message of the conversation, one record of generate's messages stream.
 // The engine applies the model's own chat template and tokenizer. text_bytes
 // and reasoning_bytes are the lengths of the message's text and of an assistant
-// turn's replayed reasoning on generate's texts stream. media are the message's
-// inputs in order; tool_calls are an assistant's calls; tool_call_id names the
-// call a tool message answers.
+// turn's replayed reasoning on generate's texts stream, followed there by the
+// arguments of each of its calls that sets arguments_bytes. media are the
+// message's inputs in order. call_count is how many records of generate's calls
+// stream are this assistant message's calls, in order; a writer that sets it
+// leaves tool_calls empty, and tool_calls carries at most 16 calls for an
+// engine package from before the calls stream; tool_call_id names the call a
+// tool message answers.
 type Message struct {
 	Role           Role
 	TextBytes      int32
@@ -678,6 +707,7 @@ type Message struct {
 	ToolCalls      []ToolCall
 	ToolCallID     string
 	ReasoningBytes int32
+	CallCount      *int32
 }
 
 // AppendCompact appends v in Apache Thrift's compact protocol.
@@ -711,6 +741,10 @@ func (v *Message) AppendCompact(out []byte) []byte {
 		out = appendField(out, &last, 6, 5)
 		out = appendZigzag(out, int64(v.ReasoningBytes))
 	}
+	if v.CallCount != nil {
+		out = appendField(out, &last, 7, 5)
+		out = appendZigzag(out, int64(*v.CallCount))
+	}
 	return append(out, 0)
 }
 
@@ -739,7 +773,7 @@ func (v *Message) decodeCompact(r *compactReader, depth int) error {
 		return r.fail("depth_exceeded")
 	}
 	*v = Message{}
-	var seen [6]bool
+	var seen [7]bool
 	last := 0
 	for {
 		at := r.pos
@@ -779,7 +813,7 @@ func (v *Message) decodeCompact(r *compactReader, depth int) error {
 			if err != nil {
 				return err
 			}
-			if int64(n) < 0 || int64(n) > 67108864 {
+			if int64(n) < 0 || int64(n) > 2147483647 {
 				return r.failAt(at, "bad_value")
 			}
 			v.TextBytes = int32(n)
@@ -795,7 +829,7 @@ func (v *Message) decodeCompact(r *compactReader, depth int) error {
 			if err != nil {
 				return err
 			}
-			if int64(n) > 64 {
+			if int64(n) > 256 {
 				return r.failAt(at, "bad_value")
 			}
 			v.Media = make([]Media, n)
@@ -853,10 +887,27 @@ func (v *Message) decodeCompact(r *compactReader, depth int) error {
 			if err != nil {
 				return err
 			}
-			if int64(n) < 0 || int64(n) > 67108864 {
+			if int64(n) < 0 || int64(n) > 2147483647 {
 				return r.failAt(at, "bad_value")
 			}
 			v.ReasoningBytes = int32(n)
+		case 7:
+			if seen[6] {
+				return r.failAt(at, "duplicate_field")
+			}
+			seen[6] = true
+			if typ != 5 {
+				return r.failAt(at, "wrong_type")
+			}
+			n, err := r.zigzag(32)
+			if err != nil {
+				return err
+			}
+			if int64(n) < 0 || int64(n) > 2147483647 {
+				return r.failAt(at, "bad_value")
+			}
+			x := int32(n)
+			v.CallCount = &x
 		default:
 			if err := r.skip(typ, depth+1); err != nil {
 				return err
@@ -956,7 +1007,7 @@ func (v *Tool) decodeCompact(r *compactReader, depth int) error {
 			if err != nil {
 				return err
 			}
-			if int64(n) < 0 || int64(n) > 67108864 {
+			if int64(n) < 0 || int64(n) > 2147483647 {
 				return r.failAt(at, "bad_value")
 			}
 			v.DescriptionBytes = int32(n)
@@ -972,7 +1023,7 @@ func (v *Tool) decodeCompact(r *compactReader, depth int) error {
 			if err != nil {
 				return err
 			}
-			if int64(n) < 0 || int64(n) > 67108864 {
+			if int64(n) < 0 || int64(n) > 2147483647 {
 				return r.failAt(at, "bad_value")
 			}
 			v.ParametersBytes = int32(n)
@@ -2100,7 +2151,11 @@ func (v *Usage) decodeCompact(r *compactReader, depth int) error {
 
 // The result of a generation that ran to its end: why it stopped, its usage,
 // the milliseconds of prompt processing, how many prompt tokens came from the
-// cache, and the tool calls the engine parsed from the output.
+// cache, and the tool calls the engine parsed from the output. An engine
+// package with generate's tool_calls stream sends its calls there and leaves
+// tool_calls empty; tool_calls carries at most 16 calls for a host from before
+// that stream. A call whose arguments_bytes is set leaves its arguments on
+// generate's arguments stream, in the order of its calls.
 type Generated struct {
 	Finish       Finish
 	Usage        Usage
@@ -2267,8 +2322,8 @@ func (v *Generated) decodeCompact(r *compactReader, depth int) error {
 
 // ChatEngine is the handler set of abstraction.inference/chat-engine@1. The chat engine type, the engine side of chat@3: messages stay messages, and the engine applies the model's own chat template and tokenizer.
 type ChatEngine interface {
-	// Generate: Generate from a loaded model. messages arrive one record at a time, oldest first. texts holds, in order, each tool's description and parameters, then each message's text and reasoning, each as many bytes as its record names. media are the requests' images and audio as read-only views, which Media names by index. The answer leaves through text and the reasoning the model's template separates from it through reasoning; each flush is one event, and the engine flushes at most once per engine step. TokenIds carry the ids of the flushed text. The handler returns Generated; a cancelled or failed call ends with the SDK's Done.
-	Generate(ctx context.Context, request *Generate, messages func() (*Message, error), texts io.Reader, media [][]byte, text io.Writer, reasoning io.Writer, emit func(*TokenIDs) error) (Generated, error)
+	// Generate: Generate from a loaded model. messages arrive one record at a time, oldest first, and calls holds the history's tool calls one record each, in message order, as each message's call_count names. texts holds, in order, each tool's description and parameters, then each message's text, reasoning and the arguments of its tool calls that set arguments_bytes, each as many bytes as its record names, carried in pieces. media are the requests' images and audio as read-only views, which Media names by index. The answer leaves through text and the reasoning the model's template separates from it through reasoning; each flush is one event, and the engine flushes at most once per engine step. TokenIds carry the ids of the flushed text. arguments carries the arguments of the calls in Generated that set arguments_bytes, in order, each as many bytes as arguments_bytes names. tool_calls carries each generated call, one record each, as the engine parses it; their count has no bound of OA's own. The handler returns Generated; a cancelled or failed call ends with the SDK's Done.
+	Generate(ctx context.Context, request *Generate, messages func() (*Message, error), texts io.Reader, media [][]byte, text io.Writer, reasoning io.Writer, arguments io.Writer, calls func() (*ToolCall, error), toolCalls func(*ToolCall) error, emit func(*TokenIDs) error) (Generated, error)
 	// SaveCache: Write the KV cache held for cache to saved, so a restarted engine can restore it (CC-L3 encrypts the saved bytes).
 	SaveCache(ctx context.Context, cache *CacheKey, saved io.Writer) error
 	// RestoreCache: Restore a saved KV cache for cache from a read-only view of the saved bytes.
@@ -2277,11 +2332,24 @@ type ChatEngine interface {
 
 // Channel is the launcher's end of an engine channel (the provider kit's
 // enginechannel.Channel). Call runs one call of service's method: args are
-// each parameter's values by id, records each record stream's records, in
-// and out the byte streams, and event receives each events record. It
-// answers the result record's encoding.
+// each parameter's values by id, records each record input stream's source,
+// which answers one record's encoding per call and io.EOF at the end, in
+// each byte input stream, out the output streams, and event receives each
+// events record. Each
+// chunk frame of an output stream is one Write, so a record stream's writer
+// receives one record per Write. It answers the result record's encoding.
 type Channel interface {
-	Call(ctx context.Context, service, method string, args, records map[int32][][]byte, in map[int32]io.Reader, out map[int32]io.Writer, event func([]byte) error) ([]byte, error)
+	Call(ctx context.Context, service, method string, args map[int32][][]byte, records map[int32]func() ([]byte, error), in map[int32]io.Reader, out map[int32]io.Writer, event func([]byte) error) ([]byte, error)
+}
+
+// recordWriter receives an output record stream: each Write is one record.
+type recordWriter func([]byte) error
+
+func (w recordWriter) Write(p []byte) (int, error) {
+	if err := w(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 // ChatEngineClient calls the abstraction.inference/chat-engine@1 handlers of a running engine over its channel.
@@ -2290,18 +2358,42 @@ type ChatEngineClient struct {
 }
 
 // Generate calls abstraction.inference/chat-engine@1's generate handler.
-func (c ChatEngineClient) Generate(ctx context.Context, request *Generate, messages []*Message, texts io.Reader, media [][]byte, text io.Writer, reasoning io.Writer, emit func(*TokenIDs) error) (*Generated, error) {
-	args, records := map[int32][][]byte{}, map[int32][][]byte{}
+func (c ChatEngineClient) Generate(ctx context.Context, request *Generate, messages func() (*Message, error), texts io.Reader, media [][]byte, text io.Writer, reasoning io.Writer, arguments io.Writer, calls func() (*ToolCall, error), toolCalls func(*ToolCall) error, emit func(*TokenIDs) error) (*Generated, error) {
+	args, records := map[int32][][]byte{}, map[int32]func() ([]byte, error){}
 	in, out := map[int32]io.Reader{}, map[int32]io.Writer{}
 	args[1] = [][]byte{request.AppendCompact(nil)}
-	records[2] = make([][]byte, 0, len(messages))
-	for _, r := range messages {
-		records[2] = append(records[2], r.AppendCompact(nil))
+	if messages != nil {
+		records[2] = func() ([]byte, error) {
+			v, err := messages()
+			if err != nil {
+				return nil, err
+			}
+			return v.AppendCompact(nil), nil
+		}
 	}
 	in[3] = texts
 	args[4] = media
 	out[5] = text
 	out[6] = reasoning
+	out[7] = arguments
+	if calls != nil {
+		records[8] = func() ([]byte, error) {
+			v, err := calls()
+			if err != nil {
+				return nil, err
+			}
+			return v.AppendCompact(nil), nil
+		}
+	}
+	if toolCalls != nil {
+		out[9] = recordWriter(func(data []byte) error {
+			v := new(ToolCall)
+			if err := v.UnmarshalCompact(data); err != nil {
+				return err
+			}
+			return toolCalls(v)
+		})
+	}
 	var event func([]byte) error
 	if emit != nil {
 		event = func(data []byte) error {
@@ -2325,7 +2417,7 @@ func (c ChatEngineClient) Generate(ctx context.Context, request *Generate, messa
 
 // SaveCache calls abstraction.inference/chat-engine@1's save_cache handler.
 func (c ChatEngineClient) SaveCache(ctx context.Context, cache *CacheKey, saved io.Writer) error {
-	args, records := map[int32][][]byte{}, map[int32][][]byte{}
+	args, records := map[int32][][]byte{}, map[int32]func() ([]byte, error){}
 	in, out := map[int32]io.Reader{}, map[int32]io.Writer{}
 	args[1] = [][]byte{cache.AppendCompact(nil)}
 	out[2] = saved
@@ -2336,7 +2428,7 @@ func (c ChatEngineClient) SaveCache(ctx context.Context, cache *CacheKey, saved 
 
 // RestoreCache calls abstraction.inference/chat-engine@1's restore_cache handler.
 func (c ChatEngineClient) RestoreCache(ctx context.Context, cache *CacheKey, saved []byte) error {
-	args, records := map[int32][][]byte{}, map[int32][][]byte{}
+	args, records := map[int32][][]byte{}, map[int32]func() ([]byte, error){}
 	in, out := map[int32]io.Reader{}, map[int32]io.Writer{}
 	args[1] = [][]byte{cache.AppendCompact(nil)}
 	args[2] = [][]byte{saved}

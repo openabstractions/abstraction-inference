@@ -101,12 +101,13 @@ func TestEmbedReturnsTheUpstreamVectorsInInputOrder(t *testing.T) {
 	}
 }
 
-// More inputs than the bound, an empty input and an out-of-range dimension
-// are invalid before any credential use or upstream request.
+// More inputs than a reply frame answers, an empty input and an
+// out-of-range dimension are invalid before any credential use or upstream
+// request.
 func TestEmbedBoundsAreInvalidBeforeSpend(t *testing.T) {
 	f := setup(t, router.WireOpenAICompatible, nil)
 	surveyed := f.applier.count()
-	many := make([]string, MaxEmbedInputs+1)
+	many := make([]string, MaxEmbedValues+1)
 	for i := range many {
 		many[i] = "x"
 	}

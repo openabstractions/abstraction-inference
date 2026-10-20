@@ -10,4 +10,6 @@ export declare class Refusal extends Error {
 
 export declare const ipcDefaultCallBudgetMs: number;
 
+export declare const ipcDefaultMaxFrame: number;
+
 export {};

@@ -116,7 +116,7 @@ func TestChat3LeafServedSetsAndCallerBoundaryOverIPC(t *testing.T) {
 			leaf := kind == "leaf" || kind == "designated" || kind == "not-designated" || kind == "unbound"
 			chat3 := leaf || kind == "application-local"
 			if chat3 {
-				want = append(want, inference.ChatV3Contract)
+				want = append(want, inference.ChatV3Contract, inference.ChatV4Contract)
 			}
 			if kind == "paired-remote" {
 				want = []string{inference.Contract, inference.EmbedContract}
@@ -176,7 +176,11 @@ func TestApplicationChat3RejectsInvalidHostBeforeAccept(t *testing.T) {
 		"bound-host":       func(h *Host) { h.binding.Host = "declared" },
 		"bound-generation": func(h *Host) { h.binding.BindingID = "generation" },
 		"any-placement":    func(h *Host) { h.placement = inference.ExecutionAny },
-		"remote-placement": func(h *Host) { h.placement = inference.ExecutionRemote },
+		// The hosted endpoint is unbound and serves chat@3; a bound one
+		// still refuses.
+		"bound-hosted": func(h *Host) {
+			h.placement, h.binding.BindingID = inference.ExecutionRemote, "generation"
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())

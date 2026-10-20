@@ -54,7 +54,7 @@ func (p *Provider) chatOutputRequest(host *router.Host, model string, req wire.R
 
 // chat3OutputOptions adds the model's reported output limit to chat@3 options
 // that leave max_output unset.
-func (p *Provider) chat3OutputOptions(host *router.Host, model string, options *wire.ChatOptions) *wire.ChatOptions {
+func (p *Provider) chat3OutputOptions(host *router.Host, model string, options *wire.ChatOptionsV4) *wire.ChatOptionsV4 {
 	if !reportedOutputApplies(host) || options != nil && options.MaxOutput > 0 {
 		return options
 	}
@@ -62,7 +62,7 @@ func (p *Provider) chat3OutputOptions(host *router.Host, model string, options *
 	if limit <= 0 {
 		return options
 	}
-	effective := wire.ChatOptions{}
+	effective := wire.ChatOptionsV4{}
 	if options != nil {
 		effective = *options
 	}

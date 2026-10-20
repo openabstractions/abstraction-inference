@@ -55,8 +55,12 @@ type operation struct {
 	// The operation lock guards publication and removal of this identity.
 	pendingChat *pendingChatStanding
 	// inputs are the content digests the request names as input, held until
-	// the request ends (INF-V4). Set before the operation is admitted.
+	// the request ends. Set before the operation is admitted; content its
+	// stored lists name joins under mu once a later check reads them.
 	inputs []string
+	// checked is set once the request's content check passed under its own
+	// subject: from then on every input it names is one that subject reads.
+	checked bool
 	// job is the durable job operation that owns this operation, named by a
 	// trusted runtime's JobExtension; it selects Provider.limits. Set before
 	// the operation is admitted.
@@ -117,6 +121,30 @@ func (op *operation) standingPeer() *identity.Peer {
 func newOperation(id string, subject Subject, host *router.Host, model, credential string, capacity int, started time.Time) *operation {
 	return &operation{id: id, subject: subject, host: host, placement: servedPlace(host), model: model, credential: credential, started: started,
 		profile: router.ProfileChat, capacity: capacity, observe: watch.NewGate(watch.DefaultWaiters), lastObserve: started, finished: make(chan struct{})}
+}
+
+// checkedInputs marks the request's named content as checked under its
+// subject.
+func (op *operation) checkedInputs() {
+	op.mu.Lock()
+	op.checked = true
+	op.mu.Unlock()
+}
+
+// nameInputs adds content the request names once its stored lists are read.
+func (op *operation) nameInputs(digests []string) {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	named := make(map[string]struct{}, len(op.inputs)+len(digests))
+	for _, digest := range op.inputs {
+		named[digest] = struct{}{}
+	}
+	for _, digest := range digests {
+		if _, ok := named[digest]; !ok {
+			named[digest] = struct{}{}
+			op.inputs = append(op.inputs, digest)
+		}
+	}
 }
 
 func (op *operation) isEnded() bool {
@@ -586,7 +614,7 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 		r.ChatUsage = &wire.ChatUsage{CacheRead: op.openAICacheRead}
 	}
 	if op.chat3 != nil {
-		r.ChatVersion = 3
+		r.ChatVersion = op.chat3.version
 		r.ChatInputSize = op.chat3.inputSize()
 		op.mu.Lock()
 		if terminal := op.chat3.terminal; terminal != nil {

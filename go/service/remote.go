@@ -49,8 +49,15 @@ func RemoteHandler(provider *inference.Provider, routes *router.Router, config R
 // receivers for one admitted call. The composing host owns framing, explicit
 // offered versions and profile admission. It must mark incoming execution leaf.
 func RemoteServices(ctx context.Context, peer remote.Peer, provider *inference.Provider, routes *router.Router, config RemoteConfig) ([]wire.ServedService, error) {
-	_, services, err := remoteServices(ctx, peer, provider, routes, config)
-	return services, err
+	r, services, err := remoteServices(ctx, peer, provider, routes, config)
+	if err != nil {
+		return nil, err
+	}
+	// A relaying runtime starts chats of any size on chat@4, or chat@3 when
+	// it is older.
+	v3 := &remoteChatV3{r}
+	chats := []wire.ServedService{&wire.ChatV3Dispatcher{Handler: v3}, &wire.ChatV4Dispatcher{Handler: &remoteChatV4{v3}}}
+	return append(append(services[:2:2], chats...), services[2:]...), nil
 }
 
 func remoteServices(ctx context.Context, peer remote.Peer, provider *inference.Provider, routes *router.Router, config RemoteConfig) (*remoteChat, []wire.ServedService, error) {

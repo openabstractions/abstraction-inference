@@ -131,7 +131,7 @@ type liveGatewayBound struct {
 
 func (b *liveGatewayBound) Subject() inference.Subject { return b.subject }
 func (*liveGatewayBound) Rung() string                 { return "fixture/live" }
-func (*liveGatewayBound) Peer() *identity.Peer         { return nil }
+func (*liveGatewayBound) Peer() *identity.Peer         { return fixturePeer }
 func (b *liveGatewayBound) Recheck() error {
 	b.checks.Add(1)
 	if b.revoked.Load() {

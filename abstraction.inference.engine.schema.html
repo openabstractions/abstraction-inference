@@ -19,7 +19,7 @@
 <p>Wire identity: <code>abstraction.inference/chat-engine@1</code></p>
 <p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
 <p>Request-response methods use ExchangeFrame. Replies carry version, service, method, ok and payload; success payload contains typed value (or an empty object for void). Error payload contains nonempty code and message, which may be empty. ServiceError preserves unknown codes. Unexpected handler failures become internal without private details; invalid results become invalid_result. Clients validate reply identity and result before exposing it. A malformed frame or transport failure remains a local error; the transport must associate each response with its exchange. C++ dispatchers are pure protocol bindings, not listening servers.</p>
-<p>Generate from a loaded model. messages arrive one record at a time, oldest first. texts holds, in order, each tool&#39;s description and parameters, then each message&#39;s text and reasoning, each as many bytes as its record names. media are the requests&#39; images and audio as read-only views, which Media names by index. The answer leaves through text and the reasoning the model&#39;s template separates from it through reasoning; each flush is one event, and the engine flushes at most once per engine step. TokenIds carry the ids of the flushed text. The handler returns Generated; a cancelled or failed call ends with the SDK&#39;s Done.</p>
+<p>Generate from a loaded model. messages arrive one record at a time, oldest first, and calls holds the history&#39;s tool calls one record each, in message order, as each message&#39;s call_count names. texts holds, in order, each tool&#39;s description and parameters, then each message&#39;s text, reasoning and the arguments of its tool calls that set arguments_bytes, each as many bytes as its record names, carried in pieces. media are the requests&#39; images and audio as read-only views, which Media names by index. The answer leaves through text and the reasoning the model&#39;s template separates from it through reasoning; each flush is one event, and the engine flushes at most once per engine step. TokenIds carry the ids of the flushed text. arguments carries the arguments of the calls in Generated that set arguments_bytes, in order, each as many bytes as arguments_bytes names. tool_calls carries each generated call, one record each, as the engine parses it; their count has no bound of OA&#39;s own. The handler returns Generated; a cancelled or failed call ends with the SDK&#39;s Done.</p>
 <h3><code>generate</code></h3><p><code>request-response</code> <code>Generated</code></p><ul>
 <li>Argument 1: <code>Generate</code> <code>request</code> (required, including zero/false/empty)</li>
 <li>Argument 2: <code>list&lt;Message&gt;</code> <code>messages</code> (required, including zero/false/empty)</li>
@@ -27,6 +27,9 @@
 <li>Argument 4: <code>list&lt;binary&gt;</code> <code>media</code> (required, including zero/false/empty)</li>
 <li>Argument 5: <code>binary</code> <code>text</code> (required, including zero/false/empty)</li>
 <li>Argument 6: <code>binary</code> <code>reasoning</code> (required, including zero/false/empty)</li>
+<li>Argument 7: <code>binary</code> <code>arguments</code> (required, including zero/false/empty)</li>
+<li>Argument 8: <code>list&lt;ToolCall&gt;</code> <code>calls</code> (required, including zero/false/empty)</li>
+<li>Argument 9: <code>list&lt;ToolCall&gt;</code> <code>tool_calls</code> (required, including zero/false/empty)</li>
 </ul>
 <p>Write the KV cache held for cache to saved, so a restarted engine can restore it (CC-L3 encrypts the saved bytes).</p>
 <h3><code>save_cache</code></h3><p><code>request-response</code> <code>void</code></p><ul>
@@ -81,6 +84,7 @@
 <tr><td>1</td><td><code>id</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
 <tr><td>2</td><td><code>name</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
 <tr><td>3</td><td><code>arguments</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>4</td><td><code>arguments_bytes</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-Message"><code>Message</code></h3>
 <p class="meta">unknown fields <code>grant</code></p>
@@ -93,6 +97,7 @@
 <tr><td>4</td><td><code>tool_calls</code></td><td><code>list&lt;ToolCall&gt;</code></td><td>optional · omitted when zero</td><td>—</td></tr>
 <tr><td>5</td><td><code>tool_call_id</code></td><td><code>string</code></td><td>optional · omitted when zero</td><td>—</td></tr>
 <tr><td>6</td><td><code>reasoning_bytes</code></td><td><code>i32</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>7</td><td><code>call_count</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-Tool"><code>Tool</code></h3>
 <p class="meta">unknown fields <code>grant</code></p>

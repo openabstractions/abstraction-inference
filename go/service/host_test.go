@@ -853,7 +853,7 @@ func endedIdle(records []inference.Record, operation string) bool {
 func TestNativeHostBoundsConcurrentConnectionsAndRecovers(t *testing.T) {
 	// A connection still sending its request holds no place; what bounds
 	// one caller's many half-sent requests is its charge for unread
-	// connections, which the branch 091/declared-waits brings.
+	// connections.
 	s, _, _ := serve(t, false)
 	entered, free := make(chan struct{}, 128), make(chan struct{}, 128)
 	stop := make(chan struct{})
@@ -889,7 +889,7 @@ func TestNativeHostBoundsConcurrentConnectionsAndRecovers(t *testing.T) {
 	call := func() {
 		go func() {
 			transport := listen.FrameClient{Endpoint: s.endpoint, Server: fixtureServer(s.endpoint),
-				Dialer: func(context.Context, string) (net.Conn, error) { return listen.Dial(s.endpoint) }}.WithDefaults(35*time.Second, MaxFrameBytes)
+				Dialer: func(context.Context, string) (net.Conn, error) { return listen.Dial(s.endpoint) }}.WithDefaults(eventWait(t), MaxFrameBytes)
 			_, err := wire.NewChatClient(transport).Start(request())
 			ended <- err
 		}()

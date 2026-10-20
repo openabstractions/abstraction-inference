@@ -37,6 +37,18 @@ func escByte(out []byte, c byte) []byte {
 	return append(out, c)
 }
 
+// reserve makes room for n more bytes, at least doubling: append grows a
+// large buffer by a quarter, and a frame of long strings would otherwise
+// leave about four times its size behind.
+func reserve(out []byte, n int) []byte {
+	if cap(out)-len(out) >= n {
+		return out
+	}
+	grown := make([]byte, len(out), 2*cap(out)+n)
+	copy(grown, out)
+	return grown
+}
+
 func num(out []byte, n int64) []byte {
 	if n == 0 {
 		return append(out, '0')
@@ -143,7 +155,7 @@ func rawmap(out []byte, m map[string]Raw, depth int) []byte {
 }
 
 func esc(out []byte, s string) []byte {
-	out = append(out, '"')
+	out = append(reserve(out, len(s)+2), '"')
 	for i := 0; i < len(s); i++ {
 		out = escByte(out, s[i])
 	}
@@ -1163,6 +1175,7 @@ type oaServiceFrame struct {
 	Method    string
 	Arguments Raw
 	TimeoutMs *int64
+	Park      *bool
 }
 
 type oaServiceReply struct {
@@ -1790,6 +1803,18 @@ func encOAServiceFrame(out []byte, v *oaServiceFrame, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = num(out, *v.TimeoutMs)
 	}
+	if v.Park != nil {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "park")
+		out = append(out, ':', ' ')
+		if *v.Park {
+			out = append(out, 't', 'r', 'u', 'e')
+		} else {
+			out = append(out, 'f', 'a', 'l', 's', 'e')
+		}
+	}
 	out = append(out, '\n')
 	out = pad(out, depth)
 	return append(out, '}')
@@ -1898,6 +1923,10 @@ type reader struct {
 	depth   int
 	limit   int
 	ceiling int
+	// proven is the max_encoded a check proved for the value that ends
+	// before provenEnd; a nested value with a limit at least as large is
+	// no larger and is not scanned again.
+	proven, provenEnd int
 }
 
 func (r *reader) depthLimit() int {
@@ -1939,33 +1968,65 @@ func (r *reader) enter() error {
 	return nil
 }
 
+// str reads a string in one copy: a string without escapes is its own
+// spelling, and one with escapes decodes into a buffer of its spelled length,
+// which no decoding exceeds.
 func (r *reader) str() (string, error) {
 	if r.at() != '"' {
 		return "", r.refuse("wrong_type")
 	}
 	r.pos++
-	var out []byte
+	start := r.pos
+	escaped, err := r.scanString()
+	if err != nil {
+		return "", err
+	}
+	end := r.pos
+	if !escaped {
+		return string(r.buf[start : end-1]), nil
+	}
+	out := make([]byte, 0, end-1-start)
+	for r.pos = start; r.pos < end-1; {
+		if r.buf[r.pos] != '\\' {
+			out = append(out, r.buf[r.pos])
+			r.pos++
+			continue
+		}
+		if out, err = r.escape(out); err != nil {
+			return "", err
+		}
+	}
+	r.pos = end
+	return string(out), nil
+}
+
+// scanString checks a string's spelling after its opening quote and moves
+// past its closing quote, allocating nothing. Escapes decode to valid UTF-8
+// and are ASCII as spelled, so the spelled bytes are valid UTF-8 exactly when
+// the decoded ones are.
+func (r *reader) scanString() (escaped bool, err error) {
+	start := r.pos
 	for {
 		if r.pos >= len(r.buf) {
-			return "", r.refuse("malformed")
+			return false, r.refuse("malformed")
 		}
 		c := r.buf[r.pos]
 		switch {
 		case c == '"':
 			r.pos++
-			if !validUTF8(out) {
-				return "", r.refuse("bad_string")
+			if !validUTF8(r.buf[start : r.pos-1]) {
+				return false, r.refuse("bad_string")
 			}
-			return string(out), nil
+			return escaped, nil
 		case c < 0x20:
-			return "", r.refuse("bad_string")
+			return false, r.refuse("bad_string")
 		case c == '\\':
-			var err error
-			if out, err = r.escape(out); err != nil {
-				return "", err
+			escaped = true
+			var scratch [4]byte
+			if _, err := r.escape(scratch[:0]); err != nil {
+				return false, err
 			}
 		default:
-			out = append(out, c)
 			r.pos++
 		}
 	}
@@ -2271,7 +2332,11 @@ func (r *reader) skipValue() error {
 // re-emits. A number is walked, never converted, so a value no host type holds
 // survives the reader that carried it.
 func (r *reader) skipString() error {
-	_, err := r.str()
+	if r.at() != '"' {
+		return r.refuse("wrong_type")
+	}
+	r.pos++
+	_, err := r.scanString()
 	return err
 }
 
@@ -2661,6 +2726,9 @@ func (c *compactEncodedCounter) check(out []byte, limit int) {
 }
 
 func (r *reader) checkEncodedSize(limit int) error {
+	if r.proven > 0 && limit >= r.proven && r.pos < r.provenEnd {
+		return nil
+	}
 	depth, quoted, escaped, count := r.depth, false, false, 0
 	for i := r.pos; i < len(r.buf); i++ {
 		if i-r.pos >= 1048576 {
@@ -2694,6 +2762,7 @@ func (r *reader) checkEncodedSize(limit int) error {
 			case '}', ']':
 				depth--
 				if depth <= r.depth {
+					r.proven, r.provenEnd = limit, i
 					return nil
 				}
 			}
@@ -4010,6 +4079,16 @@ func (r *reader) decodeOAServiceFrame() (*oaServiceFrame, error) {
 					return nil, err
 				}
 				v.TimeoutMs = &x
+			case "park":
+				if seen&32 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 32
+				x, err := r.boolean()
+				if err != nil {
+					return nil, err
+				}
+				v.Park = &x
 			default:
 				return nil, r.refuse("unknown_field")
 			}
@@ -4544,8 +4623,9 @@ func refusalRank(word string) int {
 type FrameWriter interface{ WriteFrame(frame []byte) error }
 type DispatchError string
 
-func (e DispatchError) Error() string { return string(e) }
-func servicePayload(frame []byte) (*oaServiceFrame, error) {
+func (e DispatchError) Error() string                      { return string(e) }
+func servicePayload(frame []byte) (*oaServiceFrame, error) { return servicePayloadMode(frame, false) }
+func servicePayloadMode(frame []byte, allowPark bool) (*oaServiceFrame, error) {
 	r := &reader{buf: frame}
 	r.ws()
 	v, err := r.decodeOAServiceFrame()
@@ -4558,6 +4638,14 @@ func servicePayload(frame []byte) (*oaServiceFrame, error) {
 	}
 	if v.Version != 1 {
 		return nil, DispatchError("unknown_version")
+	}
+	if v.Park != nil {
+		if !allowPark {
+			return nil, DispatchError("unknown_field")
+		}
+		if !*v.Park {
+			return nil, DispatchError("bad_value")
+		}
 	}
 	return v, nil
 }
@@ -5116,6 +5204,50 @@ func (c contextTransport) WriteFrame(frame []byte) error {
 	return t.WriteFrame(frame)
 }
 
+func (c contextTransport) ExchangeFrameParked(frame []byte, timed func(int64) ([]byte, error), parked func(*int64) ([]byte, error)) ([]byte, bool, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if t, ok := c.transport.(interface {
+		ExchangeFrameParkedContext(context.Context, []byte, func(int64) ([]byte, error), func(*int64) ([]byte, error)) ([]byte, bool, error)
+	}); ok {
+		return t.ExchangeFrameParkedContext(c.ctx, frame, timed, parked)
+	}
+	reply, err := c.ExchangeFrameTimed(frame, timed)
+	return reply, false, err
+}
+func exchangeParkedWait(t interface{}, frame []byte, v oaServiceFrame) ([]byte, bool, error) {
+	if x, ok := t.(interface {
+		ExchangeFrameParked([]byte, func(int64) ([]byte, error), func(*int64) ([]byte, error)) ([]byte, bool, error)
+	}); ok {
+		build := func(park bool, ms *int64) (out []byte, err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					if e, ok := p.(*Refusal); ok {
+						out = nil
+						err = e
+					} else {
+						panic(p)
+					}
+				}
+			}()
+			request := v
+			request.TimeoutMs = ms
+			if park {
+				request.Park = &park
+			}
+			out = encOAServiceFrame(nil, &request, 0)
+			if _, err = servicePayloadMode(out, park); err != nil {
+				return nil, err
+			}
+			return out, nil
+		}
+		return x.ExchangeFrameParked(frame, func(ms int64) ([]byte, error) { return build(false, &ms) }, func(ms *int64) ([]byte, error) { return build(true, ms) })
+	}
+	reply, err := exchangeTimed(t, frame, v)
+	return reply, false, err
+}
+
 type Models interface {
 	List(cursor string, limit int64) (ModelList, error)
 	Observe(version string, waitMs int64) (ModelListObservation, error)
@@ -5133,6 +5265,8 @@ type ModelsDispatcher struct {
 	// ends when the caller's connection closes or its timeout_ms runs out
 	// (CallContext). It answers in place of Handler.
 	HandlerFor func(ctx context.Context) Models
+	// ParkedObserve joins a validated local parked observation to its call.
+	ParkedObserve func(context.Context, *int64) (Models, error)
 }
 
 func (d *ModelsDispatcher) handler(ctx context.Context, v *oaServiceFrame) (Models, context.CancelFunc) {
@@ -5224,7 +5358,15 @@ func (c *ModelsClient) Observe(version string, waitMs int64) (result ModelListOb
 		return
 	}
 	var response []byte
-	response, err = exchangeTimed(c.transport, frame, v)
+	if args.WaitMs == 30000 {
+		var expired bool
+		response, expired, err = exchangeParkedWait(c.transport, frame, v)
+		if expired && err == nil {
+			return ModelListObservation{Outcome: ModelListObservationOutcomeUnchanged, Version: args.Version}, nil
+		}
+	} else {
+		response, err = exchangeTimed(c.transport, frame, v)
+	}
 	if err != nil {
 		return
 	}
@@ -5328,9 +5470,12 @@ func (d *ModelsDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 // context, which ends when the caller's connection closes; HandlerFor's handler
 // runs under it, ending also at the caller's timeout_ms.
 func (d *ModelsDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
-	v, err := servicePayload(frame)
+	v, err := servicePayloadMode(frame, d.ParkedObserve != nil)
 	if err != nil {
 		return nil, err
+	}
+	if v.Park != nil && (v.Service != "abstraction.inference/models@1" || v.Method != "Observe") {
+		return nil, DispatchError("unknown_field")
 	}
 	if v.Service == EndpointContract {
 		return DescribeEndpoint(frame, "", "", d)
@@ -5367,6 +5512,33 @@ func (d *ModelsDispatcher) ExchangeFrameContext(ctx context.Context, frame []byt
 		r.ws()
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		if v.Park != nil {
+			if args.WaitMs != 30000 {
+				return serviceReply(v, "", DispatchError("bad_value"))
+			}
+			h, e := d.ParkedObserve(ctx, v.TimeoutMs)
+			if e != nil {
+				return serviceReply(v, "", e)
+			}
+			payload, err := d.invokeObserve(h, args)
+			return serviceReply(v, payload, err)
+		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserve(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
 		}
 		h, done := d.handler(ctx, v)
 		defer done()

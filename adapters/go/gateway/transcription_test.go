@@ -36,11 +36,15 @@ func (*fakeTranscriber) CancelTranscription(context.Context, inference.Subject, 
 	return wire.Cancellation{Outcome: wire.CancelOutcomeCancelled}
 }
 
+// fixturePeer is the peer a fixture binding names, as a loopback binding
+// names the peer it bound: what a call holds counts for it.
+var fixturePeer = new(identity.Peer)
+
 type fixedBound struct{ subject inference.Subject }
 
 func (b fixedBound) Subject() inference.Subject { return b.subject }
 func (fixedBound) Rung() string                 { return "fixture/bound" }
-func (fixedBound) Peer() *identity.Peer         { return nil }
+func (fixedBound) Peer() *identity.Peer         { return fixturePeer }
 func (fixedBound) Recheck() error               { return nil }
 func (fixedBound) Close() error                 { return nil }
 

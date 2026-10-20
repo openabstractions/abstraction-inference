@@ -33,9 +33,8 @@ public:
   return page;
  }
 private:
- static constexpr std::uint32_t kTimeoutMs=10000;
  ipc::FrameTransport transport()const{
-  auto result=ipc::FrameTransport(endpoint_,kTimeoutMs,ipc::kDefaultMaxFrame).with_server_expectation(server_).with_cancellation(cancellation_);
+  auto result=ipc::FrameTransport(endpoint_,ipc::kNoCallLimit,ipc::kDefaultMaxFrame).with_server_expectation(server_).with_cancellation(cancellation_);
   return deadline_?result.with_call_deadline(*deadline_):result;
  }
  std::string endpoint_;

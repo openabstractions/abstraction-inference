@@ -11,12 +11,13 @@ import (
 	"time"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/chatversion"
 	acceptance "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
 type chat3RelayFixture struct {
-	starts             []wire.RequestV3
+	starts             []wire.RequestV4
 	windows, cancels   int
 	admission          wire.ChatAdmission
 	pages              []wire.ChatPage
@@ -28,7 +29,7 @@ func (f *chat3RelayFixture) GetHistoryWindow() (wire.ChatHistoryRead, error) {
 	f.windows++
 	return wire.ChatHistoryRead{Outcome: wire.ChatHistoryOutcomeAvailable, Window: &acceptance.HistoryWindow{HistoryEpoch: "remote-epoch"}}, nil
 }
-func (f *chat3RelayFixture) Start(request wire.RequestV3) (wire.ChatAdmission, error) {
+func (f *chat3RelayFixture) Start(request wire.RequestV4) (wire.ChatAdmission, error) {
 	if f.onStart != nil {
 		f.onStart()
 	}
@@ -66,7 +67,7 @@ func chat3RelayOperationFor(t *testing.T, p *Provider, subject Subject) *operati
 	}
 	p.chat3History.begin(e)
 	op := newOperation("relay-local", subject, &router.Host{Name: "lab/inner", Wire: router.WireRemote, Domain: "lab"}, "model", "", 32, p.cfg.Now())
-	op.chat3 = &chat3Run{request: r, history: e}
+	op.chat3 = &chat3Run{request: chatversion.Up(r), history: e}
 	return op
 }
 

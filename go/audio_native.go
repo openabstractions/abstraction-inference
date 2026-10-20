@@ -22,7 +22,7 @@ func (p *Provider) runNativeTranscription(ctx context.Context, op *operation, re
 	if !ok {
 		return transcriptionFailed(wire.ReplyOutcomeUnavailable, "native:transport")
 	}
-	if err := mediationcontent.Upload(ctx, transport, op.id+"-"+req.AudioDigest[7:19], req.AudioDigest, req.MediaType, audio, p.cfg.MaxAudioBytes); err != nil {
+	if err := mediationcontent.Upload(ctx, transport, op.id+"-"+req.AudioDigest[7:19], req.AudioDigest, req.MediaType, audio, int64(len(audio))); err != nil {
 		if ctx.Err() != nil {
 			return transcriptionFailed(wire.ReplyOutcomeCancelled, "caller")
 		}

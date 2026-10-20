@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -58,6 +57,9 @@ func imageBackendFailure(outcome wire.ReplyOutcome, reason string) imageBackendR
 
 func imageHTTPOutcome(status int) imageBackendReply {
 	switch {
+	case status == http.StatusRequestEntityTooLarge:
+		// The picture is larger than the host takes.
+		return imageBackendFailure(wire.ReplyOutcomeInvalid, imageTooLarge)
 	case status == http.StatusBadRequest || status == http.StatusNotFound || status == http.StatusUnprocessableEntity:
 		return imageBackendFailure(wire.ReplyOutcomeUnsupportedFeature, fmt.Sprintf("upstream:%d", status))
 	case status == http.StatusTooManyRequests || status >= 500:
@@ -75,6 +77,19 @@ func imageRequest(ctx context.Context, client *http.Client, method, address, con
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
+	return sendImageRequest(client, req, headers)
+}
+
+// formImageRequest posts body to address.
+func formImageRequest(ctx context.Context, client *http.Client, address string, body *formBody, headers map[string]string) (*http.Response, imageBackendReply) {
+	req, err := body.request(ctx, http.MethodPost, address)
+	if err != nil {
+		return nil, imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:address")
+	}
+	return sendImageRequest(client, req, headers)
+}
+
+func sendImageRequest(client *http.Client, req *http.Request, headers map[string]string) (*http.Response, imageBackendReply) {
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
@@ -107,18 +122,17 @@ func jsonImageRequest(ctx context.Context, client *http.Client, method, address 
 	return imageRequest(ctx, client, method, address, "application/json", bytes.NewReader(raw), headers)
 }
 
-func multipartImageBody(fields map[string]string, files map[string]resolvedImageInput) (*bytes.Buffer, string, error) {
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
+// multipartImageBody is an image request's form; its files are sent from
+// the buffers the call holds (formBody).
+func multipartImageBody(fields map[string]string, files map[string]resolvedImageInput) *formBody {
+	body := newFormBody()
 	keys := make([]string, 0, len(fields))
 	for key := range fields {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		if err := writer.WriteField(key, fields[key]); err != nil {
-			return nil, "", err
-		}
+		body.field(key, fields[key])
 	}
 	keys = keys[:0]
 	for key := range files {
@@ -131,18 +145,9 @@ func multipartImageBody(fields map[string]string, files map[string]resolvedImage
 		header := make(textproto.MIMEHeader)
 		header.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, key, key+ext))
 		header.Set("Content-Type", input.mediaType)
-		part, err := writer.CreatePart(header)
-		if err != nil {
-			return nil, "", err
-		}
-		if _, err := part.Write(input.data); err != nil {
-			return nil, "", err
-		}
+		body.file(header, input.data)
 	}
-	if err := writer.Close(); err != nil {
-		return nil, "", err
-	}
-	return &body, writer.FormDataContentType(), nil
+	return body
 }
 
 func decodeBase64Images(resp *http.Response) imageBackendReply {
@@ -196,11 +201,7 @@ func runOpenAIImage(ctx context.Context, client *http.Client, host *router.Host,
 	if req.MaskDigest != "" {
 		files["mask"] = inputs[req.MaskDigest]
 	}
-	body, contentType, err := multipartImageBody(fields, files)
-	if err != nil {
-		return imageBackendFailure(wire.ReplyOutcomeInvalid, "upstream:encoding")
-	}
-	resp, failed := imageRequest(ctx, client, http.MethodPost, address+"/edits", contentType, body, headers)
+	resp, failed := formImageRequest(ctx, client, address+"/edits", multipartImageBody(fields, files), headers)
 	if resp == nil {
 		return failed
 	}
@@ -216,13 +217,9 @@ func runStabilityImage(ctx context.Context, client *http.Client, host *router.Ho
 		files["image"] = inputs[req.ImageDigest]
 		files["mask"] = inputs[req.MaskDigest]
 	}
-	body, contentType, err := multipartImageBody(fields, files)
-	if err != nil {
-		return imageBackendFailure(wire.ReplyOutcomeInvalid, "upstream:encoding")
-	}
 	with := cloneStrings(headers)
 	with["Accept"] = "image/*"
-	resp, failed := imageRequest(ctx, client, http.MethodPost, endpoint, contentType, body, with)
+	resp, failed := formImageRequest(ctx, client, endpoint, multipartImageBody(fields, files), with)
 	clear(with)
 	if resp == nil {
 		return failed

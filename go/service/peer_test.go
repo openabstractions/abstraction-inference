@@ -238,7 +238,7 @@ func TestRemoteServicesKeepsSelectedAndLegacySetsSeparate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"abstraction.inference/chat@1", "abstraction.inference/embed@1", RouterContract}
+	want := []string{"abstraction.inference/chat@1", "abstraction.inference/embed@1", "abstraction.inference/chat@3", "abstraction.inference/chat@4", RouterContract}
 	if len(selected) != len(want) {
 		t.Fatalf("selected count %d", len(selected))
 	}

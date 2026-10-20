@@ -4,4 +4,5 @@
 export {
   Refusal,
   ipcDefaultCallBudgetMs,
+  ipcDefaultMaxFrame,
 } from "./internal.mjs";

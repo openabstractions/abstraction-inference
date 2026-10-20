@@ -23,7 +23,7 @@ func TestCredentialedUpstreamDoesNotFollowRedirect(t *testing.T) {
 	}))
 	defer origin.Close()
 
-	_, reply := post(context.Background(), &http.Client{}, origin.URL, map[string]any{"model": "m"}, map[string]string{"X-Api-Key": "upstream-secret"})
+	_, reply := post(context.Background(), &http.Client{}, origin.URL, map[string]any{"model": "m"}, map[string]string{"X-Api-Key": "upstream-secret"}, true)
 	if reply == nil || reply.Reason != "upstream:unreachable" {
 		t.Fatalf("redirect outcome: %+v", reply)
 	}
@@ -40,7 +40,7 @@ func TestCredentialedUpstreamDoesNotFollowRedirect(t *testing.T) {
 
 	// Calls without an applied credential keep ordinary HTTP redirects.
 	reached = false
-	resp, public := post(context.Background(), &http.Client{}, origin.URL, map[string]any{"model": "m"}, nil)
+	resp, public := post(context.Background(), &http.Client{}, origin.URL, map[string]any{"model": "m"}, nil, true)
 	if public != nil || !reached {
 		t.Fatalf("public redirect: reached=%v reply=%+v", reached, public)
 	}

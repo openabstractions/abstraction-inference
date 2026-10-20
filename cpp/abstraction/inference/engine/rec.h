@@ -80,6 +80,7 @@ struct Invocation {
     virtual std::vector<std::string_view> values(int param) const = 0;
     virtual std::istream& in(int param) = 0;
     virtual bool next_record(int param, std::string& record) = 0;
+    virtual bool put_record(int param, const std::string& record) = 0;
     virtual std::ostream& out(int param) = 0;
     virtual ReserveStream& reserve(int param) = 0;
     virtual Model model(int param) = 0;
@@ -104,6 +105,22 @@ private:
     Invocation& in_;
     int param_;
     std::string buf_;
+};
+
+// RecordWriter is an output stream of records: write sends one record to
+// the caller as it is written, and answers false once the call is cancelled
+// or its channel is gone, when the handler stops writing. A record encodes
+// within one frame; a larger one throws, and the call ends failed. The
+// stream ends when the handler returns.
+template <class T>
+class RecordWriter {
+public:
+    RecordWriter(Invocation& in, int param) : in_(in), param_(param) {}
+    bool write(const T& record) { return in_.put_record(param_, encode(record)); }
+
+private:
+    Invocation& in_;
+    int param_;
 };
 
 // Unsupported is a method the called service does not have.
@@ -439,19 +456,27 @@ struct Media {
 };
 
 // One tool call an assistant made: its id, the tool's name and its arguments as
-// JSON text.
+// JSON text. arguments carries a call's arguments up to 32 KiB. Larger
+// arguments leave arguments empty and set arguments_bytes, their length: a call
+// of the history sends them on generate's texts stream after its message's text
+// and reasoning, and a generated call on generate's arguments stream.
 struct ToolCall {
     std::string id;
     std::string name;
     std::string arguments;
+    std::optional<std::int32_t> arguments_bytes;
 };
 
 // One message of the conversation, one record of generate's messages stream.
 // The engine applies the model's own chat template and tokenizer. text_bytes
 // and reasoning_bytes are the lengths of the message's text and of an assistant
-// turn's replayed reasoning on generate's texts stream. media are the message's
-// inputs in order; tool_calls are an assistant's calls; tool_call_id names the
-// call a tool message answers.
+// turn's replayed reasoning on generate's texts stream, followed there by the
+// arguments of each of its calls that sets arguments_bytes. media are the
+// message's inputs in order. call_count is how many records of generate's calls
+// stream are this assistant message's calls, in order; a writer that sets it
+// leaves tool_calls empty, and tool_calls carries at most 16 calls for an
+// engine package from before the calls stream; tool_call_id names the call a
+// tool message answers.
 struct Message {
     Role role{};
     std::int32_t text_bytes = 0;
@@ -459,6 +484,7 @@ struct Message {
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;
     std::int32_t reasoning_bytes = 0;
+    std::optional<std::int32_t> call_count;
 };
 
 // One tool the model may call: its name, and the lengths of its description and
@@ -541,7 +567,11 @@ struct Usage {
 
 // The result of a generation that ran to its end: why it stopped, its usage,
 // the milliseconds of prompt processing, how many prompt tokens came from the
-// cache, and the tool calls the engine parsed from the output.
+// cache, and the tool calls the engine parsed from the output. An engine
+// package with generate's tool_calls stream sends its calls there and leaves
+// tool_calls empty; tool_calls carries at most 16 calls for a host from before
+// that stream. A call whose arguments_bytes is set leaves its arguments on
+// generate's arguments stream, in the order of its calls.
 struct Generated {
     Finish finish{};
     Usage usage;
@@ -624,7 +654,7 @@ inline void read(Reader& r, Media& v, int depth) {
             seen[2] = true;
             if (type != 5) detail::Reader::fail_at(at, "wrong_type");
             const std::int64_t value = r.zigzag(32);
-            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 63LL) detail::Reader::fail_at(at, "bad_value");
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 255LL) detail::Reader::fail_at(at, "bad_value");
             v.view = static_cast<std::int32_t>(value);
             break;
         }
@@ -667,6 +697,10 @@ inline void append(std::string& out, const ToolCall& v) {
     detail::put_bytes(out, v.name);
     detail::put_field(out, last, 3, 8);
     detail::put_bytes(out, v.arguments);
+    if (v.arguments_bytes.has_value()) {
+        detail::put_field(out, last, 4, 5);
+        detail::put_zigzag(out, *v.arguments_bytes);
+    }
     out.push_back('\0');
 }
 
@@ -674,7 +708,7 @@ namespace detail {
 inline void read(Reader& r, ToolCall& v, int depth) {
     if (depth > detail::kDepthLimit) r.fail("depth_exceeded");
     v = ToolCall{};
-    bool seen[3] = {};
+    bool seen[4] = {};
     int last = 0;
     for (;;) {
         const std::size_t at = r.pos;
@@ -708,6 +742,15 @@ inline void read(Reader& r, ToolCall& v, int depth) {
             const std::string_view raw = r.bytes();
             if (static_cast<std::int64_t>(raw.size()) > 32768LL) detail::Reader::fail_at(at, "bad_value");
             v.arguments = std::string(raw.begin(), raw.end());
+            break;
+        }
+        case 4: {
+            if (seen[3]) detail::Reader::fail_at(at, "duplicate_field");
+            seen[3] = true;
+            if (type != 5) detail::Reader::fail_at(at, "wrong_type");
+            const std::int64_t value = r.zigzag(32);
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 2147483647LL) detail::Reader::fail_at(at, "bad_value");
+            v.arguments_bytes = static_cast<std::int32_t>(value);
             break;
         }
         default:
@@ -771,6 +814,10 @@ inline void append(std::string& out, const Message& v) {
         detail::put_field(out, last, 6, 5);
         detail::put_zigzag(out, v.reasoning_bytes);
     }
+    if (v.call_count.has_value()) {
+        detail::put_field(out, last, 7, 5);
+        detail::put_zigzag(out, *v.call_count);
+    }
     out.push_back('\0');
 }
 
@@ -778,7 +825,7 @@ namespace detail {
 inline void read(Reader& r, Message& v, int depth) {
     if (depth > detail::kDepthLimit) r.fail("depth_exceeded");
     v = Message{};
-    bool seen[6] = {};
+    bool seen[7] = {};
     int last = 0;
     for (;;) {
         const std::size_t at = r.pos;
@@ -801,7 +848,7 @@ inline void read(Reader& r, Message& v, int depth) {
             seen[1] = true;
             if (type != 5) detail::Reader::fail_at(at, "wrong_type");
             const std::int64_t value = r.zigzag(32);
-            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 67108864LL) detail::Reader::fail_at(at, "bad_value");
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 2147483647LL) detail::Reader::fail_at(at, "bad_value");
             v.text_bytes = static_cast<std::int32_t>(value);
             break;
         }
@@ -810,7 +857,7 @@ inline void read(Reader& r, Message& v, int depth) {
             seen[2] = true;
             if (type != 9) detail::Reader::fail_at(at, "wrong_type");
             const std::size_t n = r.list(12);
-            if (static_cast<std::int64_t>(n) > 64LL) detail::Reader::fail_at(at, "bad_value");
+            if (static_cast<std::int64_t>(n) > 256LL) detail::Reader::fail_at(at, "bad_value");
             v.media.resize(n);
             for (auto& item : v.media) {
                 read(r, item, depth + 1);
@@ -843,8 +890,17 @@ inline void read(Reader& r, Message& v, int depth) {
             seen[5] = true;
             if (type != 5) detail::Reader::fail_at(at, "wrong_type");
             const std::int64_t value = r.zigzag(32);
-            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 67108864LL) detail::Reader::fail_at(at, "bad_value");
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 2147483647LL) detail::Reader::fail_at(at, "bad_value");
             v.reasoning_bytes = static_cast<std::int32_t>(value);
+            break;
+        }
+        case 7: {
+            if (seen[6]) detail::Reader::fail_at(at, "duplicate_field");
+            seen[6] = true;
+            if (type != 5) detail::Reader::fail_at(at, "wrong_type");
+            const std::int64_t value = r.zigzag(32);
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 2147483647LL) detail::Reader::fail_at(at, "bad_value");
+            v.call_count = static_cast<std::int32_t>(value);
             break;
         }
         default:
@@ -916,7 +972,7 @@ inline void read(Reader& r, Tool& v, int depth) {
             seen[1] = true;
             if (type != 5) detail::Reader::fail_at(at, "wrong_type");
             const std::int64_t value = r.zigzag(32);
-            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 67108864LL) detail::Reader::fail_at(at, "bad_value");
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 2147483647LL) detail::Reader::fail_at(at, "bad_value");
             v.description_bytes = static_cast<std::int32_t>(value);
             break;
         }
@@ -925,7 +981,7 @@ inline void read(Reader& r, Tool& v, int depth) {
             seen[2] = true;
             if (type != 5) detail::Reader::fail_at(at, "wrong_type");
             const std::int64_t value = r.zigzag(32);
-            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 67108864LL) detail::Reader::fail_at(at, "bad_value");
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 2147483647LL) detail::Reader::fail_at(at, "bad_value");
             v.parameters_bytes = static_cast<std::int32_t>(value);
             break;
         }
@@ -1834,8 +1890,8 @@ struct ChatEngine {
     ChatEngine(const ChatEngine&) = delete;
     ChatEngine& operator=(const ChatEngine&) = delete;
     virtual ~ChatEngine() = default;
-    // Generate from a loaded model. messages arrive one record at a time, oldest first. texts holds, in order, each tool's description and parameters, then each message's text and reasoning, each as many bytes as its record names. media are the requests' images and audio as read-only views, which Media names by index. The answer leaves through text and the reasoning the model's template separates from it through reasoning; each flush is one event, and the engine flushes at most once per engine step. TokenIds carry the ids of the flushed text. The handler returns Generated; a cancelled or failed call ends with the SDK's Done.
-    virtual Generated generate(const Generate& request, ::abstraction::engine::Records<Message>& messages, std::istream& texts, const std::vector<::abstraction::engine::View>& media, std::ostream& text, std::ostream& reasoning, const std::function<void(const TokenIds&)>& emit, const ::abstraction::engine::Cancellation& cancellation) = 0;
+    // Generate from a loaded model. messages arrive one record at a time, oldest first, and calls holds the history's tool calls one record each, in message order, as each message's call_count names. texts holds, in order, each tool's description and parameters, then each message's text, reasoning and the arguments of its tool calls that set arguments_bytes, each as many bytes as its record names, carried in pieces. media are the requests' images and audio as read-only views, which Media names by index. The answer leaves through text and the reasoning the model's template separates from it through reasoning; each flush is one event, and the engine flushes at most once per engine step. TokenIds carry the ids of the flushed text. arguments carries the arguments of the calls in Generated that set arguments_bytes, in order, each as many bytes as arguments_bytes names. tool_calls carries each generated call, one record each, as the engine parses it; their count has no bound of OA's own. The handler returns Generated; a cancelled or failed call ends with the SDK's Done.
+    virtual Generated generate(const Generate& request, ::abstraction::engine::Records<Message>& messages, std::istream& texts, const std::vector<::abstraction::engine::View>& media, std::ostream& text, std::ostream& reasoning, std::ostream& arguments, ::abstraction::engine::Records<ToolCall>& calls, ::abstraction::engine::RecordWriter<ToolCall>& tool_calls, const std::function<void(const TokenIds&)>& emit, const ::abstraction::engine::Cancellation& cancellation) = 0;
     // Write the KV cache held for cache to saved, so a restarted engine can restore it (CC-L3 encrypts the saved bytes).
     virtual void save_cache(const CacheKey& cache, std::ostream& saved, const ::abstraction::engine::Cancellation& cancellation) = 0;
     // Restore a saved KV cache for cache from a read-only view of the saved bytes.
@@ -1850,8 +1906,10 @@ inline std::optional<std::string> dispatch(ChatEngine& h, ::abstraction::engine:
         Generate a1;
         decode(::abstraction::engine::detail::one(in, 1), a1);
         ::abstraction::engine::Records<Message> a2(in, 2);
+        ::abstraction::engine::Records<ToolCall> a8(in, 8);
+        ::abstraction::engine::RecordWriter<ToolCall> a9(in, 9);
         auto emit = [&in](const TokenIds& e) { in.event(encode(e)); };
-        return encode(h.generate(a1, a2, in.in(3), ::abstraction::engine::detail::views(in, 4), in.out(5), in.out(6), emit, in.cancellation()));
+        return encode(h.generate(a1, a2, in.in(3), ::abstraction::engine::detail::views(in, 4), in.out(5), in.out(6), in.out(7), a8, a9, emit, in.cancellation()));
     }
     if (in.method() == "save_cache") {
         CacheKey a1;

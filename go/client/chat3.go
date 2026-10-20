@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/chatversion"
 	acceptance "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	rights "github.com/openabstractions/abstraction-rights/go/abstraction/rights/api"
 	"math"
@@ -12,7 +13,11 @@ import (
 )
 
 // ChatV3 calls chat@3 once per explicit Start. The caller persists identity before sending.
-type ChatV3 struct{ transport listen.FrameClient }
+type ChatV3 struct {
+	transport listen.FrameClient
+	// store, when set, carries a request larger than one frame (WithStore).
+	store *ChatV3Store
+}
 type RequestIdentity = acceptance.RequestIdentity
 type HistoryWindow = acceptance.HistoryWindow
 type RefusalDetail = rights.RefusalDetail
@@ -41,6 +46,10 @@ func ParseRefusalDecision(s string) (RefusalDecision, bool) { return rights.Pars
 func ParseRefusalAsk(s string) (RefusalAsk, bool)           { return rights.ParseRefusalAsk(s) }
 
 type RequestV3 = wire.RequestV3
+type RequestV4 = wire.RequestV4
+type ChatContentV4 = wire.ChatContentV4
+type ChatOptionsV4 = wire.ChatOptionsV4
+type ChatReasoningV4 = wire.ChatReasoningV4
 type ChatAdmission = wire.ChatAdmission
 type ChatPage = wire.ChatPage
 type ChatEvent = wire.ChatEvent
@@ -90,13 +99,28 @@ type ServedBy = wire.ServedBy
 type ServedPlace = wire.ServedPlace
 
 func NewChatV3WithTransport(t listen.FrameClient) *ChatV3 {
-	return &ChatV3{t.WithDefaults(callMargin, 1<<20)}
+	return &ChatV3{transport: t.WithDefaults(callMargin, 1<<20)}
 }
 func (c *ChatV3) Start(ctx context.Context, r wire.RequestV3) (wire.ChatAdmission, error) {
 	if e := ctx.Err(); e != nil {
 		return wire.ChatAdmission{}, e
 	}
+	if c.store != nil {
+		return c.startStored(ctx, chatversion.Up(r))
+	}
 	return wire.NewChatV3Client(c.transport.WithContext(ctx)).Start(r)
+}
+
+// StartV4 starts a chat@4 request: through the store when it has one, and
+// on chat@3 against a runtime before 0.9.1.
+func (c *ChatV3) StartV4(ctx context.Context, r wire.RequestV4) (wire.ChatAdmission, error) {
+	if e := ctx.Err(); e != nil {
+		return wire.ChatAdmission{}, e
+	}
+	if c.store != nil {
+		return c.startStored(ctx, r)
+	}
+	return c.startV4(ctx, r)
 }
 func (c *ChatV3) GetHistoryWindow(ctx context.Context) (wire.ChatHistoryRead, error) {
 	if e := ctx.Err(); e != nil {
@@ -442,6 +466,8 @@ func ChatGuaranteeValues() []ChatGuarantee { return wire.ChatGuaranteeValues() }
 const (
 	SealOmissionEncodedSize        = wire.SealOmissionEncodedSize
 	SealOmissionIncompatibleOrigin = wire.SealOmissionIncompatibleOrigin
+	SealOmissionReasoningOff       = wire.SealOmissionReasoningOff
+	SealOmissionIncompleteHistory  = wire.SealOmissionIncompleteHistory
 )
 
 func SealOmissionValues() []SealOmission { return wire.SealOmissionValues() }

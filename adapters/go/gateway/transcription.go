@@ -3,17 +3,15 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
-	digestfmt "github.com/openabstractions/abstraction-storage/go/digest"
 	"io"
 	"net/http"
 	"strings"
 
 	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/inputprofile"
 )
 
 func audioType(data []byte) string {
@@ -34,63 +32,57 @@ func audioType(data []byte) string {
 	return ""
 }
 
+// transcriptionStoreFailure answers a recording the store did not take.
+// reason is the refusal's reason for ContentForbidden.
+func (w *Window) transcriptionStoreFailure(rw http.ResponseWriter, b Bound, model string, outcome inference.ContentOutcome, reason string) {
+	s := b.Subject()
+	switch outcome {
+	case inference.ContentForbidden:
+		w.record(inference.Record{Profile: "transcription", Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "forbidden", Reason: storeRefusedReason})
+		refusalOf("forbidden", reason).write(rw)
+	case inference.ContentUnknown:
+		w.transcriptionBadRequest(rw, b, model, "media_type")
+	case inference.ContentTooLarge:
+		w.record(inference.Record{Profile: "transcription", Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "invalid", Reason: "content:too-large"})
+		writeError(rw, http.StatusBadRequest, "invalid", "audio is too large")
+	default:
+		w.record(inference.Record{Profile: "transcription", Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "unavailable", Reason: "content:write"})
+		writeError(rw, http.StatusServiceUnavailable, "unavailable", "content store is unavailable")
+	}
+}
+
 func (w *Window) transcriptionBadRequest(rw http.ResponseWriter, b Bound, model, reason string) {
 	s := b.Subject()
 	w.record(inference.Record{Profile: "transcription", Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "invalid", Reason: reason})
 	writeError(rw, http.StatusBadRequest, "invalid", reason)
 }
 
-// openAITranscription translates a bounded multipart upload into a digest
+// openAITranscription translates a multipart upload into a digest
 // reference, stores it under the original caller's content.write policy, and
-// then starts transcription. Start independently requires content.read.
+// then starts transcription. The recording is stored as it arrives; the
+// host's own limits on its size pass through. Start independently requires
+// content.read.
 func (w *Window) openAITranscription(rw http.ResponseWriter, r *http.Request, b Bound, grant Grant) {
-	r.Body = http.MaxBytesReader(rw, r.Body, MaxTranscriptionBodyBytes)
-	mr, err := r.MultipartReader()
-	if err != nil {
-		w.transcriptionBadRequest(rw, b, "", "multipart")
+	form, failed := w.readForm(rw, r, b, map[string]string{"file": inputprofile.Audio})
+	if failed != nil {
+		switch {
+		case w.answerForm(rw, r, failed):
+		case failed.field != "":
+			w.transcriptionBadRequest(rw, b, "", failed.field)
+		default:
+			w.transcriptionStoreFailure(rw, b, "", failed.stored, failed.reason)
+		}
 		return
 	}
-	fields := map[string][]string{}
-	var audio []byte
-	for {
-		part, nextErr := mr.NextPart()
-		if errors.Is(nextErr, io.EOF) {
-			break
-		}
-		if nextErr != nil {
-			w.transcriptionBadRequest(rw, b, "", "multipart")
-			return
-		}
-		name := part.FormName()
-		if name == "file" {
-			if audio != nil {
-				//unchecked: mime/multipart.Part.Close always returns nil
-				part.Close()
-				w.transcriptionBadRequest(rw, b, "", "file")
-				return
-			}
-			audio, err = io.ReadAll(io.LimitReader(part, (16<<20)+1))
-		} else {
-			var raw []byte
-			raw, err = io.ReadAll(io.LimitReader(part, 4097))
-			if len(raw) > 4096 {
-				err = errors.New("field too large")
-			}
-			fields[name] = append(fields[name], string(raw))
-		}
-		//unchecked: mime/multipart.Part.Close always returns nil
-		part.Close()
-		if err != nil {
-			w.transcriptionBadRequest(rw, b, "", "multipart")
-			return
-		}
-	}
+	defer form.release()
+	fields := form.fields
 	model := first(fields["model"])
-	if len(audio) == 0 || len(audio) > 16<<20 || model == "" {
+	file := form.files["file"]
+	if file == nil || file.size == 0 || model == "" {
 		w.transcriptionBadRequest(rw, b, model, "file")
 		return
 	}
-	mediaType := audioType(audio)
+	mediaType := audioType(file.head)
 	if mediaType == "" {
 		w.transcriptionBadRequest(rw, b, model, "media_type")
 		return
@@ -131,38 +123,21 @@ func (w *Window) openAITranscription(rw http.ResponseWriter, r *http.Request, b 
 		writeError(rw, http.StatusForbidden, "forbidden", "the connection no longer answers for the program that opened it")
 		return
 	}
-	sum := sha256.Sum256(audio)
-	digest := digestfmt.Hex(sum[:])
-	req := wire.TranscriptionRequest{Model: model, AudioDigest: digest, MediaType: mediaType, Language: first(fields["language"]), Timestamps: mode}
+	req := wire.TranscriptionRequest{Model: model, AudioDigest: file.digest, MediaType: mediaType, Language: first(fields["language"]), Timestamps: mode}
 	if grant.Credential != "" {
 		req.Guarantees, req.Credential = []wire.RequestGuarantee{wire.RequestGuaranteeHostedAllowed}, grant.Credential
 	} else {
 		req.Guarantees = []wire.RequestGuarantee{wire.RequestGuaranteeLocalOnly}
 	}
 	transcriber := w.cfg.Chat.(Transcriber)
-	// The upload is stored inside the start's hold: a store refused for want
-	// of input:audio holds for its question like a refused start (INF-W10).
-	a, stored := w.startStored(r, routed(r.Context(), b), b, model, "transcription", func(ctx context.Context) inference.ContentOutcome {
-		return w.cfg.StoreContent(ctx, b.Subject(), digest, audio)
-	}, func(ctx context.Context) wire.Admission {
+	// A recording read whole is stored inside the start's hold: a store
+	// refused for want of input:audio holds for its question like a refused
+	// start.
+	a, stored := w.startStored(r, routed(r.Context(), b), b, model, "transcription", w.storeForm(b, form, "file"), func(ctx context.Context) wire.Admission {
 		return transcriber.StartTranscription(ctx, b.Subject(), req)
 	})
-	switch stored {
-	case inference.ContentResolved:
-	case inference.ContentForbidden:
-		s := b.Subject()
-		w.record(inference.Record{Profile: "transcription", Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "forbidden", Reason: storeRefusedReason})
-		refusalOf("forbidden", a.Reason).write(rw)
-		return
-	case inference.ContentTooLarge:
-		s := b.Subject()
-		w.record(inference.Record{Profile: "transcription", Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "invalid", Reason: "content:too-large"})
-		writeError(rw, http.StatusBadRequest, "invalid", "audio is too large")
-		return
-	default:
-		s := b.Subject()
-		w.record(inference.Record{Profile: "transcription", Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "unavailable", Reason: "content:write"})
-		writeError(rw, http.StatusServiceUnavailable, "unavailable", "content store is unavailable")
+	if stored != inference.ContentResolved {
+		w.transcriptionStoreFailure(rw, b, model, stored, a.Reason)
 		return
 	}
 	if a.Outcome != wire.StartOutcomeAccepted {

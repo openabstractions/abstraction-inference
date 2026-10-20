@@ -9,6 +9,7 @@ import (
 	"time"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/chatversion"
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
@@ -108,11 +109,11 @@ func TestChat3FreeCapacityPolicyAndRelay(t *testing.T) {
 	r.Target = wire.ChatTarget{SelectionPolicy: "title"}
 	r.Content.Credential = ""
 	r.Content.Guarantees = []wire.ChatGuarantee{wire.ChatGuaranteeLocalOnly, wire.ChatGuaranteeFreeCapacity}
-	if reason := validateChat3Request(r); reason != "" {
+	if reason := validateChat3Request(chatversion.Up(r)); reason != "" {
 		t.Fatal(reason)
 	}
 	r.Content.Guarantees = append(r.Content.Guarantees, wire.ChatGuaranteeFreeCapacity)
-	if reason := validateChat3Request(r); reason == "" {
+	if reason := validateChat3Request(chatversion.Up(r)); reason == "" {
 		t.Fatal("duplicate restriction admitted")
 	}
 	for _, wireKind := range []string{router.WireNative, router.WireRemote} {

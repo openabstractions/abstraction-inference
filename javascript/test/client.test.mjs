@@ -1,3 +1,4 @@
+import '../../../abstraction-identity/javascript/test/runtime-isolation.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFileSync} from 'node:fs';

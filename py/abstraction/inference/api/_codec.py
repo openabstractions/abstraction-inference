@@ -284,6 +284,8 @@ class ChatReasoningLevel(_StrEnum):
 class SealOmission(_StrEnum):
     ENCODED_SIZE = "encoded_size"
     INCOMPATIBLE_ORIGIN = "incompatible_origin"
+    REASONING_OFF = "reasoning_off"
+    INCOMPLETE_HISTORY = "incomplete_history"
 
 
 class ServedPlace(_StrEnum):
@@ -751,7 +753,8 @@ class Admission:
     retained_deltas deltas stay readable. Every refusal carries the same reason
     words as Reply, an empty operation, host and model, and zero bounds.
     exhausted means the caller's concurrent operations are at the provider's
-    bound."""
+    bound. unavailable may carry integration_update:<app>: an installed
+    integration that brings this capability waits for its update."""
 
     outcome: StartOutcome | None = None
     reason: str = ""
@@ -909,6 +912,40 @@ class ChatOptions:
 
 
 @dataclasses.dataclass(kw_only=True)
+class ChatReasoningV4:
+    """The caller's reasoning choice. budget is a token cap on reasoning: where the
+    model takes a budget it wins over level, and elsewhere it is ignored and
+    reported in ChatResult reasoning_applied. An unsupported choice never
+    refuses the call; the answer proceeds and reasoning_applied says what
+    happened."""
+
+    level: ChatReasoningLevel | str = ""
+    budget: int | None = None
+
+
+@dataclasses.dataclass(kw_only=True)
+class ChatOptionsV4:
+    """chat@4 controls, as ChatOptions, with reasoning in ChatReasoningV4.
+    max_output is the total generated-output token cap, including reasoning
+    where the provider counts it; zero keeps the provider default. reasoning is
+    the caller's reasoning level and optional reasoning budget; absent sends no
+    reasoning parameter, and the model reasons as it does by itself. stop
+    retains the existing eight-sequence bound. JSON Schema and stop payload
+    ceilings derive from IPC-F1; the whole request must fit one frame. Required
+    tool/schema semantics are checked against router-owned capabilities before
+    upstream bytes. No option promises an answer or increases a declared
+    cost/resource/operation bound."""
+
+    max_output: int = 0
+    temperature: Temperature | None = None
+    stop: list[str] = dataclasses.field(default_factory=list)
+    json_schema: str = ""
+    tool_choice: ChatToolChoice | None = None
+    parallel_tools: bool | None = None
+    reasoning: ChatReasoningV4 | None = None
+
+
+@dataclasses.dataclass(kw_only=True)
 class ChatPart:
     """One append to a uint32-indexed output block. text belongs to text,
     reasoning, reasoning_summary or model_refusal; arguments belongs to
@@ -935,13 +972,16 @@ class ChatBlockEnd:
 
 @dataclasses.dataclass(kw_only=True)
 class ReasoningSeal:
-    """Byte-preserved replay material for its originating wire family, never
-    display text. The 512 KiB raw byte bound is the largest power of two whose
-    base64 leaves at least one quarter of IPC-F1's 1 MiB frame for
-    envelope/block fields. Whole events also enforce their encoded ceiling.
-    Oversized or incompatible material is omitted whole, audited and named by
-    SealOmission; the answer still completes. OA never truncates or reconstructs
-    a seal."""
+    """Replay material for its originating wire family, never display text. The 512
+    KiB raw byte bound is the largest power of two whose base64 leaves at least
+    one quarter of IPC-F1's 1 MiB frame for envelope/block fields. Whole events
+    also enforce their encoded ceiling. Oversized or incompatible material is
+    omitted whole, audited and named by SealOmission; the answer still
+    completes. On a wire that takes earlier turns' seals all or none, every
+    earlier seal of a chat is omitted as incomplete_history when an earlier
+    assistant turn of that chat carries none. OA never truncates a seal. A seal
+    of a wire family that carries seals as JSON may be sent re-encoded from its
+    checked fields; any other seal is sent byte for byte."""
 
     origin: str = ""
     bytes: bytes = b""
@@ -974,9 +1014,13 @@ class ChatInputPart:
     distinct from output reasoning blocks. Images carry a CONV-T3
     sha256:lowercase-hex or sha512:lowercase-hex reference, never image bytes,
     and one of image/png, image/jpeg, image/gif or image/webp. Tool name retains
-    its 64-byte grammar; text, call id and argument ceilings are the largest
-    request an endpoint may state. The service checks kind-specific fields
-    before any lookup or spend. Old Part is unchanged."""
+    its 64-byte grammar; text, call id and arguments hold at most 1,048,576
+    bytes. The service checks kind-specific fields before any lookup or spend.
+    Old Part is unchanged. In chat@4, a text, tool_call or tool_result part may
+    name its text or arguments by digest instead: sha256: and 64 lowercase hex
+    digits of their UTF-8 bytes, stored as a message list is. Leave media_type
+    empty; a tool_call keeps call_id and name. chat@3 refuses such a part as
+    invalid (part:text)."""
 
     kind: PartKind | None = None
     text: str = ""
@@ -1071,6 +1115,79 @@ class RequestV3:
 
 
 @dataclasses.dataclass(kw_only=True)
+class ChatContentV4:
+    """chat@4 content, as ChatContent, with options in ChatOptionsV4 and stored
+    message lists. A stored list of earlier chat messages, named sha256: and the
+    64 lowercase hex digits of the SHA-256 of its bytes. The bytes are [ , each
+    message as a generated OpenAbstractions client writes it in a request,
+    joined by commas, and ], with no spaces and no final newline: at least one
+    message and at most 1,048,576 bytes. OpenAbstractions client libraries cut,
+    store and name the lists inside Start. A client of its own asks the storage
+    content reader which lists it lacks (Missing), then stores those with the
+    content writer (Begin, Append, Commit). Only requests from the program that
+    stored a list can use it, and the store drops it about ten minutes after its
+    last use. message_lists are earlier messages stored ahead of the request,
+    oldest list first, and messages follow them. messages holds at least the
+    newest message, or is empty when the newest message ends the last message
+    list; a request with neither messages nor message_lists is invalid with
+    reason messages:none. tool_lists are tools stored the same way, each list [
+    , each tool as a generated client writes it, joined by commas, and ]; tools
+    follow the listed tools. A list passes 1,048,576 bytes only when it holds
+    one item that alone passes one frame. A list that is missing, or that
+    another program stored, makes Start answer invalid with reason
+    content:unknown; store it again and send again. Extensions retain
+    <owner>/<name> keys up to 128 bytes; their value and entry-count ceilings
+    derive from the one-frame input limit, independently enforced over the whole
+    request. Guarantees are distinct and required extensions must name present
+    keys. For selection_policy, credential stays empty and guarantees contains
+    only distinct local_only and free_capacity caller restrictions; duplicate,
+    hosted_allowed or any other inline policy guarantee is invalid.
+    Free_capacity is retained through native and remote relays and a model
+    server without enforcement refuses before effects. This restriction
+    intersects the stored candidate and the endpoint placement through the
+    existing caller-guarantee owner. A hosted candidate refuses before survey,
+    credential or admission and never falls back to another candidate. Facade
+    service scope alone never protects model placement. Stored candidates retain
+    authority, subject to live rights and budget checks."""
+
+    messages: list[ChatMessage] = dataclasses.field(default_factory=list)
+    tools: list[ChatTool] = dataclasses.field(default_factory=list)
+    options: ChatOptionsV4 | None = None
+    extensions: dict[str, str] = dataclasses.field(default_factory=dict)
+    required_extensions: list[str] = dataclasses.field(default_factory=list)
+    guarantees: list[ChatGuarantee | str] = dataclasses.field(default_factory=list)
+    credential: str = ""
+    message_lists: list[str] = dataclasses.field(default_factory=list)
+    tool_lists: list[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(kw_only=True)
+class RequestV4:
+    """One chat@4 request. Persist the Job-owned identity and canonical body before
+    first send; key is scoped to the attested caller and this contract. Identity
+    carries the owner-issued history epoch and explicit attempt under
+    JOB-A2..A5. Body equality is this record's canonical compact encoding
+    excluding identity. model_ref is an optional CONV-T3 digest; until
+    descriptor resolution exists, setting it refuses unsupported before upstream
+    bytes. conversation is a caller-local label granting no authority. The
+    service derives cache scope as a CONV-T3 digest of the attested account,
+    attested program and label; an absent label retains the account/program
+    partition without chat affinity. Selection is service-owned and never
+    retried after acceptance or a possible send. Every request fits the size its
+    endpoint states (IPC-S6). A request travels as one message of at most
+    1,048,576 bytes; longer content goes in message_lists and parts by digest. A
+    retry is compared by those digests, so send it with the same lists and
+    digests as the first attempt."""
+
+    identity: _dependency_acceptance.RequestIdentity = dataclasses.field(default_factory=_Imported0)
+    target: ChatTarget = dataclasses.field(default_factory=ChatTarget)
+    content: ChatContentV4 = dataclasses.field(default_factory=ChatContentV4)
+    model_ref: str = ""
+    conversation: str = ""
+    use: ChatUse | None = None
+
+
+@dataclasses.dataclass(kw_only=True)
 class ChatTiming:
     """Timing is measured by the runtime named in served_by and copied from its
     inference operation record. At a relaying runtime these values are delegated
@@ -1093,10 +1210,10 @@ class ChatTiming:
 
 @dataclasses.dataclass(kw_only=True)
 class ChatReasoningApplied:
-    """The reasoning a chat@3 answer ran with. level and budget are what the model
-    was given, or the model's own default when the caller named none; effort
-    repeats level when it is none, low, medium or high, and is absent for max
-    and on. support says what became of the effort, and budget_support of a
+    """The reasoning a chat@3 or chat@4 answer ran with. level and budget are what
+    the model was given, or the model's own default when the caller named none;
+    effort repeats level when it is none, low, medium or high, and is absent for
+    max and on. support says what became of the effort, and budget_support of a
     budget the caller named. A display fact; it grants nothing."""
 
     effort: ChatReasoningEffort | None = None
@@ -1237,13 +1354,16 @@ class PreloadReply:
 
 @dataclasses.dataclass(kw_only=True)
 class EmbedRequest:
-    """model is a model family or alias as in Request. inputs is 1..64 texts of
-    1..32768 bytes each. dimensions, when not zero, is 1..4096 and asks the host
-    for vectors of that length; a reply of another length reads unavailable with
-    reason upstream:dimensions. guarantees and credential select hosts and spend
+    """model is a model family or alias as in Request. inputs is one or more texts,
+    as many and as long as the encoded request's one 1 MiB control frame
+    (IPC-F1) holds; a library splits a larger batch into calls of one frame, and
+    a text longer than the model's context is the host's overflow. dimensions,
+    when not zero, is 1..131072, the float32 count whose base64 still fits one
+    reply frame with its envelope (IPC-F1), and asks the host for vectors of
+    that length; a reply of another length reads unavailable with reason
+    upstream:dimensions. guarantees and credential select hosts and spend
     exactly as in Request. extensions holds vendor-prefixed keys <owner>/<name>
-    with string values that a host ignores unless it knows them. The encoded
-    request fits one 1 MiB control frame."""
+    with string values that a host ignores unless it knows them."""
 
     model: str = ""
     inputs: list[str] = dataclasses.field(default_factory=list)
@@ -1524,7 +1644,8 @@ class ImageReply:
     """The terminal result of one image operation. Completed carries exactly count
     ordered deliveries equal to the streamed image_result deltas and images is
     the charged output count. Other outcomes carry no deliveries. host and model
-    name what served the call."""
+    name what served the call. unavailable may carry integration_update:<app>:
+    an installed integration that brings this capability waits for its update."""
 
     outcome: ReplyOutcome | None = None
     reason: str = ""
@@ -2112,6 +2233,30 @@ class _ChatV3CancelArguments:
 
 
 @dataclasses.dataclass(kw_only=True)
+class _ChatV4GetHistoryWindowArguments:
+    pass
+
+
+@dataclasses.dataclass(kw_only=True)
+class _ChatV4StartArguments:
+    request: RequestV4 = dataclasses.field(default_factory=RequestV4)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _ChatV4ObserveArguments:
+    request: str = ""
+    cursor: int = 0
+    max_deltas: int = 0
+    max_bytes: int = 0
+    wait_ms: int = 0
+
+
+@dataclasses.dataclass(kw_only=True)
+class _ChatV4CancelArguments:
+    request: str = ""
+
+
+@dataclasses.dataclass(kw_only=True)
 class _PreloaderPreloadArguments:
     request: Request = dataclasses.field(default_factory=Request)
 
@@ -2464,6 +2609,26 @@ class _ChatV3ObserveResult:
 
 @dataclasses.dataclass(kw_only=True)
 class _ChatV3CancelResult:
+    value: ChatCancellation = dataclasses.field(default_factory=ChatCancellation)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _ChatV4GetHistoryWindowResult:
+    value: ChatHistoryRead = dataclasses.field(default_factory=ChatHistoryRead)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _ChatV4StartResult:
+    value: ChatAdmission = dataclasses.field(default_factory=ChatAdmission)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _ChatV4ObserveResult:
+    value: ChatPage = dataclasses.field(default_factory=ChatPage)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _ChatV4CancelResult:
     value: ChatCancellation = dataclasses.field(default_factory=ChatCancellation)
 
 
@@ -3738,6 +3903,125 @@ def _write_chat_options(out, v, depth):
     encoded_counter.check(out, 1048576)
 
 
+def _write_chat_reasoning_v4(out, v, depth):
+    if v.budget is not None and type(v.budget) is not int: raise Refusal("wrong_type", 0)
+    if v.budget is not None and not (-9223372036854775808 <= v.budget <= 9223372036854775807): raise Refusal("number_spelling", 0)
+    if v.budget is not None:
+        if type(v.budget) is not int: raise Refusal("wrong_type", 0)
+        if v.budget < 1 or v.budget > 1048576: raise Refusal("bad_value", 0)
+    if not isinstance(v.level, str):
+        raise Refusal("wrong_type", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "level")
+    out += b": "
+    _esc(out, v.level)
+    if v.budget is not None:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "budget")
+        out += b": "
+        _num(out, v.budget)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_chat_options_v4(out, v, depth):
+    encoded_counter = _CompactEncodedCounter(len(out))
+    if v.parallel_tools is not None and type(v.parallel_tools) is not bool: raise Refusal("wrong_type", 0)
+    if type(v.max_output) is not int: raise Refusal("wrong_type", 0)
+    if v.max_output < 0 or v.max_output > 9223372036854775807: raise Refusal("bad_value", 0)
+    if isinstance(v.stop, list):
+        _size = len(v.stop)
+        if _size > 8: raise Refusal("bad_value", 0)
+    if isinstance(v.stop, list):
+        for oa_element in v.stop:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size > 1048576: raise Refusal("bad_value", 0)
+    if isinstance(v.json_schema, str):
+        _size = len(v.json_schema.encode("utf-8", "surrogatepass"))
+        if _size != 0 and (_size < 1 or _size > 1048576): raise Refusal("bad_value", 0)
+    out += b"{"
+    first = True
+    if v.max_output != 0:
+        first = False
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "max_output")
+        out += b": "
+        _num(out, v.max_output)
+    encoded_counter.check(out, 1048576)
+    if v.temperature is not None:
+        if not first:
+            out += b","
+        first = False
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "temperature")
+        out += b": "
+        _write_temperature(out, v.temperature, depth + 1)
+    encoded_counter.check(out, 1048576)
+    if v.stop:
+        if not first:
+            out += b","
+        first = False
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "stop")
+        out += b": "
+        _strs(out, v.stop, depth + 1)
+    encoded_counter.check(out, 1048576)
+    if v.json_schema:
+        if not first:
+            out += b","
+        first = False
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "json_schema")
+        out += b": "
+        _esc(out, v.json_schema)
+    encoded_counter.check(out, 1048576)
+    if v.tool_choice is not None:
+        if not first:
+            out += b","
+        first = False
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "tool_choice")
+        out += b": "
+        _write_chat_tool_choice(out, v.tool_choice, depth + 1)
+    encoded_counter.check(out, 1048576)
+    if v.parallel_tools is not None:
+        if not first:
+            out += b","
+        first = False
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "parallel_tools")
+        out += b": "
+        out += b"true" if v.parallel_tools else b"false"
+    encoded_counter.check(out, 1048576)
+    if v.reasoning is not None:
+        if not first:
+            out += b","
+        first = False
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "reasoning")
+        out += b": "
+        _write_chat_reasoning_v4(out, v.reasoning, depth + 1)
+    encoded_counter.check(out, 1048576)
+    if not first:
+        out += b"\n"
+        _pad(out, depth)
+    out += b"}"
+    encoded_counter.check(out, 1048576)
+
+
 def _write_chat_part(out, v, depth):
     encoded_counter = _CompactEncodedCounter(len(out))
     if type(v.block) is not int: raise Refusal("wrong_type", 0)
@@ -4258,6 +4542,199 @@ def _write_request_v3(out, v, depth):
     _esc(out, "content")
     out += b": "
     _write_chat_content(out, v.content, depth + 1)
+    encoded_counter.check(out, 67108864)
+    if v.model_ref:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "model_ref")
+        out += b": "
+        _esc(out, v.model_ref)
+    encoded_counter.check(out, 67108864)
+    if v.conversation:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "conversation")
+        out += b": "
+        _esc(out, v.conversation)
+    encoded_counter.check(out, 67108864)
+    if v.use is not None:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "use")
+        out += b": "
+        _esc(out, v.use)
+    encoded_counter.check(out, 67108864)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+    encoded_counter.check(out, 67108864)
+
+
+def _write_chat_content_v4(out, v, depth):
+    encoded_counter = _CompactEncodedCounter(len(out))
+    if isinstance(v.messages, list):
+        _size = len(v.messages)
+        if _size > 65536: raise Refusal("bad_value", 0)
+    if isinstance(v.tools, list):
+        _size = len(v.tools)
+        if _size > 4096: raise Refusal("bad_value", 0)
+    if isinstance(v.extensions, dict):
+        _size = len(v.extensions)
+        if _size > 1048576: raise Refusal("bad_value", 0)
+    if isinstance(v.extensions, dict):
+        for oa_element in v.extensions:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 1 or _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.extensions, dict):
+        for oa_element in v.extensions.values():
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size > 67108864: raise Refusal("bad_value", 0)
+    if isinstance(v.required_extensions, list):
+        _size = len(v.required_extensions)
+        if _size > 1048576: raise Refusal("bad_value", 0)
+    if isinstance(v.required_extensions, list):
+        for oa_element in v.required_extensions:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 1 or _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.guarantees, list):
+        _size = len(v.guarantees)
+        if _size > 4: raise Refusal("bad_value", 0)
+    if isinstance(v.credential, str):
+        _size = len(v.credential.encode("utf-8", "surrogatepass"))
+        if _size != 0 and (_size < 1 or _size > 64): raise Refusal("bad_value", 0)
+    if isinstance(v.credential, str) and not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in v.credential): raise Refusal("bad_value", 0)
+    if isinstance(v.message_lists, list):
+        _size = len(v.message_lists)
+        if _size > 8192: raise Refusal("bad_value", 0)
+    if isinstance(v.message_lists, list):
+        for oa_element in v.message_lists:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 71 or _size > 71: raise Refusal("bad_value", 0)
+    if isinstance(v.tool_lists, list):
+        _size = len(v.tool_lists)
+        if _size > 8192: raise Refusal("bad_value", 0)
+    if isinstance(v.tool_lists, list):
+        for oa_element in v.tool_lists:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 71 or _size > 71: raise Refusal("bad_value", 0)
+    for item in v.guarantees:
+        if not isinstance(item, str):
+            raise Refusal("wrong_type", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "messages")
+    out += b": "
+    _write_list(out, v.messages, depth + 1, _write_chat_message)
+    encoded_counter.check(out, 67108864)
+    if v.tools:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "tools")
+        out += b": "
+        _write_list(out, v.tools, depth + 1, _write_chat_tool)
+    encoded_counter.check(out, 67108864)
+    if v.options is not None:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "options")
+        out += b": "
+        _write_chat_options_v4(out, v.options, depth + 1)
+    encoded_counter.check(out, 67108864)
+    if v.extensions:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "extensions")
+        out += b": "
+        _strmap(out, v.extensions, depth + 1)
+    encoded_counter.check(out, 67108864)
+    if v.required_extensions:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "required_extensions")
+        out += b": "
+        _strs(out, v.required_extensions, depth + 1)
+    encoded_counter.check(out, 67108864)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "guarantees")
+    out += b": "
+    _strs(out, v.guarantees, depth + 1)
+    encoded_counter.check(out, 67108864)
+    if v.credential:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "credential")
+        out += b": "
+        _esc(out, v.credential)
+    encoded_counter.check(out, 67108864)
+    if v.message_lists:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "message_lists")
+        out += b": "
+        _strs(out, v.message_lists, depth + 1)
+    encoded_counter.check(out, 67108864)
+    if v.tool_lists:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "tool_lists")
+        out += b": "
+        _strs(out, v.tool_lists, depth + 1)
+    encoded_counter.check(out, 67108864)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+    encoded_counter.check(out, 67108864)
+
+
+def _write_request_v4(out, v, depth):
+    encoded_counter = _CompactEncodedCounter(len(out))
+    if isinstance(v.model_ref, str):
+        _size = len(v.model_ref.encode("utf-8", "surrogatepass"))
+        if _size != 0 and (_size < 71 or _size > 135): raise Refusal("bad_value", 0)
+    if isinstance(v.conversation, str):
+        _size = len(v.conversation.encode("utf-8", "surrogatepass"))
+        if _size != 0 and (_size < 1 or _size > 128): raise Refusal("bad_value", 0)
+    if isinstance(v.conversation, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.conversation): raise Refusal("bad_value", 0)
+    if v.use is not None:
+        _closed_enum(ChatUse, v.use)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "identity")
+    out += b": "
+    _write_oa_imported0(out, v.identity, depth + 1)
+    encoded_counter.check(out, 67108864)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "target")
+    out += b": "
+    _write_chat_target(out, v.target, depth + 1)
+    encoded_counter.check(out, 67108864)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "content")
+    out += b": "
+    _write_chat_content_v4(out, v.content, depth + 1)
     encoded_counter.check(out, 67108864)
     if v.model_ref:
         out += b","
@@ -7333,6 +7810,87 @@ def _write_oa_chat_v3_cancel_arguments(out, v, depth):
     out += b"}"
 
 
+def _write_oa_chat_v4_get_history_window_arguments(out, v, depth):
+    out += b"{"
+    out += b"}"
+
+
+def _write_oa_chat_v4_start_arguments(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "request")
+    out += b": "
+    _write_request_v4(out, v.request, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_chat_v4_observe_arguments(out, v, depth):
+    if isinstance(v.request, str):
+        _size = len(v.request.encode("utf-8", "surrogatepass"))
+        if _size < 1 or _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.request, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.request): raise Refusal("bad_value", 0)
+    if type(v.cursor) is not int: raise Refusal("wrong_type", 0)
+    if v.cursor < 0 or v.cursor > 9223372036854775807: raise Refusal("bad_value", 0)
+    if type(v.max_deltas) is not int: raise Refusal("wrong_type", 0)
+    if v.max_deltas < 1 or v.max_deltas > 256: raise Refusal("bad_value", 0)
+    if type(v.max_bytes) is not int: raise Refusal("wrong_type", 0)
+    if v.max_bytes < 1 or v.max_bytes > 65536: raise Refusal("bad_value", 0)
+    if type(v.wait_ms) is not int: raise Refusal("wrong_type", 0)
+    if v.wait_ms < 0 or v.wait_ms > 30000: raise Refusal("bad_value", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "request")
+    out += b": "
+    _esc(out, v.request)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "cursor")
+    out += b": "
+    _num(out, v.cursor)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "max_deltas")
+    out += b": "
+    _num(out, v.max_deltas)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "max_bytes")
+    out += b": "
+    _num(out, v.max_bytes)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "wait_ms")
+    out += b": "
+    _num(out, v.wait_ms)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_chat_v4_cancel_arguments(out, v, depth):
+    if isinstance(v.request, str):
+        _size = len(v.request.encode("utf-8", "surrogatepass"))
+        if _size < 1 or _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.request, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.request): raise Refusal("bad_value", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "request")
+    out += b": "
+    _esc(out, v.request)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
 def _write_oa_preloader_preload_arguments(out, v, depth):
     out += b"{"
     out += b"\n"
@@ -8395,6 +8953,54 @@ def _write_oa_chat_v3_cancel_result(out, v, depth):
     out += b"}"
 
 
+def _write_oa_chat_v4_get_history_window_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_chat_history_read(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_chat_v4_start_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_chat_admission(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_chat_v4_observe_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_chat_page(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_chat_v4_cancel_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_chat_cancellation(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
 def _write_oa_preloader_preload_result(out, v, depth):
     out += b"{"
     out += b"\n"
@@ -8982,13 +9588,15 @@ class Refusal(ValueError):
 
 
 class _Reader:
-    __slots__ = ("buf", "pos", "depth", "limit")
+    __slots__ = ("buf", "pos", "depth", "proven", "proven_end", "limit")
 
     def __init__(self, buf):
         self.buf = buf
         self.pos = 0
         self.depth = 0
         self.limit = _DEPTH_LIMIT
+        self.proven = 0
+        self.proven_end = 0
 
     def refuse(self, word):
         return Refusal(word, self.pos)
@@ -9344,6 +9952,7 @@ class _CompactEncodedCounter:
             elif b == 0x22: self.quoted = True
 
 def _check_encoded_size(r, limit):
+    if r.proven and limit >= r.proven and r.pos < r.proven_end: return
     depth, quoted, escaped, count = r.depth, False, False, 0
     for i in range(r.pos, min(len(r.buf), r.pos + max(limit, 1048576)+1)):
         if i-r.pos >= max(limit, 1048576): raise r.refuse("encoded_size")
@@ -9361,7 +9970,9 @@ def _check_encoded_size(r, limit):
             if depth > 64: raise r.refuse("depth_exceeded")
         elif c in (0x7d, 0x5d):
             depth -= 1
-            if depth <= r.depth: return
+            if depth <= r.depth:
+                r.proven, r.proven_end = limit, i
+                return
 
 
 def _read_part(r):
@@ -10812,6 +11423,130 @@ def _read_chat_options(r):
     return v
 
 
+def _read_chat_reasoning_v4(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = ChatReasoningV4()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "level":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.level = r.string()
+            elif key == "budget":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.budget = r.integer(-9223372036854775808, 9223372036854775807)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    if v.budget is not None:
+        if v.budget < 1 or v.budget > 1048576: raise r.refuse("bad_value")
+    v.level = _open_enum(ChatReasoningLevel, v.level)
+    return v
+
+
+def _read_chat_options_v4(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    _check_encoded_size(r, 1048576)
+    r.enter()
+    r.pos += 1
+    v = ChatOptionsV4()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "max_output":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.max_output = r.integer(-9223372036854775808, 9223372036854775807)
+            elif key == "temperature":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.temperature = _read_temperature(r)
+            elif key == "stop":
+                if seen & 4:
+                    raise r.refuse("duplicate_field")
+                seen |= 4
+                v.stop = r.str_list()
+            elif key == "json_schema":
+                if seen & 8:
+                    raise r.refuse("duplicate_field")
+                seen |= 8
+                v.json_schema = r.string()
+            elif key == "tool_choice":
+                if seen & 16:
+                    raise r.refuse("duplicate_field")
+                seen |= 16
+                v.tool_choice = _read_chat_tool_choice(r)
+            elif key == "parallel_tools":
+                if seen & 32:
+                    raise r.refuse("duplicate_field")
+                seen |= 32
+                v.parallel_tools = r.boolean()
+            elif key == "reasoning":
+                if seen & 64:
+                    raise r.refuse("duplicate_field")
+                seen |= 64
+                v.reasoning = _read_chat_reasoning_v4(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if v.max_output < 0 or v.max_output > 9223372036854775807: raise r.refuse("bad_value")
+    _size = len(v.stop)
+    if _size > 8: raise r.refuse("bad_value")
+    if isinstance(v.stop, list):
+        for oa_element in v.stop:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size > 1048576: raise r.refuse("bad_value")
+    _size = len(v.json_schema.encode("utf-8", "surrogatepass"))
+    if _size != 0 and (_size < 1 or _size > 1048576): raise r.refuse("bad_value")
+    return v
+
+
 def _read_chat_part(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -11461,6 +12196,199 @@ def _read_request_v3(r):
                     raise r.refuse("duplicate_field")
                 seen |= 4
                 v.content = _read_chat_content(r)
+            elif key == "model_ref":
+                if seen & 8:
+                    raise r.refuse("duplicate_field")
+                seen |= 8
+                v.model_ref = r.string()
+            elif key == "conversation":
+                if seen & 16:
+                    raise r.refuse("duplicate_field")
+                seen |= 16
+                v.conversation = r.string()
+            elif key == "use":
+                if seen & 32:
+                    raise r.refuse("duplicate_field")
+                seen |= 32
+                v.use = r.string()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 7 != 7:
+        raise r.refuse("missing_field")
+    _size = len(v.model_ref.encode("utf-8", "surrogatepass"))
+    if _size != 0 and (_size < 71 or _size > 135): raise r.refuse("bad_value")
+    _size = len(v.conversation.encode("utf-8", "surrogatepass"))
+    if _size != 0 and (_size < 1 or _size > 128): raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.conversation): raise r.refuse("bad_value")
+    if v.use is not None:
+        try:
+            v.use = ChatUse(v.use)
+        except ValueError:
+            raise r.refuse("bad_enum") from None
+    return v
+
+
+def _read_chat_content_v4(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    _check_encoded_size(r, 67108864)
+    r.enter()
+    r.pos += 1
+    v = ChatContentV4()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "messages":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.messages = _read_list(r, _read_chat_message)
+            elif key == "tools":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.tools = _read_list(r, _read_chat_tool)
+            elif key == "options":
+                if seen & 4:
+                    raise r.refuse("duplicate_field")
+                seen |= 4
+                v.options = _read_chat_options_v4(r)
+            elif key == "extensions":
+                if seen & 8:
+                    raise r.refuse("duplicate_field")
+                seen |= 8
+                v.extensions = r.str_map()
+            elif key == "required_extensions":
+                if seen & 16:
+                    raise r.refuse("duplicate_field")
+                seen |= 16
+                v.required_extensions = r.str_list()
+            elif key == "guarantees":
+                if seen & 32:
+                    raise r.refuse("duplicate_field")
+                seen |= 32
+                v.guarantees = r.str_list()
+            elif key == "credential":
+                if seen & 64:
+                    raise r.refuse("duplicate_field")
+                seen |= 64
+                v.credential = r.string()
+            elif key == "message_lists":
+                if seen & 128:
+                    raise r.refuse("duplicate_field")
+                seen |= 128
+                v.message_lists = r.str_list()
+            elif key == "tool_lists":
+                if seen & 256:
+                    raise r.refuse("duplicate_field")
+                seen |= 256
+                v.tool_lists = r.str_list()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 33 != 33:
+        raise r.refuse("missing_field")
+    _size = len(v.messages)
+    if _size > 65536: raise r.refuse("bad_value")
+    _size = len(v.tools)
+    if _size > 4096: raise r.refuse("bad_value")
+    _size = len(v.extensions)
+    if _size > 1048576: raise r.refuse("bad_value")
+    if isinstance(v.extensions, dict):
+        for oa_element in v.extensions:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 1 or _size > 128: raise r.refuse("bad_value")
+    if isinstance(v.extensions, dict):
+        for oa_element in v.extensions.values():
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size > 67108864: raise r.refuse("bad_value")
+    _size = len(v.required_extensions)
+    if _size > 1048576: raise r.refuse("bad_value")
+    if isinstance(v.required_extensions, list):
+        for oa_element in v.required_extensions:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 1 or _size > 128: raise r.refuse("bad_value")
+    _size = len(v.guarantees)
+    if _size > 4: raise r.refuse("bad_value")
+    _size = len(v.credential.encode("utf-8", "surrogatepass"))
+    if _size != 0 and (_size < 1 or _size > 64): raise r.refuse("bad_value")
+    if not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in v.credential): raise r.refuse("bad_value")
+    _size = len(v.message_lists)
+    if _size > 8192: raise r.refuse("bad_value")
+    if isinstance(v.message_lists, list):
+        for oa_element in v.message_lists:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 71 or _size > 71: raise r.refuse("bad_value")
+    _size = len(v.tool_lists)
+    if _size > 8192: raise r.refuse("bad_value")
+    if isinstance(v.tool_lists, list):
+        for oa_element in v.tool_lists:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 71 or _size > 71: raise r.refuse("bad_value")
+    v.guarantees = [_open_enum(ChatGuarantee, item) for item in v.guarantees]
+    return v
+
+
+def _read_request_v4(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    _check_encoded_size(r, 67108864)
+    r.enter()
+    r.pos += 1
+    v = RequestV4()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "identity":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.identity = _read_oa_imported0(r)
+            elif key == "target":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.target = _read_chat_target(r)
+            elif key == "content":
+                if seen & 4:
+                    raise r.refuse("duplicate_field")
+                seen |= 4
+                v.content = _read_chat_content_v4(r)
             elif key == "model_ref":
                 if seen & 8:
                     raise r.refuse("duplicate_field")
@@ -15994,6 +16922,187 @@ def _read_oa_chat_v3_cancel_arguments(r):
     return v
 
 
+def _read_oa_chat_v4_get_history_window_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _ChatV4GetHistoryWindowArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if False:
+                pass
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    return v
+
+
+def _read_oa_chat_v4_start_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _ChatV4StartArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "request":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.request = _read_request_v4(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
+def _read_oa_chat_v4_observe_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _ChatV4ObserveArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "request":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.request = r.string()
+            elif key == "cursor":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.cursor = r.integer(-9223372036854775808, 9223372036854775807)
+            elif key == "max_deltas":
+                if seen & 4:
+                    raise r.refuse("duplicate_field")
+                seen |= 4
+                v.max_deltas = r.integer(-9223372036854775808, 9223372036854775807)
+            elif key == "max_bytes":
+                if seen & 8:
+                    raise r.refuse("duplicate_field")
+                seen |= 8
+                v.max_bytes = r.integer(-9223372036854775808, 9223372036854775807)
+            elif key == "wait_ms":
+                if seen & 16:
+                    raise r.refuse("duplicate_field")
+                seen |= 16
+                v.wait_ms = r.integer(-9223372036854775808, 9223372036854775807)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 31 != 31:
+        raise r.refuse("missing_field")
+    _size = len(v.request.encode("utf-8", "surrogatepass"))
+    if _size < 1 or _size > 128: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.request): raise r.refuse("bad_value")
+    if v.cursor < 0 or v.cursor > 9223372036854775807: raise r.refuse("bad_value")
+    if v.max_deltas < 1 or v.max_deltas > 256: raise r.refuse("bad_value")
+    if v.max_bytes < 1 or v.max_bytes > 65536: raise r.refuse("bad_value")
+    if v.wait_ms < 0 or v.wait_ms > 30000: raise r.refuse("bad_value")
+    return v
+
+
+def _read_oa_chat_v4_cancel_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _ChatV4CancelArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "request":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.request = r.string()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    _size = len(v.request.encode("utf-8", "surrogatepass"))
+    if _size < 1 or _size > 128: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.request): raise r.refuse("bad_value")
+    return v
+
+
 def _read_oa_preloader_preload_arguments(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -18641,6 +19750,162 @@ def _read_oa_chat_v3_cancel_result(r):
     return v
 
 
+def _read_oa_chat_v4_get_history_window_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _ChatV4GetHistoryWindowResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_chat_history_read(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
+def _read_oa_chat_v4_start_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _ChatV4StartResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_chat_admission(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
+def _read_oa_chat_v4_observe_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _ChatV4ObserveResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_chat_page(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
+def _read_oa_chat_v4_cancel_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _ChatV4CancelResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_chat_cancellation(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
 def _read_oa_preloader_preload_result(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -20508,6 +21773,8 @@ _JSON_RECORDS = {
     ChatTool: (_write_chat_tool, _read_chat_tool),
     ChatReasoning: (_write_chat_reasoning, _read_chat_reasoning),
     ChatOptions: (_write_chat_options, _read_chat_options),
+    ChatReasoningV4: (_write_chat_reasoning_v4, _read_chat_reasoning_v4),
+    ChatOptionsV4: (_write_chat_options_v4, _read_chat_options_v4),
     ChatPart: (_write_chat_part, _read_chat_part),
     ChatBlockEnd: (_write_chat_block_end, _read_chat_block_end),
     ReasoningSeal: (_write_reasoning_seal, _read_reasoning_seal),
@@ -20518,6 +21785,8 @@ _JSON_RECORDS = {
     ChatTarget: (_write_chat_target, _read_chat_target),
     ChatContent: (_write_chat_content, _read_chat_content),
     RequestV3: (_write_request_v3, _read_request_v3),
+    ChatContentV4: (_write_chat_content_v4, _read_chat_content_v4),
+    RequestV4: (_write_request_v4, _read_request_v4),
     ChatTiming: (_write_chat_timing, _read_chat_timing),
     ChatReasoningApplied: (_write_chat_reasoning_applied, _read_chat_reasoning_applied),
     ChatResult: (_write_chat_result, _read_chat_result),
@@ -20967,6 +22236,8 @@ _SERVICE_RECORDS = {
     "ChatTool": (ChatTool, [("name", "string", "never"), ("description", "string", "never"), ("parameters", "string", "never"), ("strict", "bool", "absent"), ]),
     "ChatReasoning": (ChatReasoning, [("effort", "enum", "never"), ("budget", "i64", "absent"), ]),
     "ChatOptions": (ChatOptions, [("max_output", "i64", "zero"), ("temperature", "Temperature", "absent"), ("stop", "list<string>", "zero"), ("json_schema", "string", "zero"), ("tool_choice", "ChatToolChoice", "absent"), ("parallel_tools", "bool", "absent"), ("reasoning", "ChatReasoning", "absent"), ]),
+    "ChatReasoningV4": (ChatReasoningV4, [("level", "enum", "never"), ("budget", "i64", "absent"), ]),
+    "ChatOptionsV4": (ChatOptionsV4, [("max_output", "i64", "zero"), ("temperature", "Temperature", "absent"), ("stop", "list<string>", "zero"), ("json_schema", "string", "zero"), ("tool_choice", "ChatToolChoice", "absent"), ("parallel_tools", "bool", "absent"), ("reasoning", "ChatReasoningV4", "absent"), ]),
     "ChatPart": (ChatPart, [("block", "i64", "never"), ("kind", "enum", "never"), ("text", "string", "zero"), ("call_id", "string", "zero"), ("name", "string", "zero"), ("arguments", "string", "zero"), ("seal", "ReasoningSeal", "absent"), ]),
     "ChatBlockEnd": (ChatBlockEnd, [("block", "i64", "never"), ("seal_omitted", "enum", "absent"), ]),
     "ReasoningSeal": (ReasoningSeal, [("origin", "string", "never"), ("bytes", "binary", "never"), ]),
@@ -20977,6 +22248,8 @@ _SERVICE_RECORDS = {
     "ChatTarget": (ChatTarget, [("model", "string", "zero"), ("selection_policy", "string", "zero"), ]),
     "ChatContent": (ChatContent, [("messages", "list<ChatMessage>", "never"), ("tools", "list<ChatTool>", "zero"), ("options", "ChatOptions", "absent"), ("extensions", "map<string,string>", "zero"), ("required_extensions", "list<string>", "zero"), ("guarantees", "list<enum>", "never"), ("credential", "string", "zero"), ]),
     "RequestV3": (RequestV3, [("identity", "OAImported0", "never"), ("target", "ChatTarget", "never"), ("content", "ChatContent", "never"), ("model_ref", "string", "absent"), ("conversation", "string", "zero"), ("use", "enum", "absent"), ]),
+    "ChatContentV4": (ChatContentV4, [("messages", "list<ChatMessage>", "never"), ("tools", "list<ChatTool>", "zero"), ("options", "ChatOptionsV4", "absent"), ("extensions", "map<string,string>", "zero"), ("required_extensions", "list<string>", "zero"), ("guarantees", "list<enum>", "never"), ("credential", "string", "zero"), ("message_lists", "list<string>", "zero"), ("tool_lists", "list<string>", "zero"), ]),
+    "RequestV4": (RequestV4, [("identity", "OAImported0", "never"), ("target", "ChatTarget", "never"), ("content", "ChatContentV4", "never"), ("model_ref", "string", "absent"), ("conversation", "string", "zero"), ("use", "enum", "absent"), ]),
     "ChatTiming": (ChatTiming, [("queue_ms", "i64", "absent"), ("load_ms", "i64", "absent"), ("restore_ms", "i64", "absent"), ("prefill_ms", "i64", "absent"), ("decode_ms", "i64", "absent"), ("prefill_tokens", "i64", "absent"), ("reused_tokens", "i64", "absent"), ("load", "enum", "absent"), ("load_source", "enum", "absent"), ]),
     "ChatReasoningApplied": (ChatReasoningApplied, [("effort", "enum", "absent"), ("budget", "i64", "absent"), ("support", "enum", "never"), ("budget_support", "enum", "absent"), ("level", "enum", "absent"), ]),
     "ChatResult": (ChatResult, [("outcome", "enum", "never"), ("cause", "string", "never"), ("finish_reason", "enum", "absent"), ("stop_sequence", "string", "absent"), ("usage", "ChatUsage", "never"), ("served_by", "ServedBy", "absent"), ("cost", "Cost", "absent"), ("refusal", "OAImported1", "absent"), ("retry_after_ms", "i64", "absent"), ("timing", "ChatTiming", "absent"), ("reasoning_applied", "ChatReasoningApplied", "absent"), ("dropped_extensions", "list<string>", "zero"), ]),
@@ -21047,6 +22320,10 @@ _SERVICE_RECORDS = {
     "OAChatV3StartArguments": (_ChatV3StartArguments, [("request", "RequestV3", "never"), ]),
     "OAChatV3ObserveArguments": (_ChatV3ObserveArguments, [("request", "string", "never"), ("cursor", "i64", "never"), ("max_deltas", "i64", "never"), ("max_bytes", "i64", "never"), ("wait_ms", "i64", "never"), ]),
     "OAChatV3CancelArguments": (_ChatV3CancelArguments, [("request", "string", "never"), ]),
+    "OAChatV4GetHistoryWindowArguments": (_ChatV4GetHistoryWindowArguments, []),
+    "OAChatV4StartArguments": (_ChatV4StartArguments, [("request", "RequestV4", "never"), ]),
+    "OAChatV4ObserveArguments": (_ChatV4ObserveArguments, [("request", "string", "never"), ("cursor", "i64", "never"), ("max_deltas", "i64", "never"), ("max_bytes", "i64", "never"), ("wait_ms", "i64", "never"), ]),
+    "OAChatV4CancelArguments": (_ChatV4CancelArguments, [("request", "string", "never"), ]),
     "OAPreloaderPreloadArguments": (_PreloaderPreloadArguments, [("request", "Request", "never"), ]),
     "OAEmbedderEmbedArguments": (_EmbedderEmbedArguments, [("request", "EmbedRequest", "never"), ]),
     "OATranscriptionStartArguments": (_TranscriptionStartArguments, [("request", "TranscriptionRequest", "never"), ]),
@@ -21108,6 +22385,10 @@ _SERVICE_RECORDS = {
     "OAChatV3StartResult": (_ChatV3StartResult, [("value", "ChatAdmission", "never"), ]),
     "OAChatV3ObserveResult": (_ChatV3ObserveResult, [("value", "ChatPage", "never"), ]),
     "OAChatV3CancelResult": (_ChatV3CancelResult, [("value", "ChatCancellation", "never"), ]),
+    "OAChatV4GetHistoryWindowResult": (_ChatV4GetHistoryWindowResult, [("value", "ChatHistoryRead", "never"), ]),
+    "OAChatV4StartResult": (_ChatV4StartResult, [("value", "ChatAdmission", "never"), ]),
+    "OAChatV4ObserveResult": (_ChatV4ObserveResult, [("value", "ChatPage", "never"), ]),
+    "OAChatV4CancelResult": (_ChatV4CancelResult, [("value", "ChatCancellation", "never"), ]),
     "OAPreloaderPreloadResult": (_PreloaderPreloadResult, [("value", "PreloadReply", "never"), ]),
     "OAEmbedderEmbedResult": (_EmbedderEmbedResult, [("value", "Embeddings", "never"), ]),
     "OATranscriptionStartResult": (_TranscriptionStartResult, [("value", "Admission", "never"), ]),
@@ -21779,6 +23060,233 @@ class ChatV3Dispatcher:
             _handler_failed("abstraction.inference/chat@3", "Cancel")
             raise ServiceError("internal", "handler failed") from None
         payload = _service_result(_ChatV3CancelResult, _write_oa_chat_v3_cancel_result, _read_oa_chat_v3_cancel_result, "ChatCancellation", result)
+        return payload
+
+
+class ChatV4:
+    """The chat service, version 4: reasoning levels max and on, stored message
+    lists and text parts by digest. Use chat@4; chat@3 serves runtimes before
+    0.9.1. Native or paired through the same capability API.
+    Discovery/select/fallback happens before dispatch; an accepted operation,
+    possible send or partial stream never authorizes retry or weaker fallback.
+    New events and types are reachable only through this version; native
+    chat@1/@2 receiving is unchanged. The receiving native subject or
+    certificate-mapped remote runtime owns authority; claimed-program is audit
+    data and never a decision subject."""
+
+    def get_history_window(self) -> ChatHistoryRead:
+        """Read the existing Job-owned epoch/retention record before first send;
+        creates no work. Every runtime start issues a never-reused 128-bit
+        epoch. Rotation of the bounded key table closes its old epoch before
+        dropping evidence. An old or foreign epoch never admits unseen work. No
+        durable Job or downstream recovery guarantee is added."""
+        raise NotImplementedError
+
+    def start(self, request: RequestV4) -> ChatAdmission:
+        """Admit one request after shape, required support, router selection,
+        rights, content, credentials, budget and capacity checks. Same current
+        epoch/key/equal canonical body replays admission; another body is
+        conflict. Closed/restarted/foreign epochs are unknown and never
+        resubmitted automatically. An explicit attempt is eligible only after
+        its predecessor failed terminally. The relay derives a T3 key from local
+        subject, caller key and caller epoch, retains the remote epoch and never
+        resubmits on remote unknown. `accepted` names an operation and grants
+        nothing. A valid request whose provider is activating, or whose Rights
+        decision is unavailable, is accepted. The request waits inside the
+        operation (`activating`, `authorizing`), and nothing runs before the
+        final decision."""
+        raise NotImplementedError
+
+    def observe(self, request: str, cursor: int, max_deltas: int, max_bytes: int, wait_ms: int) -> ChatPage:
+        """Observe the attested caller's accepted chat@4 request without selection
+        or resubmission. A wait deadline or disconnect ends only this wait.
+        Cursor/gap/retention and 10-second unobserved cancellation retain their
+        existing operation owner. The remote relay passes progress, reasoning,
+        seals, usage and terminal events through unchanged."""
+        raise NotImplementedError
+
+    def cancel(self, request: str) -> ChatCancellation:
+        """Explicitly cancel this caller's accepted chat@4 request and propagate
+        upstream. An acknowledgement timeout does not prove closure. Never
+        invoked implicitly because an Observe wait expired, a cursor has a gap,
+        or a page was refused."""
+        raise NotImplementedError
+
+
+class ChatV4Client(ChatV4):
+    """Calls abstraction.inference/chat@4 through a transport that exchanges frames."""
+
+    def __init__(self, transport):
+        self._transport = transport
+
+    def get_history_window(self) -> ChatHistoryRead:
+        _args = _ChatV4GetHistoryWindowArguments()
+        _arguments = _service_encode(_write_oa_chat_v4_get_history_window_arguments, _args, 1)
+        _service_decode(_read_oa_chat_v4_get_history_window_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@4", "GetHistoryWindow", _arguments), "abstraction.inference/chat@4", "GetHistoryWindow")
+        _result = _service_decode(_read_oa_chat_v4_get_history_window_result, _payload, 1)
+        if (_result.value.outcome == "available") != (_result.value.window is not None):
+            raise ServiceError("invalid_result", "")
+        return _result.value
+
+    def start(self, request: RequestV4) -> ChatAdmission:
+        _service_check("RequestV4", request)
+        _args = _ChatV4StartArguments()
+        _args.request = request
+        _arguments = _service_encode(_write_oa_chat_v4_start_arguments, _args, 1)
+        _service_decode(_read_oa_chat_v4_start_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@4", "Start", _arguments), "abstraction.inference/chat@4", "Start")
+        _result = _service_decode(_read_oa_chat_v4_start_result, _payload, 1)
+        return _result.value
+
+    def observe(self, request: str, cursor: int, max_deltas: int, max_bytes: int, wait_ms: int) -> ChatPage:
+        _service_check("string", request)
+        _service_check("i64", cursor)
+        _service_check("i64", max_deltas)
+        _service_check("i64", max_bytes)
+        _service_check("i64", wait_ms)
+        _args = _ChatV4ObserveArguments()
+        _args.request = request
+        _args.cursor = cursor
+        _args.max_deltas = max_deltas
+        _args.max_bytes = max_bytes
+        _args.wait_ms = wait_ms
+        _arguments = _service_encode(_write_oa_chat_v4_observe_arguments, _args, 1)
+        _service_decode(_read_oa_chat_v4_observe_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@4", "Observe", _arguments), "abstraction.inference/chat@4", "Observe")
+        _result = _service_decode(_read_oa_chat_v4_observe_result, _payload, 1)
+        return _result.value
+
+    def cancel(self, request: str) -> ChatCancellation:
+        _service_check("string", request)
+        _args = _ChatV4CancelArguments()
+        _args.request = request
+        _arguments = _service_encode(_write_oa_chat_v4_cancel_arguments, _args, 1)
+        _service_decode(_read_oa_chat_v4_cancel_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@4", "Cancel", _arguments), "abstraction.inference/chat@4", "Cancel")
+        _result = _service_decode(_read_oa_chat_v4_cancel_result, _payload, 1)
+        return _result.value
+
+
+class ChatV4Dispatcher:
+    """Answers abstraction.inference/chat@4 frames with handler, an object with ChatV4's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/chat@4"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/chat@4", True, ""
+        ok, why = ready()
+        return "abstraction.inference/chat@4", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/chat@4":
+            raise DispatchError("unknown_service")
+        if request.method == "GetHistoryWindow":
+            raise DispatchError("wrong_mode")
+        if request.method == "Start":
+            raise DispatchError("wrong_mode")
+        if request.method == "Observe":
+            raise DispatchError("wrong_mode")
+        if request.method == "Cancel":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/chat@4":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "GetHistoryWindow":
+                args = _service_decode(_read_oa_chat_v4_get_history_window_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_get_history_window(args))
+            if request.method == "Start":
+                args = _service_decode(_read_oa_chat_v4_start_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start(args))
+            if request.method == "Observe":
+                args = _service_decode(_read_oa_chat_v4_observe_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe(args))
+            if request.method == "Cancel":
+                args = _service_decode(_read_oa_chat_v4_cancel_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_cancel(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_get_history_window(self, args):
+        try:
+            result = self.handler.get_history_window()
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@4", "GetHistoryWindow")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV4GetHistoryWindowResult, _write_oa_chat_v4_get_history_window_result, _read_oa_chat_v4_get_history_window_result, "ChatHistoryRead", result)
+        if (result.outcome == "available") != (result.window is not None):
+            raise ServiceError("invalid_result", "")
+        return payload
+
+    def _invoke_start(self, args):
+        try:
+            result = self.handler.start(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@4", "Start")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV4StartResult, _write_oa_chat_v4_start_result, _read_oa_chat_v4_start_result, "ChatAdmission", result)
+        return payload
+
+    def _invoke_observe(self, args):
+        try:
+            result = self.handler.observe(args.request, args.cursor, args.max_deltas, args.max_bytes, args.wait_ms)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@4", "Observe")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV4ObserveResult, _write_oa_chat_v4_observe_result, _read_oa_chat_v4_observe_result, "ChatPage", result)
+        return payload
+
+    def _invoke_cancel(self, args):
+        try:
+            result = self.handler.cancel(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@4", "Cancel")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV4CancelResult, _write_oa_chat_v4_cancel_result, _read_oa_chat_v4_cancel_result, "ChatCancellation", result)
         return payload
 
 
@@ -24127,7 +25635,7 @@ class SelectionOperatorV2Dispatcher:
 
 
 def new_idempotency_key():
-    """A fresh key for the keyed methods of abstraction.inference/chat@3: 32 base64url characters from 24 random bytes.
+    """A fresh key for the keyed methods of abstraction.inference/chat@3, abstraction.inference/chat@4: 32 base64url characters from 24 random bytes.
 
     Keep the key to retry the same request; a new operation needs a new key."""
     import base64
@@ -24240,6 +25748,8 @@ _NAMED_RECORDS = {
     "ChatTool": (ChatTool, [("name", "string", "never"), ("description", "string", "never"), ("parameters", "string", "never"), ("strict", "bool", "absent"), ]),
     "ChatReasoning": (ChatReasoning, [("effort", "enum", "never"), ("budget", "i64", "absent"), ]),
     "ChatOptions": (ChatOptions, [("max_output", "i64", "zero"), ("temperature", "Temperature", "absent"), ("stop", "list<string>", "zero"), ("json_schema", "string", "zero"), ("tool_choice", "ChatToolChoice", "absent"), ("parallel_tools", "bool", "absent"), ("reasoning", "ChatReasoning", "absent"), ]),
+    "ChatReasoningV4": (ChatReasoningV4, [("level", "enum", "never"), ("budget", "i64", "absent"), ]),
+    "ChatOptionsV4": (ChatOptionsV4, [("max_output", "i64", "zero"), ("temperature", "Temperature", "absent"), ("stop", "list<string>", "zero"), ("json_schema", "string", "zero"), ("tool_choice", "ChatToolChoice", "absent"), ("parallel_tools", "bool", "absent"), ("reasoning", "ChatReasoningV4", "absent"), ]),
     "ChatPart": (ChatPart, [("block", "i64", "never"), ("kind", "enum", "never"), ("text", "string", "zero"), ("call_id", "string", "zero"), ("name", "string", "zero"), ("arguments", "string", "zero"), ("seal", "ReasoningSeal", "absent"), ]),
     "ChatBlockEnd": (ChatBlockEnd, [("block", "i64", "never"), ("seal_omitted", "enum", "absent"), ]),
     "ReasoningSeal": (ReasoningSeal, [("origin", "string", "never"), ("bytes", "binary", "never"), ]),
@@ -24250,6 +25760,8 @@ _NAMED_RECORDS = {
     "ChatTarget": (ChatTarget, [("model", "string", "zero"), ("selection_policy", "string", "zero"), ]),
     "ChatContent": (ChatContent, [("messages", "list<ChatMessage>", "never"), ("tools", "list<ChatTool>", "zero"), ("options", "ChatOptions", "absent"), ("extensions", "map<string,string>", "zero"), ("required_extensions", "list<string>", "zero"), ("guarantees", "list<enum>", "never"), ("credential", "string", "zero"), ]),
     "RequestV3": (RequestV3, [("identity", "OAImported0", "never"), ("target", "ChatTarget", "never"), ("content", "ChatContent", "never"), ("model_ref", "string", "absent"), ("conversation", "string", "zero"), ("use", "enum", "absent"), ]),
+    "ChatContentV4": (ChatContentV4, [("messages", "list<ChatMessage>", "never"), ("tools", "list<ChatTool>", "zero"), ("options", "ChatOptionsV4", "absent"), ("extensions", "map<string,string>", "zero"), ("required_extensions", "list<string>", "zero"), ("guarantees", "list<enum>", "never"), ("credential", "string", "zero"), ("message_lists", "list<string>", "zero"), ("tool_lists", "list<string>", "zero"), ]),
+    "RequestV4": (RequestV4, [("identity", "OAImported0", "never"), ("target", "ChatTarget", "never"), ("content", "ChatContentV4", "never"), ("model_ref", "string", "absent"), ("conversation", "string", "zero"), ("use", "enum", "absent"), ]),
     "ChatTiming": (ChatTiming, [("queue_ms", "i64", "absent"), ("load_ms", "i64", "absent"), ("restore_ms", "i64", "absent"), ("prefill_ms", "i64", "absent"), ("decode_ms", "i64", "absent"), ("prefill_tokens", "i64", "absent"), ("reused_tokens", "i64", "absent"), ("load", "enum", "absent"), ("load_source", "enum", "absent"), ]),
     "ChatReasoningApplied": (ChatReasoningApplied, [("effort", "enum", "absent"), ("budget", "i64", "absent"), ("support", "enum", "never"), ("budget_support", "enum", "absent"), ("level", "enum", "absent"), ]),
     "ChatResult": (ChatResult, [("outcome", "enum", "never"), ("cause", "string", "never"), ("finish_reason", "enum", "absent"), ("stop_sequence", "string", "absent"), ("usage", "ChatUsage", "never"), ("served_by", "ServedBy", "absent"), ("cost", "Cost", "absent"), ("refusal", "OAImported1", "absent"), ("retry_after_ms", "i64", "absent"), ("timing", "ChatTiming", "absent"), ("reasoning_applied", "ChatReasoningApplied", "absent"), ("dropped_extensions", "list<string>", "zero"), ]),
@@ -24455,6 +25967,14 @@ def _check_chat_options(v, depth=0, limit=_DEPTH_LIMIT):
     _named_check("ChatOptions", v, depth, min(limit, _DEPTH_LIMIT))
 
 
+def _check_chat_reasoning_v4(v, depth=0, limit=_DEPTH_LIMIT):
+    _named_check("ChatReasoningV4", v, depth, min(limit, _DEPTH_LIMIT))
+
+
+def _check_chat_options_v4(v, depth=0, limit=_DEPTH_LIMIT):
+    _named_check("ChatOptionsV4", v, depth, min(limit, _DEPTH_LIMIT))
+
+
 def _check_chat_part(v, depth=0, limit=_DEPTH_LIMIT):
     _named_check("ChatPart", v, depth, min(limit, _DEPTH_LIMIT))
 
@@ -24493,6 +26013,14 @@ def _check_chat_content(v, depth=0, limit=_DEPTH_LIMIT):
 
 def _check_request_v3(v, depth=0, limit=_DEPTH_LIMIT):
     _named_check("RequestV3", v, depth, min(limit, _DEPTH_LIMIT))
+
+
+def _check_chat_content_v4(v, depth=0, limit=_DEPTH_LIMIT):
+    _named_check("ChatContentV4", v, depth, min(limit, _DEPTH_LIMIT))
+
+
+def _check_request_v4(v, depth=0, limit=_DEPTH_LIMIT):
+    _named_check("RequestV4", v, depth, min(limit, _DEPTH_LIMIT))
 
 
 def _check_chat_timing(v, depth=0, limit=_DEPTH_LIMIT):
@@ -24748,7 +26276,6 @@ def _encode_part_at(v, depth):
     _check_part(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_part(out, v, depth)
-    _decode_part_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -24783,7 +26310,6 @@ def _encode_message_at(v, depth):
     _check_message(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_message(out, v, depth)
-    _decode_message_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -24818,7 +26344,6 @@ def _encode_tool_at(v, depth):
     _check_tool(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_tool(out, v, depth)
-    _decode_tool_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -24853,7 +26378,6 @@ def _encode_temperature_at(v, depth):
     _check_temperature(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_temperature(out, v, depth)
-    _decode_temperature_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -24888,7 +26412,6 @@ def _encode_options_at(v, depth):
     _check_options(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_options(out, v, depth)
-    _decode_options_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -24923,7 +26446,6 @@ def _encode_request_at(v, depth):
     _check_request(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_request(out, v, depth)
-    _decode_request_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -24958,7 +26480,6 @@ def _encode_target_at(v, depth):
     _check_target(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_target(out, v, depth)
-    _decode_target_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -24993,7 +26514,6 @@ def _encode_request_content_at(v, depth):
     _check_request_content(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_request_content(out, v, depth)
-    _decode_request_content_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25028,7 +26548,6 @@ def _encode_request_v2_at(v, depth):
     _check_request_v2(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_request_v2(out, v, depth)
-    _decode_request_v2_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25063,7 +26582,6 @@ def _encode_usage_at(v, depth):
     _check_usage(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_usage(out, v, depth)
-    _decode_usage_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25098,7 +26616,6 @@ def _encode_cost_at(v, depth):
     _check_cost(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_cost(out, v, depth)
-    _decode_cost_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25133,7 +26650,6 @@ def _encode_reply_at(v, depth):
     _check_reply(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_reply(out, v, depth)
-    _decode_reply_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25168,7 +26684,6 @@ def _encode_delta_at(v, depth):
     _check_delta(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_delta(out, v, depth)
-    _decode_delta_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25203,7 +26718,6 @@ def _encode_admission_at(v, depth):
     _check_admission(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_admission(out, v, depth)
-    _decode_admission_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25238,7 +26752,6 @@ def _encode_admission_v2_at(v, depth):
     _check_admission_v2(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_admission_v2(out, v, depth)
-    _decode_admission_v2_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25273,7 +26786,6 @@ def _encode_delta_page_at(v, depth):
     _check_delta_page(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_delta_page(out, v, depth)
-    _decode_delta_page_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25308,7 +26820,6 @@ def _encode_cancellation_at(v, depth):
     _check_cancellation(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_cancellation(out, v, depth)
-    _decode_cancellation_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25343,7 +26854,6 @@ def _encode_chat_progress_at(v, depth):
     _check_chat_progress(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_progress(out, v, depth)
-    _decode_chat_progress_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25378,7 +26888,6 @@ def _encode_chat_usage_at(v, depth):
     _check_chat_usage(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_usage(out, v, depth)
-    _decode_chat_usage_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25413,7 +26922,6 @@ def _encode_chat_tool_choice_at(v, depth):
     _check_chat_tool_choice(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_tool_choice(out, v, depth)
-    _decode_chat_tool_choice_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25448,7 +26956,6 @@ def _encode_chat_tool_at(v, depth):
     _check_chat_tool(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_tool(out, v, depth)
-    _decode_chat_tool_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25483,7 +26990,6 @@ def _encode_chat_reasoning_at(v, depth):
     _check_chat_reasoning(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_reasoning(out, v, depth)
-    _decode_chat_reasoning_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25518,7 +27024,6 @@ def _encode_chat_options_at(v, depth):
     _check_chat_options(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_options(out, v, depth)
-    _decode_chat_options_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25528,6 +27033,74 @@ def encode_chat_options(v):
 
 def decode_chat_options(data):
     v, n = _decode_chat_options_at(data, 0, _DEPTH_LIMIT)
+    r = _Reader(bytes(data))
+    r.pos = n
+    r.ws()
+    if r.pos != len(r.buf):
+        raise r.refuse("trailing_bytes")
+    return v
+
+
+def _decode_chat_reasoning_v4_at(data, depth, limit):
+    r = _Reader(bytes(data))
+    if depth < 0 or limit < 1:
+        raise r.refuse("depth_exceeded")
+    r.depth = depth
+    r.limit = min(limit, _DEPTH_LIMIT)
+    r.ws()
+    v = _read_chat_reasoning_v4(r)
+    return v, r.pos
+
+
+def _encode_chat_reasoning_v4_at(v, depth):
+    if depth < 0 or depth >= _DEPTH_LIMIT:
+        raise _Reader(b"").refuse("depth_exceeded")
+    _check_chat_reasoning_v4(v, depth, _DEPTH_LIMIT)
+    out = bytearray()
+    _write_chat_reasoning_v4(out, v, depth)
+    return bytes(out)
+
+
+def encode_chat_reasoning_v4(v):
+    return _encode_chat_reasoning_v4_at(v, 0) + "\n".encode()
+
+
+def decode_chat_reasoning_v4(data):
+    v, n = _decode_chat_reasoning_v4_at(data, 0, _DEPTH_LIMIT)
+    r = _Reader(bytes(data))
+    r.pos = n
+    r.ws()
+    if r.pos != len(r.buf):
+        raise r.refuse("trailing_bytes")
+    return v
+
+
+def _decode_chat_options_v4_at(data, depth, limit):
+    r = _Reader(bytes(data))
+    if depth < 0 or limit < 1:
+        raise r.refuse("depth_exceeded")
+    r.depth = depth
+    r.limit = min(limit, _DEPTH_LIMIT)
+    r.ws()
+    v = _read_chat_options_v4(r)
+    return v, r.pos
+
+
+def _encode_chat_options_v4_at(v, depth):
+    if depth < 0 or depth >= _DEPTH_LIMIT:
+        raise _Reader(b"").refuse("depth_exceeded")
+    _check_chat_options_v4(v, depth, _DEPTH_LIMIT)
+    out = bytearray()
+    _write_chat_options_v4(out, v, depth)
+    return bytes(out)
+
+
+def encode_chat_options_v4(v):
+    return _encode_chat_options_v4_at(v, 0) + "\n".encode()
+
+
+def decode_chat_options_v4(data):
+    v, n = _decode_chat_options_v4_at(data, 0, _DEPTH_LIMIT)
     r = _Reader(bytes(data))
     r.pos = n
     r.ws()
@@ -25553,7 +27126,6 @@ def _encode_chat_part_at(v, depth):
     _check_chat_part(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_part(out, v, depth)
-    _decode_chat_part_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25588,7 +27160,6 @@ def _encode_chat_block_end_at(v, depth):
     _check_chat_block_end(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_block_end(out, v, depth)
-    _decode_chat_block_end_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25623,7 +27194,6 @@ def _encode_reasoning_seal_at(v, depth):
     _check_reasoning_seal(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_reasoning_seal(out, v, depth)
-    _decode_reasoning_seal_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25658,7 +27228,6 @@ def _encode_served_by_at(v, depth):
     _check_served_by(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_served_by(out, v, depth)
-    _decode_served_by_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25693,7 +27262,6 @@ def _encode_chat_input_part_at(v, depth):
     _check_chat_input_part(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_input_part(out, v, depth)
-    _decode_chat_input_part_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25728,7 +27296,6 @@ def _encode_chat_replay_at(v, depth):
     _check_chat_replay(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_replay(out, v, depth)
-    _decode_chat_replay_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25763,7 +27330,6 @@ def _encode_chat_message_at(v, depth):
     _check_chat_message(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_message(out, v, depth)
-    _decode_chat_message_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25798,7 +27364,6 @@ def _encode_chat_target_at(v, depth):
     _check_chat_target(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_target(out, v, depth)
-    _decode_chat_target_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25833,7 +27398,6 @@ def _encode_chat_content_at(v, depth):
     _check_chat_content(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_content(out, v, depth)
-    _decode_chat_content_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25868,7 +27432,6 @@ def _encode_request_v3_at(v, depth):
     _check_request_v3(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_request_v3(out, v, depth)
-    _decode_request_v3_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25878,6 +27441,74 @@ def encode_request_v3(v):
 
 def decode_request_v3(data):
     v, n = _decode_request_v3_at(data, 0, _DEPTH_LIMIT)
+    r = _Reader(bytes(data))
+    r.pos = n
+    r.ws()
+    if r.pos != len(r.buf):
+        raise r.refuse("trailing_bytes")
+    return v
+
+
+def _decode_chat_content_v4_at(data, depth, limit):
+    r = _Reader(bytes(data))
+    if depth < 0 or limit < 1:
+        raise r.refuse("depth_exceeded")
+    r.depth = depth
+    r.limit = min(limit, _DEPTH_LIMIT)
+    r.ws()
+    v = _read_chat_content_v4(r)
+    return v, r.pos
+
+
+def _encode_chat_content_v4_at(v, depth):
+    if depth < 0 or depth >= _DEPTH_LIMIT:
+        raise _Reader(b"").refuse("depth_exceeded")
+    _check_chat_content_v4(v, depth, _DEPTH_LIMIT)
+    out = bytearray()
+    _write_chat_content_v4(out, v, depth)
+    return bytes(out)
+
+
+def encode_chat_content_v4(v):
+    return _encode_chat_content_v4_at(v, 0) + "\n".encode()
+
+
+def decode_chat_content_v4(data):
+    v, n = _decode_chat_content_v4_at(data, 0, _DEPTH_LIMIT)
+    r = _Reader(bytes(data))
+    r.pos = n
+    r.ws()
+    if r.pos != len(r.buf):
+        raise r.refuse("trailing_bytes")
+    return v
+
+
+def _decode_request_v4_at(data, depth, limit):
+    r = _Reader(bytes(data))
+    if depth < 0 or limit < 1:
+        raise r.refuse("depth_exceeded")
+    r.depth = depth
+    r.limit = min(limit, _DEPTH_LIMIT)
+    r.ws()
+    v = _read_request_v4(r)
+    return v, r.pos
+
+
+def _encode_request_v4_at(v, depth):
+    if depth < 0 or depth >= _DEPTH_LIMIT:
+        raise _Reader(b"").refuse("depth_exceeded")
+    _check_request_v4(v, depth, _DEPTH_LIMIT)
+    out = bytearray()
+    _write_request_v4(out, v, depth)
+    return bytes(out)
+
+
+def encode_request_v4(v):
+    return _encode_request_v4_at(v, 0) + "\n".encode()
+
+
+def decode_request_v4(data):
+    v, n = _decode_request_v4_at(data, 0, _DEPTH_LIMIT)
     r = _Reader(bytes(data))
     r.pos = n
     r.ws()
@@ -25903,7 +27534,6 @@ def _encode_chat_timing_at(v, depth):
     _check_chat_timing(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_timing(out, v, depth)
-    _decode_chat_timing_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25938,7 +27568,6 @@ def _encode_chat_reasoning_applied_at(v, depth):
     _check_chat_reasoning_applied(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_reasoning_applied(out, v, depth)
-    _decode_chat_reasoning_applied_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -25973,7 +27602,6 @@ def _encode_chat_result_at(v, depth):
     _check_chat_result(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_result(out, v, depth)
-    _decode_chat_result_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26008,7 +27636,6 @@ def _encode_chat_event_at(v, depth):
     _check_chat_event(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_event(out, v, depth)
-    _decode_chat_event_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26043,7 +27670,6 @@ def _encode_chat_admission_at(v, depth):
     _check_chat_admission(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_admission(out, v, depth)
-    _decode_chat_admission_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26078,7 +27704,6 @@ def _encode_chat_page_at(v, depth):
     _check_chat_page(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_page(out, v, depth)
-    _decode_chat_page_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26113,7 +27738,6 @@ def _encode_chat_cancellation_at(v, depth):
     _check_chat_cancellation(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_cancellation(out, v, depth)
-    _decode_chat_cancellation_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26148,7 +27772,6 @@ def _encode_chat_history_read_at(v, depth):
     _check_chat_history_read(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_chat_history_read(out, v, depth)
-    _decode_chat_history_read_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26183,7 +27806,6 @@ def _encode_preload_reply_at(v, depth):
     _check_preload_reply(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_preload_reply(out, v, depth)
-    _decode_preload_reply_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26218,7 +27840,6 @@ def _encode_embed_request_at(v, depth):
     _check_embed_request(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_embed_request(out, v, depth)
-    _decode_embed_request_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26253,7 +27874,6 @@ def _encode_embeddings_at(v, depth):
     _check_embeddings(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_embeddings(out, v, depth)
-    _decode_embeddings_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26288,7 +27908,6 @@ def _encode_transcription_request_at(v, depth):
     _check_transcription_request(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_transcription_request(out, v, depth)
-    _decode_transcription_request_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26323,7 +27942,6 @@ def _encode_transcript_segment_at(v, depth):
     _check_transcript_segment(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_transcript_segment(out, v, depth)
-    _decode_transcript_segment_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26358,7 +27976,6 @@ def _encode_transcription_reply_at(v, depth):
     _check_transcription_reply(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_transcription_reply(out, v, depth)
-    _decode_transcription_reply_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26393,7 +28010,6 @@ def _encode_speech_request_at(v, depth):
     _check_speech_request(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_speech_request(out, v, depth)
-    _decode_speech_request_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26428,7 +28044,6 @@ def _encode_audio_chunk_at(v, depth):
     _check_audio_chunk(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_audio_chunk(out, v, depth)
-    _decode_audio_chunk_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26463,7 +28078,6 @@ def _encode_delivery_at(v, depth):
     _check_delivery(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_delivery(out, v, depth)
-    _decode_delivery_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26498,7 +28112,6 @@ def _encode_speech_reply_at(v, depth):
     _check_speech_reply(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_speech_reply(out, v, depth)
-    _decode_speech_reply_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26533,7 +28146,6 @@ def _encode_live_request_at(v, depth):
     _check_live_request(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_live_request(out, v, depth)
-    _decode_live_request_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26568,7 +28180,6 @@ def _encode_live_input_result_at(v, depth):
     _check_live_input_result(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_live_input_result(out, v, depth)
-    _decode_live_input_result_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26603,7 +28214,6 @@ def _encode_live_transcript_at(v, depth):
     _check_live_transcript(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_live_transcript(out, v, depth)
-    _decode_live_transcript_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26638,7 +28248,6 @@ def _encode_live_reply_at(v, depth):
     _check_live_reply(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_live_reply(out, v, depth)
-    _decode_live_reply_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26673,7 +28282,6 @@ def _encode_image_request_at(v, depth):
     _check_image_request(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_image_request(out, v, depth)
-    _decode_image_request_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26708,7 +28316,6 @@ def _encode_image_request_content_at(v, depth):
     _check_image_request_content(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_image_request_content(out, v, depth)
-    _decode_image_request_content_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26743,7 +28350,6 @@ def _encode_image_request_v2_at(v, depth):
     _check_image_request_v2(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_image_request_v2(out, v, depth)
-    _decode_image_request_v2_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26778,7 +28384,6 @@ def _encode_image_progress_at(v, depth):
     _check_image_progress(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_image_progress(out, v, depth)
-    _decode_image_progress_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26813,7 +28418,6 @@ def _encode_image_result_at(v, depth):
     _check_image_result(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_image_result(out, v, depth)
-    _decode_image_result_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26848,7 +28452,6 @@ def _encode_image_reply_at(v, depth):
     _check_image_reply(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_image_reply(out, v, depth)
-    _decode_image_reply_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26883,7 +28486,6 @@ def _encode_video_request_at(v, depth):
     _check_video_request(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_video_request(out, v, depth)
-    _decode_video_request_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26918,7 +28520,6 @@ def _encode_video_admission_at(v, depth):
     _check_video_admission(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_video_admission(out, v, depth)
-    _decode_video_admission_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26953,7 +28554,6 @@ def _encode_video_observation_at(v, depth):
     _check_video_observation(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_video_observation(out, v, depth)
-    _decode_video_observation_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -26988,7 +28588,6 @@ def _encode_ceiling_limit_at(v, depth):
     _check_ceiling_limit(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_ceiling_limit(out, v, depth)
-    _decode_ceiling_limit_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27023,7 +28622,6 @@ def _encode_host_entry_at(v, depth):
     _check_host_entry(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_host_entry(out, v, depth)
-    _decode_host_entry_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27058,7 +28656,6 @@ def _encode_spend_at(v, depth):
     _check_spend(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_spend(out, v, depth)
-    _decode_spend_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27093,7 +28690,6 @@ def _encode_host_state_at(v, depth):
     _check_host_state(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_host_state(out, v, depth)
-    _decode_host_state_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27128,7 +28724,6 @@ def _encode_host_list_at(v, depth):
     _check_host_list(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_host_list(out, v, depth)
-    _decode_host_list_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27163,7 +28758,6 @@ def _encode_host_change_at(v, depth):
     _check_host_change(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_host_change(out, v, depth)
-    _decode_host_change_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27198,7 +28792,6 @@ def _encode_local_key_at(v, depth):
     _check_local_key(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_local_key(out, v, depth)
-    _decode_local_key_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27233,7 +28826,6 @@ def _encode_key_list_at(v, depth):
     _check_key_list(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_key_list(out, v, depth)
-    _decode_key_list_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27268,7 +28860,6 @@ def _encode_key_issued_at(v, depth):
     _check_key_issued(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_key_issued(out, v, depth)
-    _decode_key_issued_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27303,7 +28894,6 @@ def _encode_key_revoked_at(v, depth):
     _check_key_revoked(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_key_revoked(out, v, depth)
-    _decode_key_revoked_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27338,7 +28928,6 @@ def _encode_audit_entry_at(v, depth):
     _check_audit_entry(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_audit_entry(out, v, depth)
-    _decode_audit_entry_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27373,7 +28962,6 @@ def _encode_audit_page_at(v, depth):
     _check_audit_page(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_audit_page(out, v, depth)
-    _decode_audit_page_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27408,7 +28996,6 @@ def _encode_request_entry_at(v, depth):
     _check_request_entry(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_request_entry(out, v, depth)
-    _decode_request_entry_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27443,7 +29030,6 @@ def _encode_request_page_at(v, depth):
     _check_request_page(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_request_page(out, v, depth)
-    _decode_request_page_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27478,7 +29064,6 @@ def _encode_gateway_state_at(v, depth):
     _check_gateway_state(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_gateway_state(out, v, depth)
-    _decode_gateway_state_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27513,7 +29098,6 @@ def _encode_gateway_change_at(v, depth):
     _check_gateway_change(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_gateway_change(out, v, depth)
-    _decode_gateway_change_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27548,7 +29132,6 @@ def _encode_ollama_state_at(v, depth):
     _check_ollama_state(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_ollama_state(out, v, depth)
-    _decode_ollama_state_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27583,7 +29166,6 @@ def _encode_ollama_change_at(v, depth):
     _check_ollama_change(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_ollama_change(out, v, depth)
-    _decode_ollama_change_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27618,7 +29200,6 @@ def _encode_program_budget_at(v, depth):
     _check_program_budget(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_program_budget(out, v, depth)
-    _decode_program_budget_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27653,7 +29234,6 @@ def _encode_program_budget_entry_at(v, depth):
     _check_program_budget_entry(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_program_budget_entry(out, v, depth)
-    _decode_program_budget_entry_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27688,7 +29268,6 @@ def _encode_program_budget_page_at(v, depth):
     _check_program_budget_page(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_program_budget_page(out, v, depth)
-    _decode_program_budget_page_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27723,7 +29302,6 @@ def _encode_program_budget_result_at(v, depth):
     _check_program_budget_result(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_program_budget_result(out, v, depth)
-    _decode_program_budget_result_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27758,7 +29336,6 @@ def _encode_program_budget_change_at(v, depth):
     _check_program_budget_change(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_program_budget_change(out, v, depth)
-    _decode_program_budget_change_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27793,7 +29370,6 @@ def _encode_operator_observation_at(v, depth):
     _check_operator_observation(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_operator_observation(out, v, depth)
-    _decode_operator_observation_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27828,7 +29404,6 @@ def _encode_selection_change_at(v, depth):
     _check_selection_change(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_selection_change(out, v, depth)
-    _decode_selection_change_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27863,7 +29438,6 @@ def _encode_selection_candidate_v2_at(v, depth):
     _check_selection_candidate_v2(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_selection_candidate_v2(out, v, depth)
-    _decode_selection_candidate_v2_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27898,7 +29472,6 @@ def _encode_selection_policy_v2_at(v, depth):
     _check_selection_policy_v2(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_selection_policy_v2(out, v, depth)
-    _decode_selection_policy_v2_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -27933,7 +29506,6 @@ def _encode_selection_read_v2_at(v, depth):
     _check_selection_read_v2(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_selection_read_v2(out, v, depth)
-    _decode_selection_read_v2_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 

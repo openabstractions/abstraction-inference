@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/chatversion"
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
@@ -233,6 +235,33 @@ func (f chat3BoundFixture) Observe(id string, c, n, b, w int64) (wire.ChatPage, 
 }
 func (f chat3BoundFixture) Cancel(id string) (wire.ChatCancellation, error) {
 	return f.p.CancelV3(context.Background(), f.subject, id), nil
+}
+
+// chat4BoundFixture serves chat@4 on the same provider.
+type chat4BoundFixture struct{ chat3BoundFixture }
+
+func (f chat4BoundFixture) Start(r wire.RequestV4) (wire.ChatAdmission, error) {
+	return f.p.StartV4(f.ctx, f.subject, r), nil
+}
+
+// chat4Client is a generated chat@4 client over the provider for subject.
+func chat4Client(t *testing.T, p *Provider, subject Subject) *wire.ChatV4Client {
+	return wire.NewChatV4Client(&wire.ChatV4Dispatcher{Handler: chat4BoundFixture{chat3BoundFixture{p, subject, t.Context()}}})
+}
+
+// chat4HostedRequest is chat3HostedRequest as chat@4 spells it.
+func chat4HostedRequest(t *testing.T, client *wire.ChatV4Client) wire.RequestV4 {
+	t.Helper()
+	window, err := client.GetHistoryWindow()
+	if err != nil || window.Window == nil {
+		t.Fatalf("history: %+v %v", window, err)
+	}
+	r := chatversion.Up(chat3RequestFixture())
+	r.Identity.HistoryEpoch = window.Window.HistoryEpoch
+	r.Target.Model = "anthropic/claude-sonnet-5"
+	r.Content.Credential = "openrouter"
+	r.Content.Guarantees = []wire.ChatGuarantee{wire.ChatGuaranteeHostedAllowed}
+	return r
 }
 
 func chat3HostedRequest(t *testing.T, client *wire.ChatV3Client) wire.RequestV3 {
@@ -580,40 +609,122 @@ func TestChat3PreacceptAuthorityRefusalDoesNotConsumeIdentity(t *testing.T) {
 	}
 }
 
+// startTag names the Start an authority question came from.
+type startTag struct{}
+
+// A hosted chat@3 Start holds its key before it asks anything. A second Start
+// of the same key waits for the first and asks nothing: one upstream call, and
+// both callers get the same request. When the first is refused, or its caller
+// leaves, the waiting Start gets that answer and the key is free for the next
+// Start.
 func TestChat3ConcurrentPreflightsCommitOneAcceptedOperation(t *testing.T) {
-	arrived, release := make(chan struct{}, 2), make(chan struct{})
-	var checks atomic.Int32
-	f := setup(t, router.WireOpenAICompatible, func(cfg *Config) {
-		cfg.Decide = func(context.Context, Subject, string, string) (string, error) {
-			if checks.Add(1) <= 2 {
-				arrived <- struct{}{}
-				<-release
+	for _, c := range []struct {
+		name, answer string
+		leaves       bool
+	}{
+		{"accepted", "permitted", false},
+		{"refused", "not_granted", false},
+		{"caller leaves", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			arrived, release := make(chan struct{}, 1), make(chan struct{})
+			var mu sync.Mutex
+			asked := map[string]int{}
+			askedBy := func(tag string) int {
+				mu.Lock()
+				defer mu.Unlock()
+				return asked[tag]
 			}
-			return "permitted", nil
+			f := setup(t, router.WireOpenAICompatible, func(cfg *Config) {
+				cfg.Decide = func(ctx context.Context, _ Subject, _, _ string) (string, error) {
+					tag, _ := ctx.Value(startTag{}).(string)
+					mu.Lock()
+					asked[tag]++
+					n := asked[tag]
+					mu.Unlock()
+					if tag != "first" || n > 1 {
+						return "permitted", nil
+					}
+					arrived <- struct{}{}
+					select {
+					case <-release:
+						return c.answer, nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
+			})
+			client := wire.NewChatV3Client(&wire.ChatV3Dispatcher{Handler: chat3BoundFixture{f.provider, caller, context.Background()}})
+			r := chat3HostedRequest(t, client)
+			firstCtx, leave := context.WithCancel(context.WithValue(context.Background(), startTag{}, "first"))
+			defer leave()
+			first, second := make(chan wire.ChatAdmission, 1), make(chan wire.ChatAdmission, 1)
+			go func() { first <- f.provider.StartV3(firstCtx, caller, r) }()
+			<-arrived
+			go func() {
+				second <- f.provider.StartV3(context.WithValue(context.Background(), startTag{}, "second"), caller, r)
+			}()
+			// The second Start waits on the first's key: at the history
+			// lookup, or at the reservation when it came before the commit.
+			waitForGoroutineIn(t, "(*Provider).startV4", "(*Provider).reserveChat3")
+			if c.leaves {
+				leave()
+			} else {
+				close(release)
+			}
+			a, b := <-first, <-second
+			if n := askedBy("second"); n != 0 || askedBy("") != 0 {
+				t.Fatalf("the waiting Start asked %d questions, and %d came from no Start", n, askedBy(""))
+			}
+			if c.answer == "permitted" {
+				if a.Outcome != wire.ChatStartOutcomeAccepted || b.Outcome != wire.ChatStartOutcomeAccepted || a.Request != b.Request {
+					t.Fatalf("admissions: %+v %+v", a, b)
+				}
+				<-f.provider.visible(caller, a.Request).finished
+				if len(f.up.posts()) != 1 {
+					t.Fatalf("one key sent %d upstream calls", len(f.up.posts()))
+				}
+				return
+			}
+			if a.Outcome == wire.ChatStartOutcomeAccepted || b.Outcome != a.Outcome || b.Reason != a.Reason || b.Request != "" {
+				t.Fatalf("the waiting Start answered %+v for %+v", b, a)
+			}
+			if len(f.up.posts()) != 0 {
+				t.Fatal("a refused key reached the host")
+			}
+			// The key is free: the next Start of it asks and is accepted.
+			if next := f.provider.StartV3(context.WithValue(context.Background(), startTag{}, "next"), caller, r); next.Outcome != wire.ChatStartOutcomeAccepted || askedBy("next") == 0 {
+				t.Fatalf("the next Start: %+v after %d questions", next, askedBy("next"))
+			} else {
+				<-f.provider.visible(caller, next.Request).finished
+			}
+		})
+	}
+}
+
+// waitForGoroutineIn waits until a goroutine is blocked in a select of its
+// own in one of the functions named fns.
+func waitForGoroutineIn(t *testing.T, fns ...string) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			continue
 		}
-	})
-	client := wire.NewChatV3Client(&wire.ChatV3Dispatcher{Handler: chat3BoundFixture{f.provider, caller, context.Background()}})
-	r := chat3HostedRequest(t, client)
-	answers := make(chan wire.ChatAdmission, 2)
-	for range 2 {
-		go func() { answers <- f.provider.StartV3(context.Background(), caller, r) }()
-	}
-	for range 2 {
-		select {
-		case <-arrived:
-		case <-time.After(2 * time.Second):
-			close(release)
-			t.Fatal("fresh preflights did not reach the barrier")
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			lines := strings.SplitN(g, "\n", 3)
+			if len(lines) < 2 || !strings.Contains(lines[0], " [select") {
+				continue
+			}
+			for _, fn := range fns {
+				if strings.Contains(lines[1], "."+fn+"(") {
+					return
+				}
+			}
 		}
-	}
-	close(release)
-	a, b := <-answers, <-answers
-	if a.Outcome != wire.ChatStartOutcomeAccepted || b.Outcome != wire.ChatStartOutcomeAccepted || a.Request != b.Request {
-		t.Fatalf("CAS admissions: %+v %+v", a, b)
-	}
-	<-f.provider.visible(caller, a.Request).finished
-	if len(f.up.posts()) != 1 {
-		t.Fatalf("concurrent duplicates sent %d upstream calls", len(f.up.posts()))
+		runtime.Gosched()
 	}
 }
 

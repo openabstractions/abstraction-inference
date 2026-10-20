@@ -299,10 +299,9 @@ func (p *Provider) liveInput(ctx context.Context, s Subject, id string, sequence
 		if sequence != ls.next {
 			return result(wire.LiveInputOutcomeOutOfOrder, ls.next)
 		}
-		if int64(len(audio)) > p.cfg.MaxAudioBytes-ls.inputBytes {
-			return result(wire.LiveInputOutcomeExhausted, ls.next)
-		}
-		// Count attempted bytes even if the send acknowledgement is uncertain.
+		// Live bytes are passed on, not held: a session is as long as its
+		// host keeps it. Count attempted bytes even if
+		// the send acknowledgement is uncertain.
 		ls.inputBytes += int64(len(audio))
 		err = ls.backend.append(ctx, audio)
 		if err == nil {

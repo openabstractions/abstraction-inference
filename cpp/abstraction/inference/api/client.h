@@ -10,7 +10,7 @@
 
 namespace abstraction::inference::api {
 
-// A fresh key for the keyed methods of abstraction.inference/chat@3: 32 base64url characters from 24 random bytes.
+// A fresh key for the keyed methods of abstraction.inference/chat@3, abstraction.inference/chat@4: 32 base64url characters from 24 random bytes.
 // Keep the key to retry the same request; a new operation needs a new key.
 inline std::string new_idempotency_key() {
     unsigned char nonce[24];

@@ -5,7 +5,7 @@ import wire "github.com/openabstractions/abstraction-inference/go/abstraction/in
 const (
 	// Retain the first system sizes in request order. The aggregate still
 	// counts every part in the validated request.
-	chatInputSystemPartLimit   = 16
+	chatInputSystemPartLimit  = 16
 	chatInputLargestToolLimit = 5
 )
 
@@ -36,7 +36,7 @@ func (s *chat3Run) inputSize() *chatInputSize {
 	return measureChatInput(s.request.Content)
 }
 
-func measureChatInput(content wire.ChatContent) *chatInputSize {
+func measureChatInput(content wire.ChatContentV4) *chatInputSize {
 	size := &chatInputSize{
 		ToolCount:        len(content.Tools),
 		SystemParts:      make([]chatInputTextSize, 0, chatInputSystemPartLimit),

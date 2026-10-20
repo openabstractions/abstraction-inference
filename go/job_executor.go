@@ -334,7 +334,7 @@ func NewJobExecution(provider *Provider, resolve JobSubjectResolver, onError fun
 	}
 	maxEach, maxInput := int64(0), int64(0)
 	if provider != nil {
-		maxEach, maxInput = provider.cfg.MaxGeneratedImageBytes, provider.cfg.MaxImageBytes
+		maxEach, maxInput = provider.cfg.MaxGeneratedImageBytes, provider.inputBound()
 	}
 	backends := []durableJobBackend{
 		nativeVideoJobBackend{maxInput: maxInput, maxOutput: maxVideo},
@@ -502,6 +502,9 @@ type inferenceJobPlan struct {
 	headers map[string]string
 	commits []ContentCommitter
 	inputs  map[string]resolvedImageInput
+	// charge holds inputs in the caller's share until release, which the
+	// execution runs when it ends (inputCharge).
+	charge *inputCharge
 	// attemptMS is a completed attempt's time from its submission to its
 	// end; zero is unknown.
 	attemptMS int64
@@ -521,7 +524,13 @@ func (e *JobExecution) resolveJobSubject(ctx context.Context, work inferenceJobW
 	return e.resolveSubject(ctx, work.Scope, work.Request.Image.Credential)
 }
 
-func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork, pin inferenceJobCheckpoint, operationID string, admitted *Subject) (inferenceJobPlan, acceptance.AcceptanceOutcome, string) {
+func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork, pin inferenceJobCheckpoint, operationID string, admitted *Subject) (plan inferenceJobPlan, accepted acceptance.AcceptanceOutcome, why string) {
+	var charge *inputCharge
+	defer func() {
+		if accepted != acceptance.AcceptanceOutcomeAccepted {
+			charge.release()
+		}
+	}()
 	if e.provider == nil || e.resolveSubject == nil || len(e.backends) == 0 {
 		return inferenceJobPlan{}, acceptance.AcceptanceOutcomeUnavailable, "provider:unavailable"
 	}
@@ -572,9 +581,11 @@ func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork
 					return !host.Hosted && imageAdapterFor(host) == "native" && matchingBackend(host) != nil
 				}
 			}
-			picked, pickedModel, why := e.provider.pickAmong(ctx, request.Model, guarantees, request.Credential, wanted, eligible)
+			picked, pickedModel, why := e.provider.pickAmong(withoutIntegrationWait(ctx), request.Model, guarantees, request.Credential, wanted, eligible)
 			if picked == nil {
-				reason = "host:" + why
+				if !strings.HasPrefix(reason, "host:"+integrationUpdatePrefix) {
+					reason = "host:" + why
+				}
 				continue
 			}
 			if eligible != nil && !eligible(picked) {
@@ -588,6 +599,9 @@ func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork
 			break
 		}
 		if host == nil {
+			if strings.HasPrefix(reason, "host:"+integrationUpdatePrefix) {
+				return inferenceJobPlan{}, acceptance.AcceptanceOutcomeUnavailable, reason
+			}
 			return inferenceJobPlan{}, acceptance.AcceptanceOutcomeInvalid, reason
 		}
 	} else {
@@ -632,7 +646,8 @@ func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork
 	// running upstream under a failed job (INF-G7).
 	sent := pin.Phase != ""
 	if request.Mode == wire.ImageModeEdit && pin.Handle == "" {
-		input, resolved, why := e.provider.resolveImageInput(ctx, subject, request.ImageDigest, request.ImageMediaType)
+		charge = e.provider.chargeInputs(ctx)
+		input, resolved, why := e.provider.resolveImageInput(ctx, subject, request.ImageDigest, request.ImageMediaType, charge)
 		switch {
 		case why == "":
 			inputs = map[string]resolvedImageInput{request.ImageDigest: input}
@@ -646,13 +661,13 @@ func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork
 			return stop(acceptance.AcceptanceOutcomeInvalid, why)
 		}
 		if request.MaskDigest != "" && !sent {
-			mask, resolved, why := e.provider.resolveImageInput(ctx, subject, request.MaskDigest, request.MaskMediaType)
+			mask, resolved, why := e.provider.resolveImageInput(ctx, subject, request.MaskDigest, request.MaskMediaType, charge)
 			switch {
 			case why == "" && inputs != nil:
 				// A native provider receives the mask staged beside the image
 				// (INF-I1); the relay compares their sizes only.
 				inputs[request.MaskDigest] = mask
-				if _, why := editMask(adapter, request, inputs); why != "" {
+				if _, why := editMask(adapter, request, inputs, charge); why != "" {
 					return stop(acceptance.AcceptanceOutcomeInvalid, why)
 				}
 			case why == "":
@@ -707,7 +722,7 @@ func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork
 			return inferenceJobPlan{}, acceptance.AcceptanceOutcomeForbidden, "credential:" + word
 		}
 	}
-	return inferenceJobPlan{subject: subject, host: host, placement: servedPlace(host), backend: backend, profile: profile, model: model, adapter: adapter, headers: headers, commits: commits, inputs: inputs}, acceptance.AcceptanceOutcomeAccepted, ""
+	return inferenceJobPlan{subject: subject, host: host, placement: servedPlace(host), backend: backend, profile: profile, model: model, adapter: adapter, headers: headers, commits: commits, inputs: inputs, charge: charge}, acceptance.AcceptanceOutcomeAccepted, ""
 }
 
 // CheckAdmission plans new work for scope within ctx, the Submit call's
@@ -755,7 +770,8 @@ func (e *JobExecution) checkAdmissionForSubject(ctx context.Context, scope, kind
 		asked = &Asked{}
 		ctx = WithAsked(ctx, asked)
 	}
-	_, outcome, reason := e.planForSubject(ctx, inferenceJobWork{Scope: scope, Request: request}, inferenceJobCheckpoint{}, "", subject)
+	plan, outcome, reason := e.planForSubject(ctx, inferenceJobWork{Scope: scope, Request: request}, inferenceJobCheckpoint{}, "", subject)
+	plan.charge.release()
 	if asked != nil && outcome == acceptance.AcceptanceOutcomeForbidden && grantRefusalWords(reason) {
 		reason = e.namePendingQuestions(ctx, *subject, asked.IDs(), reason)
 	}
@@ -791,7 +807,8 @@ func (e *JobExecution) AdmissionQuestionsForSubject(ctx context.Context, scope, 
 	asked := &Asked{}
 	ctx = context.WithValue(WithAsked(ctx, asked), questionsOnlyKey{}, true)
 	//unchecked: questions-only mode answers the questions asked, never the plan's outcome.
-	_, _, _ = e.planForSubject(ctx, inferenceJobWork{Scope: scope, Request: request}, inferenceJobCheckpoint{}, "", &subject)
+	plan, _, _ := e.planForSubject(ctx, inferenceJobWork{Scope: scope, Request: request}, inferenceJobCheckpoint{}, "", &subject)
+	plan.charge.release()
 	ids := asked.IDs()
 	if len(ids) == 0 {
 		return nil
@@ -1033,6 +1050,7 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 	}
 	plan, outcome, reason, leaveHost, cancelled := e.planOnHost(ctx, store, held, work, checkpoint)
 	defer leaveHost()
+	defer plan.charge.release()
 	// A lost lease gives the server slot back at once, before the job's
 	// remaining store calls, which a hung store can hold (INF-G9).
 	go func() {

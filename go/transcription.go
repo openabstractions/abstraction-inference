@@ -9,8 +9,8 @@ import (
 	rightsclient "github.com/openabstractions/abstraction-rights/go/client"
 	"github.com/openabstractions/abstraction-rights/go/service/enforce"
 	"io"
+	"log/slog"
 	"math"
-	"mime/multipart"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -82,17 +82,24 @@ func audioMatches(data []byte, mediaType string) bool {
 	return audioMediaType(mediaType) && mediationcontent.MediaMatches(data, mediaType)
 }
 
-func (p *Provider) resolveAudio(ctx context.Context, subject Subject, req wire.TranscriptionRequest) ([]byte, wire.StartOutcome, string) {
+// resolveAudio reads the recording req names, charged to the caller's
+// share before it is read. The resolver's buffer is the request's own.
+func (p *Provider) resolveAudio(ctx context.Context, subject Subject, req wire.TranscriptionRequest, charge *inputCharge) ([]byte, wire.StartOutcome, string) {
 	if p.cfg.ResolveContent == nil {
 		return nil, wire.StartOutcomeUnavailable, "content:unavailable"
 	}
-	data, outcome := p.cfg.ResolveContent(WithInputProfile(ctx, InputAudio), subject, req.AudioDigest, p.cfg.MaxAudioBytes)
+	data, outcome := charge.resolve(ctx, p.cfg.ResolveContent, subject, InputAudio, req.AudioDigest, p.inputBound())
 	if ctx.Err() != nil {
 		return nil, wire.StartOutcomeUnavailable, "content:unavailable"
+	}
+	if outcome, reason := charge.refusal(imageTooLarge); reason != "" {
+		return nil, outcome, reason
 	}
 	switch outcome {
 	case ContentUnknown:
 		return nil, wire.StartOutcomeInvalid, "content:unknown"
+	case ContentIsText:
+		return nil, wire.StartOutcomeInvalid, "part:audio"
 	case ContentForbidden:
 		p.askInput(ctx, subject, InputAudio)
 		return nil, wire.StartOutcomeForbidden, "content:read:forbidden"
@@ -104,9 +111,6 @@ func (p *Provider) resolveAudio(ctx context.Context, subject Subject, req wire.T
 	default:
 		return nil, wire.StartOutcomeUnavailable, "content:unavailable"
 	}
-	if int64(len(data)) > p.cfg.MaxAudioBytes {
-		return nil, wire.StartOutcomeInvalid, "content:too-large"
-	}
 	sum := sha256.Sum256(data)
 	if contentdigest.Hex(sum[:]) != req.AudioDigest {
 		return nil, wire.StartOutcomeInvalid, "content:digest"
@@ -114,7 +118,7 @@ func (p *Provider) resolveAudio(ctx context.Context, subject Subject, req wire.T
 	if !audioMatches(data, req.MediaType) {
 		return nil, wire.StartOutcomeInvalid, "content:media-type"
 	}
-	return append([]byte(nil), data...), 0, ""
+	return data, 0, ""
 }
 
 func transcriptionAdapterFor(host *router.Host) string {
@@ -123,14 +127,8 @@ func transcriptionAdapterFor(host *router.Host) string {
 		return "remote"
 	case host.Wire == router.WireNative:
 		return "native"
-	case host.Wire == router.WireDeepgramPrerecorded:
-		return "deepgram"
-	case host.Wire == router.WireWhisperInference:
-		return "whispercpp"
-	case host.Wire == "" || host.Wire == router.WireOpenAICompatible:
-		return "openai"
 	}
-	return ""
+	return transcriptionWireOf[host.Wire].kind
 }
 
 func (p *Provider) StartTranscription(ctx context.Context, subject Subject, req wire.TranscriptionRequest) wire.Admission {
@@ -182,7 +180,7 @@ func (p *Provider) startTranscription(ctx context.Context, subject Subject, req 
 	if kind == "" || host.TranscriptionURL() == "" {
 		return refuse(wire.StartOutcomeUnsupportedFeature, "wire:"+host.Wire, host, model)
 	}
-	if kind == "whispercpp" && req.MediaType != "audio/wav" {
+	if transcriptionKindOf[kind].wavOnly && req.MediaType != "audio/wav" {
 		return refuse(wire.StartOutcomeUnsupportedFeature, "format:"+req.MediaType, host, model)
 	}
 	if engine != nil {
@@ -208,11 +206,28 @@ func (p *Provider) startTranscription(ctx context.Context, subject Subject, req 
 	}
 	remote := host.Wire == router.WireRemote
 	var audio []byte
+	var recording *streamedRecording
+	var charge *inputCharge
+	accepted := false
+	defer func() {
+		if !accepted {
+			charge.release()
+			recording.close()
+		}
+	}()
 	if !remote {
+		charge = p.chargeInputs(ctx)
 		var outcome wire.StartOutcome
-		audio, outcome, reason = p.resolveAudio(ctx, subject, req)
+		if p.streamsAudio(kind) {
+			recording, outcome, reason = p.openAudio(ctx, subject, req)
+		} else {
+			audio, outcome, reason = p.resolveAudio(ctx, subject, req, charge)
+		}
 		if reason != "" {
 			return refuse(outcome, reason, host, model)
+		}
+		if most := transcriptionKindOf[kind].maxAudio; most > 0 && int64(len(audio)) > most {
+			return refuse(wire.StartOutcomeInvalid, "content:too-large", host, model)
 		}
 	}
 	credential := ""
@@ -255,7 +270,9 @@ func (p *Provider) startTranscription(ctx context.Context, subject Subject, req 
 		return refuse(outcome, admitReason, host, model)
 	}
 	start.accepted = true
-	go p.runTranscription(runCtx, op, kind, req, audio, start.headers)
+	op.holdRequest(charge.release)
+	accepted = true
+	go p.runTranscription(runCtx, op, kind, req, audio, recording, start.headers)
 	a := wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: id, Host: host.Name, Model: model}
 	p.bounds(&a)
 	return a
@@ -268,9 +285,11 @@ func (p *Provider) CancelTranscription(ctx context.Context, subject Subject, id 
 	return p.cancelProfile(ctx, subject, id, router.ProfileTranscription)
 }
 
-func (p *Provider) runTranscription(ctx context.Context, op *operation, kind string, req wire.TranscriptionRequest, audio []byte, headers map[string]string) {
+func (p *Provider) runTranscription(ctx context.Context, op *operation, kind string, req wire.TranscriptionRequest, audio []byte, recording *streamedRecording, headers map[string]string) {
 	defer p.runs.Done()
+	defer recording.close()
 	defer close(op.finished)
+	defer op.dropRequest()
 	defer op.cancel()
 	emit := func(segment wire.TranscriptSegment) {
 		op.emit(wire.Delta{Kind: wire.DeltaKindSegment, Segment: &segment}, p.cfg.Now())
@@ -284,7 +303,7 @@ func (p *Provider) runTranscription(ctx context.Context, op *operation, kind str
 	case "native":
 		end = p.runNativeTranscription(ctx, op, req, audio, emit)
 	default:
-		end = runTranscriptionHTTP(ctx, op.http, op.host, op.model, kind, req, audio, headers, emit)
+		end = runTranscriptionHTTP(ctx, op.http, op.host, op.model, kind, req, audio, recording, headers, emit)
 	}
 	clear(headers)
 	uncertain := executionUncertain(op, end.Outcome, end.Reason)
@@ -320,6 +339,18 @@ func (p *Provider) runTranscription(ctx context.Context, op *operation, kind str
 func transcriptionFailed(outcome wire.ReplyOutcome, reason string) wire.TranscriptionReply {
 	return wire.TranscriptionReply{Outcome: outcome, Reason: reason}
 }
+
+// transcriptionStatus answers a host's status other than 200. A 413 says
+// the recording is larger than the host takes: content:too-large.
+func transcriptionStatus(status int) wire.TranscriptionReply {
+	switch {
+	case status == http.StatusRequestEntityTooLarge:
+		return transcriptionFailed(wire.ReplyOutcomeInvalid, imageTooLarge)
+	case status == http.StatusTooManyRequests || status >= 500:
+		return transcriptionFailed(wire.ReplyOutcomeUnavailable, fmt.Sprintf("upstream:%d", status))
+	}
+	return transcriptionFailed(wire.ReplyOutcomeRefused, fmt.Sprintf("upstream:%d", status))
+}
 func fileExtension(mediaType string) string {
 	return map[string]string{"audio/wav": ".wav", "audio/mpeg": ".mp3", "audio/mp4": ".mp4", "audio/webm": ".webm", "audio/ogg": ".ogg", "audio/flac": ".flac"}[mediaType]
 }
@@ -334,52 +365,49 @@ func validUpstreamLanguage(language string) bool {
 	return language == "" || len(language) <= 35 && nameChars(language, "-")
 }
 
-func runTranscriptionHTTP(ctx context.Context, client *http.Client, host *router.Host, model, kind string, input wire.TranscriptionRequest, audio []byte, headers map[string]string, emit func(wire.TranscriptSegment)) wire.TranscriptionReply {
-	if kind == "deepgram" {
-		return runDeepgram(ctx, client, host, model, input, audio, headers, emit)
+// runTranscriptionHTTP sends the recording, audio or a stored recording
+// read as it is sent, to an HTTP transcription route.
+func runTranscriptionHTTP(ctx context.Context, client *http.Client, host *router.Host, model, kind string, input wire.TranscriptionRequest, audio []byte, recording *streamedRecording, headers map[string]string, emit func(wire.TranscriptSegment)) wire.TranscriptionReply {
+	route := transcriptionKindOf[kind]
+	if route.run != nil {
+		return route.run(ctx, client, host, model, input, audio, recording, headers, emit)
 	}
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
+	body := newFormBody()
 	h := textproto.MIMEHeader{}
 	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="audio%s"`, fileExtension(input.MediaType)))
 	h.Set("Content-Type", input.MediaType)
-	//unchecked: mw writes into the bytes.Buffer declared above, whose Write never returns a non-nil error; multipart.Writer.CreatePart only surfaces the underlying writer's error
-	part, _ := mw.CreatePart(h)
-	//unchecked: part.Write ultimately writes into the same bytes.Buffer, which never returns a non-nil error
-	_, _ = part.Write(audio)
-	//unchecked: mw writes into a bytes.Buffer, whose Write never returns a non-nil error
-	_ = mw.WriteField("response_format", "verbose_json")
-	if kind != "whispercpp" {
-		//unchecked: mw writes into a bytes.Buffer, whose Write never returns a non-nil error
-		_ = mw.WriteField("model", model)
+	if recording != nil {
+		body.fileStream(h, recording, recording.size)
+	} else {
+		body.file(h, audio)
+	}
+	body.field("response_format", "verbose_json")
+	if !route.omitModel {
+		body.field("model", model)
 	}
 	if input.Language != "" {
-		//unchecked: mw writes into a bytes.Buffer, whose Write never returns a non-nil error
-		_ = mw.WriteField("language", input.Language)
+		body.field("language", input.Language)
 	}
 	if input.Timestamps == wire.TimestampModeSegment || input.Timestamps == wire.TimestampModeSegmentAndWord {
-		//unchecked: mw writes into a bytes.Buffer, whose Write never returns a non-nil error
-		_ = mw.WriteField("timestamp_granularities[]", "segment")
+		body.field("timestamp_granularities[]", "segment")
 	}
 	if input.Timestamps == wire.TimestampModeWord || input.Timestamps == wire.TimestampModeSegmentAndWord {
-		//unchecked: mw writes into a bytes.Buffer, whose Write never returns a non-nil error
-		_ = mw.WriteField("timestamp_granularities[]", "word")
-		if kind == "whispercpp" {
-			//unchecked: mw writes into a bytes.Buffer, whose Write never returns a non-nil error
-			_ = mw.WriteField("token_timestamps", "true")
+		body.field("timestamp_granularities[]", "word")
+		if route.tokenTimestamps {
+			body.field("token_timestamps", "true")
 		}
 	}
-	//unchecked: mw.Close finalizes into a bytes.Buffer, whose Write never returns a non-nil error
-	_ = mw.Close()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, host.TranscriptionURL(), &body)
+	httpReq, err := body.request(ctx, http.MethodPost, host.TranscriptionURL())
 	if err != nil {
 		return transcriptionFailed(wire.ReplyOutcomeUnavailable, "upstream:address")
 	}
-	httpReq.Header.Set("Content-Type", mw.FormDataContentType())
 	for k, v := range headers {
 		httpReq.Header.Set(k, v)
 	}
 	resp, err := credentialRequestClient(client, headers).Do(httpReq)
+	if recording.changed() {
+		return transcriptionChanged(resp, host, recording)
+	}
 	if err != nil {
 		return transcriptionFailed(wire.ReplyOutcomeUnavailable, "upstream:unreachable")
 	}
@@ -387,17 +415,27 @@ func runTranscriptionHTTP(ctx context.Context, client *http.Client, host *router
 	if resp.StatusCode != http.StatusOK {
 		//unchecked: best-effort drain for connection reuse; the outcome is already decided by the status code below
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
-		outcome := wire.ReplyOutcomeRefused
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			outcome = wire.ReplyOutcomeUnavailable
-		}
-		return transcriptionFailed(outcome, fmt.Sprintf("upstream:%d", resp.StatusCode))
+		return transcriptionStatus(resp.StatusCode)
 	}
 	return decodeTranscript(io.LimitReader(resp.Body, 8<<20), input.Timestamps, emit)
 }
 
+// transcriptionChanged is the reply to an upload that ended because the
+// stored recording did not match its digest; whatever the host answered is
+// dropped unread. One warning names the digest, the model server and the
+// bytes the host got.
+func transcriptionChanged(resp *http.Response, host *router.Host, recording *streamedRecording) wire.TranscriptionReply {
+	slog.Warn("inference: a stored recording did not match its digest; its upload ended before its last bytes",
+		"digest", recording.digest, "server", host.Name, "sent", recording.sent.Load())
+	if resp != nil {
+		//unchecked: an answer to an upload this side ended; nothing of it is read
+		resp.Body.Close()
+	}
+	return transcriptionFailed(wire.ReplyOutcomeInvalid, "content:digest")
+}
+
 // DecodeTranscript reads an OpenAI-compatible verbose_json transcription
-// answer, as whisper-server and Lemonade return it, and emits its text,
+// answer, as OpenAI-compatible model servers return it, and emits its text,
 // segments or words for the requested timestamps under INF-M6's bounds. A
 // managed engine that reads the answer itself uses it, so the HTTP adapter
 // and the engine check one shape the same way.
@@ -469,7 +507,7 @@ type openAITranscript struct {
 	} `json:"usage"`
 }
 
-func runDeepgram(ctx context.Context, client *http.Client, host *router.Host, model string, input wire.TranscriptionRequest, audio []byte, headers map[string]string, emit func(wire.TranscriptSegment)) wire.TranscriptionReply {
+func runDeepgram(ctx context.Context, client *http.Client, host *router.Host, model string, input wire.TranscriptionRequest, audio []byte, recording *streamedRecording, headers map[string]string, emit func(wire.TranscriptSegment)) wire.TranscriptionReply {
 	u, err := url.Parse(host.TranscriptionURL())
 	if err != nil {
 		return transcriptionFailed(wire.ReplyOutcomeUnavailable, "upstream:address")
@@ -484,15 +522,27 @@ func runDeepgram(ctx context.Context, client *http.Client, host *router.Host, mo
 		q.Set("detect_language", "true")
 	}
 	u.RawQuery = q.Encode()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(audio))
+	var raw io.Reader = bytes.NewReader(audio)
+	if recording != nil {
+		raw = recording
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), raw)
 	if err != nil {
 		return transcriptionFailed(wire.ReplyOutcomeUnavailable, "upstream:address")
+	}
+	if recording != nil {
+		// The stored size, or chunked when the store named none; the body
+		// is read once.
+		httpReq.ContentLength, httpReq.GetBody = recording.size, nil
 	}
 	httpReq.Header.Set("Content-Type", input.MediaType)
 	for k, v := range headers {
 		httpReq.Header.Set(k, v)
 	}
 	resp, err := credentialRequestClient(client, headers).Do(httpReq)
+	if recording.changed() {
+		return transcriptionChanged(resp, host, recording)
+	}
 	if err != nil {
 		return transcriptionFailed(wire.ReplyOutcomeUnavailable, "upstream:unreachable")
 	}
@@ -500,11 +550,7 @@ func runDeepgram(ctx context.Context, client *http.Client, host *router.Host, mo
 	if resp.StatusCode != http.StatusOK {
 		//unchecked: best-effort drain for connection reuse; the outcome is already decided by the status code below
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
-		outcome := wire.ReplyOutcomeRefused
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			outcome = wire.ReplyOutcomeUnavailable
-		}
-		return transcriptionFailed(outcome, fmt.Sprintf("upstream:%d", resp.StatusCode))
+		return transcriptionStatus(resp.StatusCode)
 	}
 	var result deepgramTranscript
 	if json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&result) != nil {

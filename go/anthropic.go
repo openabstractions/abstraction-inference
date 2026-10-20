@@ -26,29 +26,21 @@ func (anthropic) unsupported(req wire.Request) string {
 }
 
 func anthropicBody(model string, req wire.Request, images map[string][]byte) map[string]any {
-	var system []string
+	var system []any
 	var messages []map[string]any
 	for _, m := range req.Messages {
 		var blocks []map[string]any
 		for _, part := range m.Parts {
-			switch part.Kind {
-			case wire.PartKindText:
-				if m.Role == wire.RoleSystem {
-					system = append(system, part.Text)
-					continue
+			if part.Kind == wire.PartKindText && m.Role == wire.RoleSystem {
+				var text any = part.Text
+				if part.Digest != "" {
+					text = chat3StoredText(part.Digest)
 				}
-				blocks = append(blocks, map[string]any{"type": "text", "text": part.Text})
-			case wire.PartKindImage:
-				blocks = append(blocks, map[string]any{"type": "image", "source": map[string]any{
-					"type": "base64", "media_type": part.MediaType, "data": base64.StdEncoding.EncodeToString(images[part.Digest])}})
-			case wire.PartKindToolCall:
-				input := part.Arguments
-				if input == "" {
-					input = "{}"
-				}
-				blocks = append(blocks, map[string]any{"type": "tool_use", "id": part.CallID, "name": part.Name, "input": json.RawMessage(input)})
-			case wire.PartKindToolResult:
-				blocks = append(blocks, map[string]any{"type": "tool_result", "tool_use_id": part.CallID, "content": part.Text})
+				system = append(system, text)
+				continue
+			}
+			if block := anthropicBlock(part, images); block != nil {
+				blocks = append(blocks, block)
 			}
 		}
 		if m.Role == wire.RoleSystem || len(blocks) == 0 {
@@ -62,7 +54,7 @@ func anthropicBody(model string, req wire.Request, images map[string][]byte) map
 	}
 	body := map[string]any{"model": model, "messages": messages, "stream": true, "max_tokens": anthropicDefaultMaxOutput}
 	if len(system) > 0 {
-		body["system"] = strings.Join(system, "\n\n")
+		body["system"] = joinedText(system)
 	}
 	if len(req.Tools) > 0 {
 		var tools []map[string]any
@@ -83,6 +75,39 @@ func anthropicBody(model string, req wire.Request, images map[string][]byte) map
 		}
 	}
 	return body
+}
+
+// anthropicBlock is one part of a user or assistant message as a content
+// block; nil for a kind the wire does not carry.
+func anthropicBlock(part wire.Part, images map[string][]byte) map[string]any {
+	switch part.Kind {
+	case wire.PartKindText:
+		var text any = part.Text
+		if part.Digest != "" {
+			text = chat3StoredText(part.Digest)
+		}
+		return map[string]any{"type": "text", "text": text}
+	case wire.PartKindImage:
+		return map[string]any{"type": "image", "source": map[string]any{
+			"type": "base64", "media_type": part.MediaType, "data": base64Data{data: images[part.Digest], digest: part.Digest}}}
+	case wire.PartKindToolCall:
+		input := part.Arguments
+		if input == "" {
+			input = "{}"
+		}
+		var arguments any = json.RawMessage(input)
+		if part.Digest != "" {
+			arguments = chat3StoredJSON(part.Digest)
+		}
+		return map[string]any{"type": "tool_use", "id": part.CallID, "name": part.Name, "input": arguments}
+	case wire.PartKindToolResult:
+		var result any = part.Text
+		if part.Digest != "" {
+			result = chat3StoredText(part.Digest)
+		}
+		return map[string]any{"type": "tool_result", "tool_use_id": part.CallID, "content": result}
+	}
+	return nil
 }
 
 type anthropicEvent struct {
@@ -134,7 +159,7 @@ func (anthropic) run(ctx context.Context, client *http.Client, host *router.Host
 	for k, v := range headers {
 		with[k] = v
 	}
-	resp, refused := post(ctx, client, host.ChatURL(), anthropicBody(model, req, images), with)
+	resp, refused := post(ctx, client, host.ChatURL(), anthropicBody(model, req, images), with, chatHistory(ctx, req))
 	clear(with)
 	if refused != nil {
 		return *refused
@@ -239,4 +264,45 @@ func (anthropic) run(ctx context.Context, client *http.Client, host *router.Host
 		return only
 	}
 	return reply
+}
+
+// joinedText is texts joined by blank lines: one string when every text is
+// inline, else pieces the streaming encoder joins from storage.
+func joinedText(texts []any) any {
+	var joined chat3TextPieces
+	inline := true
+	for i, text := range texts {
+		if i > 0 {
+			joined = append(joined, "\n\n")
+		}
+		switch text := text.(type) {
+		case string:
+			joined = append(joined, text)
+		case chat3TextPieces:
+			inline = false
+			joined = append(joined, text...)
+		default:
+			inline = false
+			joined = append(joined, text)
+		}
+	}
+	if !inline {
+		return joined
+	}
+	parts := make([]string, len(texts))
+	for i, text := range texts {
+		parts[i] = text.(string)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// base64Data is a picture's bytes as a base64 JSON string. A picture the body
+// reads as it writes has no data, only its digest.
+type base64Data struct {
+	data   []byte
+	digest string
+}
+
+func (d base64Data) MarshalJSON() ([]byte, error) {
+	return json.Marshal(base64.StdEncoding.EncodeToString(d.data))
 }

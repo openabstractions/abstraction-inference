@@ -12,7 +12,7 @@ func (p *Provider) supportsFreeCapacity() bool {
 	return p.cfg.FreeCapacity && p.cfg.Admit != nil
 }
 
-func chat3HasGuarantee(request wire.RequestV3, guarantee wire.ChatGuarantee) bool {
+func chat3HasGuarantee(request wire.RequestV4, guarantee wire.ChatGuarantee) bool {
 	for _, g := range request.Content.Guarantees {
 		if g == guarantee {
 			return true

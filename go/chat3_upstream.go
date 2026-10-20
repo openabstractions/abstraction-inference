@@ -110,7 +110,7 @@ func chat3ObserveRetry(ctx context.Context, sink chat3Sink, hint **int64) contex
 	})
 }
 
-func chat3Base(req wire.Request, options *wire.ChatOptions) wire.Request {
+func chat3Base(req wire.Request, options *wire.ChatOptionsV4) wire.Request {
 	req.Tools = nil
 	req.Options = nil
 	if options != nil {
@@ -119,7 +119,7 @@ func chat3Base(req wire.Request, options *wire.ChatOptions) wire.Request {
 	return req
 }
 
-func chat3OpenAIBody(model string, req wire.Request, options *wire.ChatOptions, tools []wire.ChatTool, images map[string][]byte) map[string]any {
+func chat3OpenAIBody(model string, req wire.Request, options *wire.ChatOptionsV4, tools []wire.ChatTool, images map[string][]byte) map[string]any {
 	body := openAIBody(model, chat3Base(req, options), images)
 	if len(tools) > 0 {
 		out := make([]any, 0, len(tools))
@@ -152,7 +152,7 @@ func chat3OpenAIBody(model string, req wire.Request, options *wire.ChatOptions, 
 	return body
 }
 
-func chat3AnthropicBody(model string, req wire.Request, options *wire.ChatOptions, tools []wire.ChatTool, images map[string][]byte) map[string]any {
+func chat3AnthropicBody(model string, req wire.Request, options *wire.ChatOptionsV4, tools []wire.ChatTool, images map[string][]byte) map[string]any {
 	body := anthropicBody(model, chat3Base(req, options), images)
 	if len(tools) > 0 {
 		out := make([]any, 0, len(tools))
@@ -248,14 +248,15 @@ func (s chat3Sink) seal(block int64, origin, field string, b []byte) error {
 	return nil
 }
 
-func runChat3OpenAI(ctx context.Context, client *http.Client, host *router.Host, model string, req wire.Request, options *wire.ChatOptions, tools []wire.ChatTool, images map[string][]byte, headers map[string]string, sink chat3Sink) chat3UpstreamResult {
+func runChat3OpenAI(ctx context.Context, client *http.Client, host *router.Host, model string, req wire.Request, options *wire.ChatOptionsV4, tools []wire.ChatTool, images map[string][]byte, headers map[string]string, sink chat3Sink) chat3UpstreamResult {
 	r := chat3UpstreamResult{Finish: wire.FinishReasonOther}
 	var retry *int64
 	ctx = chat3ObserveRetry(ctx, sink, &retry)
 	body := chat3OpenAIBody(model, req, options, tools, images)
 	chat3ApplyReasoning(ctx, body)
 	chat3ApplyReplay(ctx, router.WireOpenAICompatible, req, body, images, anthropicCacheControls{})
-	resp, refused := chat3Post(ctx, client, host.ChatURL(), body, headers, &r.Diagnostic)
+	chat3UseStored(ctx, router.WireOpenAICompatible, body, images, anthropicCacheControls{})
+	resp, refused := chat3Post(ctx, client, host.ChatURL(), body, headers, &r.Diagnostic, chatHistory(ctx, req))
 	if refused != nil {
 		r.Cause = refused.Reason
 		if refused.Outcome == wire.ReplyOutcomeUnavailable {
@@ -407,7 +408,7 @@ type chat3AntUsage struct {
 	Write  *int64 `json:"cache_creation_input_tokens"`
 }
 
-func runChat3Anthropic(ctx context.Context, client *http.Client, host *router.Host, model string, req wire.Request, options *wire.ChatOptions, tools []wire.ChatTool, images map[string][]byte, headers map[string]string, sink chat3Sink) chat3UpstreamResult {
+func runChat3Anthropic(ctx context.Context, client *http.Client, host *router.Host, model string, req wire.Request, options *wire.ChatOptionsV4, tools []wire.ChatTool, images map[string][]byte, headers map[string]string, sink chat3Sink) chat3UpstreamResult {
 	r := chat3UpstreamResult{Finish: wire.FinishReasonOther}
 	var retry *int64
 	ctx = chat3ObserveRetry(ctx, sink, &retry)
@@ -425,10 +426,14 @@ func runChat3Anthropic(ctx context.Context, client *http.Client, host *router.Ho
 			r.Cause = "extension:" + anthropicCacheExtension
 			return r
 		}
-		cache.applyBody(body, req.Messages)
+		listed := chat3Listed(ctx)
+		cache = cache.travel(listed, req.Messages, len(tools))
+		cache.applyBody(body, req.Messages, listed)
 	}
 	chat3ApplyReplay(ctx, router.WireAnthropicMessages, req, body, images, cache)
-	resp, refused := chat3Post(ctx, client, host.ChatURL(), body, with, &r.Diagnostic)
+	chat3UseStored(ctx, router.WireAnthropicMessages, body, images, cache)
+	chat3PutStoredSystem(ctx, body, cache)
+	resp, refused := chat3Post(ctx, client, host.ChatURL(), body, with, &r.Diagnostic, chatHistory(ctx, req))
 	clear(with)
 	if refused != nil {
 		r.Cause = refused.Reason

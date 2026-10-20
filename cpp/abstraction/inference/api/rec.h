@@ -550,9 +550,11 @@ inline constexpr std::string_view kChatReasoningLevelHigh = "high";
 inline constexpr std::string_view kChatReasoningLevelMax = "max";
 inline constexpr std::string_view kChatReasoningLevelOn = "on";
 
-inline const std::vector<std::string> kSealOmissionNames = {"encoded_size", "incompatible_origin"};
+inline const std::vector<std::string> kSealOmissionNames = {"encoded_size", "incompatible_origin", "reasoning_off", "incomplete_history"};
 inline constexpr std::string_view kSealOmissionEncodedSize = "encoded_size";
 inline constexpr std::string_view kSealOmissionIncompatibleOrigin = "incompatible_origin";
+inline constexpr std::string_view kSealOmissionReasoningOff = "reasoning_off";
+inline constexpr std::string_view kSealOmissionIncompleteHistory = "incomplete_history";
 
 inline const std::vector<std::string> kServedPlaceNames = {"local", "hosted", "remote"};
 inline constexpr std::string_view kServedPlaceLocal = "local";
@@ -1950,7 +1952,8 @@ struct ImageResult {
 // The terminal result of one image operation. Completed carries exactly count
 // ordered deliveries equal to the streamed image_result deltas and images is
 // the charged output count. Other outcomes carry no deliveries. host and model
-// name what served the call.
+// name what served the call. unavailable may carry integration_update:<app>: an
+// installed integration that brings this capability waits for its update.
 struct ImageReply {
     ReplyOutcome outcome{};
     std::string reason;
@@ -1994,7 +1997,8 @@ struct Delta {
 // retained_deltas deltas stay readable. Every refusal carries the same reason
 // words as Reply, an empty operation, host and model, and zero bounds.
 // exhausted means the caller's concurrent operations are at the provider's
-// bound.
+// bound. unavailable may carry integration_update:<app>: an installed
+// integration that brings this capability waits for its update.
 struct Admission {
     StartOutcome outcome{};
     std::string reason;
@@ -2132,12 +2136,45 @@ struct ChatOptions {
     std::optional<ChatReasoning> reasoning;
 };
 
-// Byte-preserved replay material for its originating wire family, never display
-// text. The 512 KiB raw byte bound is the largest power of two whose base64
-// leaves at least one quarter of IPC-F1's 1 MiB frame for envelope/block
-// fields. Whole events also enforce their encoded ceiling. Oversized or
-// incompatible material is omitted whole, audited and named by SealOmission;
-// the answer still completes. OA never truncates or reconstructs a seal.
+// The caller's reasoning choice. budget is a token cap on reasoning: where the
+// model takes a budget it wins over level, and elsewhere it is ignored and
+// reported in ChatResult reasoning_applied. An unsupported choice never refuses
+// the call; the answer proceeds and reasoning_applied says what happened.
+struct ChatReasoningV4 {
+    std::string level;
+    std::optional<std::int64_t> budget;
+};
+
+// chat@4 controls, as ChatOptions, with reasoning in ChatReasoningV4.
+// max_output is the total generated-output token cap, including reasoning where
+// the provider counts it; zero keeps the provider default. reasoning is the
+// caller's reasoning level and optional reasoning budget; absent sends no
+// reasoning parameter, and the model reasons as it does by itself. stop retains
+// the existing eight-sequence bound. JSON Schema and stop payload ceilings
+// derive from IPC-F1; the whole request must fit one frame. Required
+// tool/schema semantics are checked against router-owned capabilities before
+// upstream bytes. No option promises an answer or increases a declared
+// cost/resource/operation bound.
+struct ChatOptionsV4 {
+    std::int64_t max_output = 0;
+    std::optional<Temperature> temperature;
+    std::vector<std::string> stop;
+    std::string json_schema;
+    std::optional<ChatToolChoice> tool_choice;
+    std::optional<bool> parallel_tools;
+    std::optional<ChatReasoningV4> reasoning;
+};
+
+// Replay material for its originating wire family, never display text. The 512
+// KiB raw byte bound is the largest power of two whose base64 leaves at least
+// one quarter of IPC-F1's 1 MiB frame for envelope/block fields. Whole events
+// also enforce their encoded ceiling. Oversized or incompatible material is
+// omitted whole, audited and named by SealOmission; the answer still completes.
+// On a wire that takes earlier turns' seals all or none, every earlier seal of
+// a chat is omitted as incomplete_history when an earlier assistant turn of
+// that chat carries none. OA never truncates a seal. A seal of a wire family
+// that carries seals as JSON may be sent re-encoded from its checked fields;
+// any other seal is sent byte for byte.
 struct ReasoningSeal {
     std::string origin;
     std::vector<std::uint8_t> bytes;
@@ -2188,9 +2225,13 @@ struct ServedBy {
 // distinct from output reasoning blocks. Images carry a CONV-T3
 // sha256:lowercase-hex or sha512:lowercase-hex reference, never image bytes,
 // and one of image/png, image/jpeg, image/gif or image/webp. Tool name retains
-// its 64-byte grammar; text, call id and argument ceilings are the largest
-// request an endpoint may state. The service checks kind-specific fields before
-// any lookup or spend. Old Part is unchanged.
+// its 64-byte grammar; text, call id and arguments hold at most 1,048,576
+// bytes. The service checks kind-specific fields before any lookup or spend.
+// Old Part is unchanged. In chat@4, a text, tool_call or tool_result part may
+// name its text or arguments by digest instead: sha256: and 64 lowercase hex
+// digits of their UTF-8 bytes, stored as a message list is. Leave media_type
+// empty; a tool_call keeps call_id and name. chat@3 refuses such a part as
+// invalid (part:text).
 struct ChatInputPart {
     PartKind kind{};
     std::string text;
@@ -2272,6 +2313,73 @@ struct RequestV3 {
     std::optional<ChatUse> use;
 };
 
+// chat@4 content, as ChatContent, with options in ChatOptionsV4 and stored
+// message lists. A stored list of earlier chat messages, named sha256: and the
+// 64 lowercase hex digits of the SHA-256 of its bytes. The bytes are [ , each
+// message as a generated OpenAbstractions client writes it in a request, joined
+// by commas, and ], with no spaces and no final newline: at least one message
+// and at most 1,048,576 bytes. OpenAbstractions client libraries cut, store and
+// name the lists inside Start. A client of its own asks the storage content
+// reader which lists it lacks (Missing), then stores those with the content
+// writer (Begin, Append, Commit). Only requests from the program that stored a
+// list can use it, and the store drops it about ten minutes after its last use.
+// message_lists are earlier messages stored ahead of the request, oldest list
+// first, and messages follow them. messages holds at least the newest message,
+// or is empty when the newest message ends the last message list; a request
+// with neither messages nor message_lists is invalid with reason messages:none.
+// tool_lists are tools stored the same way, each list [ , each tool as a
+// generated client writes it, joined by commas, and ]; tools follow the listed
+// tools. A list passes 1,048,576 bytes only when it holds one item that alone
+// passes one frame. A list that is missing, or that another program stored,
+// makes Start answer invalid with reason content:unknown; store it again and
+// send again. Extensions retain <owner>/<name> keys up to 128 bytes; their
+// value and entry-count ceilings derive from the one-frame input limit,
+// independently enforced over the whole request. Guarantees are distinct and
+// required extensions must name present keys. For selection_policy, credential
+// stays empty and guarantees contains only distinct local_only and
+// free_capacity caller restrictions; duplicate, hosted_allowed or any other
+// inline policy guarantee is invalid. Free_capacity is retained through native
+// and remote relays and a model server without enforcement refuses before
+// effects. This restriction intersects the stored candidate and the endpoint
+// placement through the existing caller-guarantee owner. A hosted candidate
+// refuses before survey, credential or admission and never falls back to
+// another candidate. Facade service scope alone never protects model placement.
+// Stored candidates retain authority, subject to live rights and budget checks.
+struct ChatContentV4 {
+    std::vector<ChatMessage> messages;
+    std::vector<ChatTool> tools;
+    std::optional<ChatOptionsV4> options;
+    std::map<std::string, std::string> extensions;
+    std::vector<std::string> required_extensions;
+    std::vector<std::string> guarantees;
+    std::string credential;
+    std::vector<std::string> message_lists;
+    std::vector<std::string> tool_lists;
+};
+
+// One chat@4 request. Persist the Job-owned identity and canonical body before
+// first send; key is scoped to the attested caller and this contract. Identity
+// carries the owner-issued history epoch and explicit attempt under JOB-A2..A5.
+// Body equality is this record's canonical compact encoding excluding identity.
+// model_ref is an optional CONV-T3 digest; until descriptor resolution exists,
+// setting it refuses unsupported before upstream bytes. conversation is a
+// caller-local label granting no authority. The service derives cache scope as
+// a CONV-T3 digest of the attested account, attested program and label; an
+// absent label retains the account/program partition without chat affinity.
+// Selection is service-owned and never retried after acceptance or a possible
+// send. Every request fits the size its endpoint states (IPC-S6). A request
+// travels as one message of at most 1,048,576 bytes; longer content goes in
+// message_lists and parts by digest. A retry is compared by those digests, so
+// send it with the same lists and digests as the first attempt.
+struct RequestV4 {
+    ::abstraction::job::acceptance::RequestIdentity identity;
+    ChatTarget target;
+    ChatContentV4 content;
+    std::string model_ref;
+    std::string conversation;
+    std::optional<ChatUse> use;
+};
+
 // Timing is measured by the runtime named in served_by and copied from its
 // inference operation record. At a relaying runtime these values are delegated
 // claims, passed through unchanged. Milliseconds use the serving runtime's
@@ -2291,11 +2399,11 @@ struct ChatTiming {
     std::optional<std::string> load_source;
 };
 
-// The reasoning a chat@3 answer ran with. level and budget are what the model
-// was given, or the model's own default when the caller named none; effort
-// repeats level when it is none, low, medium or high, and is absent for max and
-// on. support says what became of the effort, and budget_support of a budget
-// the caller named. A display fact; it grants nothing.
+// The reasoning a chat@3 or chat@4 answer ran with. level and budget are what
+// the model was given, or the model's own default when the caller named none;
+// effort repeats level when it is none, low, medium or high, and is absent for
+// max and on. support says what became of the effort, and budget_support of a
+// budget the caller named. A display fact; it grants nothing.
 struct ChatReasoningApplied {
     std::optional<ChatReasoningEffort> effort;
     std::optional<std::int64_t> budget;
@@ -2419,13 +2527,16 @@ struct PreloadReply {
     std::int64_t tokens = 0;
 };
 
-// model is a model family or alias as in Request. inputs is 1..64 texts of
-// 1..32768 bytes each. dimensions, when not zero, is 1..4096 and asks the host
-// for vectors of that length; a reply of another length reads unavailable with
-// reason upstream:dimensions. guarantees and credential select hosts and spend
-// exactly as in Request. extensions holds vendor-prefixed keys <owner>/<name>
-// with string values that a host ignores unless it knows them. The encoded
-// request fits one 1 MiB control frame.
+// model is a model family or alias as in Request. inputs is one or more texts,
+// as many and as long as the encoded request's one 1 MiB control frame (IPC-F1)
+// holds; a library splits a larger batch into calls of one frame, and a text
+// longer than the model's context is the host's overflow. dimensions, when not
+// zero, is 1..131072, the float32 count whose base64 still fits one reply frame
+// with its envelope (IPC-F1), and asks the host for vectors of that length; a
+// reply of another length reads unavailable with reason upstream:dimensions.
+// guarantees and credential select hosts and spend exactly as in Request.
+// extensions holds vendor-prefixed keys <owner>/<name> with string values that
+// a host ignores unless it knows them.
 struct EmbedRequest {
     std::string model;
     std::vector<std::string> inputs;
@@ -3304,6 +3415,25 @@ struct OAChatV3CancelArguments {
     std::string request;
 };
 
+struct OAChatV4GetHistoryWindowArguments {
+};
+
+struct OAChatV4StartArguments {
+    RequestV4 request;
+};
+
+struct OAChatV4ObserveArguments {
+    std::string request;
+    std::int64_t cursor = 0;
+    std::int64_t max_deltas = 0;
+    std::int64_t max_bytes = 0;
+    std::int64_t wait_ms = 0;
+};
+
+struct OAChatV4CancelArguments {
+    std::string request;
+};
+
 struct OAPreloaderPreloadArguments {
     Request request;
 };
@@ -3595,6 +3725,22 @@ struct OAChatV3CancelResult {
     ChatCancellation value;
 };
 
+struct OAChatV4GetHistoryWindowResult {
+    ChatHistoryRead value;
+};
+
+struct OAChatV4StartResult {
+    ChatAdmission value;
+};
+
+struct OAChatV4ObserveResult {
+    ChatPage value;
+};
+
+struct OAChatV4CancelResult {
+    ChatCancellation value;
+};
+
 struct OAPreloaderPreloadResult {
     PreloadReply value;
 };
@@ -3805,6 +3951,8 @@ inline void enc_chat_tool_choice(std::string&, const ChatToolChoice&, int);
 inline void enc_chat_tool(std::string&, const ChatTool&, int);
 inline void enc_chat_reasoning(std::string&, const ChatReasoning&, int);
 inline void enc_chat_options(std::string&, const ChatOptions&, int);
+inline void enc_chat_reasoning_v4(std::string&, const ChatReasoningV4&, int);
+inline void enc_chat_options_v4(std::string&, const ChatOptionsV4&, int);
 inline void enc_chat_part(std::string&, const ChatPart&, int);
 inline void enc_chat_block_end(std::string&, const ChatBlockEnd&, int);
 inline void enc_reasoning_seal(std::string&, const ReasoningSeal&, int);
@@ -3815,6 +3963,8 @@ inline void enc_chat_message(std::string&, const ChatMessage&, int);
 inline void enc_chat_target(std::string&, const ChatTarget&, int);
 inline void enc_chat_content(std::string&, const ChatContent&, int);
 inline void enc_request_v3(std::string&, const RequestV3&, int);
+inline void enc_chat_content_v4(std::string&, const ChatContentV4&, int);
+inline void enc_request_v4(std::string&, const RequestV4&, int);
 inline void enc_chat_timing(std::string&, const ChatTiming&, int);
 inline void enc_chat_reasoning_applied(std::string&, const ChatReasoningApplied&, int);
 inline void enc_chat_result(std::string&, const ChatResult&, int);
@@ -3890,6 +4040,10 @@ inline void enc_oa_chat_v3_get_history_window_arguments(std::string&, const OACh
 inline void enc_oa_chat_v3_start_arguments(std::string&, const OAChatV3StartArguments&, int);
 inline void enc_oa_chat_v3_observe_arguments(std::string&, const OAChatV3ObserveArguments&, int);
 inline void enc_oa_chat_v3_cancel_arguments(std::string&, const OAChatV3CancelArguments&, int);
+inline void enc_oa_chat_v4_get_history_window_arguments(std::string&, const OAChatV4GetHistoryWindowArguments&, int);
+inline void enc_oa_chat_v4_start_arguments(std::string&, const OAChatV4StartArguments&, int);
+inline void enc_oa_chat_v4_observe_arguments(std::string&, const OAChatV4ObserveArguments&, int);
+inline void enc_oa_chat_v4_cancel_arguments(std::string&, const OAChatV4CancelArguments&, int);
 inline void enc_oa_preloader_preload_arguments(std::string&, const OAPreloaderPreloadArguments&, int);
 inline void enc_oa_embedder_embed_arguments(std::string&, const OAEmbedderEmbedArguments&, int);
 inline void enc_oa_transcription_start_arguments(std::string&, const OATranscriptionStartArguments&, int);
@@ -3951,6 +4105,10 @@ inline void enc_oa_chat_v3_get_history_window_result(std::string&, const OAChatV
 inline void enc_oa_chat_v3_start_result(std::string&, const OAChatV3StartResult&, int);
 inline void enc_oa_chat_v3_observe_result(std::string&, const OAChatV3ObserveResult&, int);
 inline void enc_oa_chat_v3_cancel_result(std::string&, const OAChatV3CancelResult&, int);
+inline void enc_oa_chat_v4_get_history_window_result(std::string&, const OAChatV4GetHistoryWindowResult&, int);
+inline void enc_oa_chat_v4_start_result(std::string&, const OAChatV4StartResult&, int);
+inline void enc_oa_chat_v4_observe_result(std::string&, const OAChatV4ObserveResult&, int);
+inline void enc_oa_chat_v4_cancel_result(std::string&, const OAChatV4CancelResult&, int);
 inline void enc_oa_preloader_preload_result(std::string&, const OAPreloaderPreloadResult&, int);
 inline void enc_oa_embedder_embed_result(std::string&, const OAEmbedderEmbedResult&, int);
 inline void enc_oa_transcription_start_result(std::string&, const OATranscriptionStartResult&, int);
@@ -5024,6 +5182,113 @@ inline void enc_chat_options(std::string& out, const ChatOptions& v, int depth) 
     encoded_counter.check(out, 1048576);
 }
 
+inline void enc_chat_reasoning_v4(std::string& out, const ChatReasoningV4& v, int depth) {
+    if (v.budget.has_value()) {
+    if (*v.budget < 1LL || *v.budget > 1048576LL) throw Refusal("bad_value",0);
+    }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "level");
+    out += ": ";
+    esc(out, v.level);
+    if (v.budget.has_value()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "budget");
+        out += ": ";
+        num(out, *v.budget);
+    }
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_chat_options_v4(std::string& out, const ChatOptionsV4& v, int depth) {
+    CompactEncodedCounter encoded_counter(out.size());
+    if (v.max_output < 0LL || v.max_output > 9223372036854775807LL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.stop.size()); n > 8ULL) throw Refusal("bad_value",0);
+    for (const auto& oaElement : v.stop) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n > 1048576ULL) throw Refusal("bad_value",0);
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.json_schema.size()); n != 0 && (n < 1ULL || n > 1048576ULL)) throw Refusal("bad_value",0);
+    out += '{';
+    bool first = true;
+    if (v.max_output != 0) {
+        first = false;
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "max_output");
+        out += ": ";
+        num(out, v.max_output);
+    }
+    encoded_counter.check(out, 1048576);
+    if (v.temperature.has_value()) {
+        if (!first) out += ',';
+        first = false;
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "temperature");
+        out += ": ";
+        enc_temperature(out, *v.temperature, depth + 1);
+    }
+    encoded_counter.check(out, 1048576);
+    if (!v.stop.empty()) {
+        if (!first) out += ',';
+        first = false;
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "stop");
+        out += ": ";
+        strs(out, v.stop, depth + 1);
+    }
+    encoded_counter.check(out, 1048576);
+    if (!v.json_schema.empty()) {
+        if (!first) out += ',';
+        first = false;
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "json_schema");
+        out += ": ";
+        esc(out, v.json_schema);
+    }
+    encoded_counter.check(out, 1048576);
+    if (v.tool_choice.has_value()) {
+        if (!first) out += ',';
+        first = false;
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "tool_choice");
+        out += ": ";
+        enc_chat_tool_choice(out, *v.tool_choice, depth + 1);
+    }
+    encoded_counter.check(out, 1048576);
+    if (v.parallel_tools.has_value()) {
+        if (!first) out += ',';
+        first = false;
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "parallel_tools");
+        out += ": ";
+        out += *v.parallel_tools ? "true" : "false";
+    }
+    encoded_counter.check(out, 1048576);
+    if (v.reasoning.has_value()) {
+        if (!first) out += ',';
+        first = false;
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "reasoning");
+        out += ": ";
+        enc_chat_reasoning_v4(out, *v.reasoning, depth + 1);
+    }
+    encoded_counter.check(out, 1048576);
+    if (!first) { out += '\n'; pad(out, depth); }
+    out += '}';
+    encoded_counter.check(out, 1048576);
+}
+
 inline void enc_chat_part(std::string& out, const ChatPart& v, int depth) {
     CompactEncodedCounter encoded_counter(out.size());
     if (v.block < 0LL || v.block > 4294967295LL) throw Refusal("bad_value",0);
@@ -5487,6 +5752,175 @@ inline void enc_request_v3(std::string& out, const RequestV3& v, int depth) {
     esc(out, "content");
     out += ": ";
     enc_chat_content(out, v.content, depth + 1);
+    encoded_counter.check(out, 67108864);
+    if (!v.model_ref.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "model_ref");
+        out += ": ";
+        esc(out, v.model_ref);
+    }
+    encoded_counter.check(out, 67108864);
+    if (!v.conversation.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "conversation");
+        out += ": ";
+        esc(out, v.conversation);
+    }
+    encoded_counter.check(out, 67108864);
+    if (v.use.has_value()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "use");
+        out += ": ";
+        esc(out, std::string(wire_name(*v.use)));
+    }
+    encoded_counter.check(out, 67108864);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+    encoded_counter.check(out, 67108864);
+}
+
+inline void enc_chat_content_v4(std::string& out, const ChatContentV4& v, int depth) {
+    CompactEncodedCounter encoded_counter(out.size());
+    if (const auto n = static_cast<std::uint64_t>(v.messages.size()); n > 65536ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.tools.size()); n > 4096ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.extensions.size()); n > 1048576ULL) throw Refusal("bad_value",0);
+    for (const auto& oaEntry : v.extensions) { const auto& oaElement = oaEntry.first;
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
+    }
+    for (const auto& oaEntry : v.extensions) { const auto& oaElement = oaEntry.second;
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n > 67108864ULL) throw Refusal("bad_value",0);
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.required_extensions.size()); n > 1048576ULL) throw Refusal("bad_value",0);
+    for (const auto& oaElement : v.required_extensions) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.guarantees.size()); n > 4ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.credential.size()); n != 0 && (n < 1ULL || n > 64ULL)) throw Refusal("bad_value",0);
+    for (const char ch : v.credential) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) throw Refusal("bad_value",0); }
+    if (const auto n = static_cast<std::uint64_t>(v.message_lists.size()); n > 8192ULL) throw Refusal("bad_value",0);
+    for (const auto& oaElement : v.message_lists) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 71ULL || n > 71ULL) throw Refusal("bad_value",0);
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.tool_lists.size()); n > 8192ULL) throw Refusal("bad_value",0);
+    for (const auto& oaElement : v.tool_lists) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 71ULL || n > 71ULL) throw Refusal("bad_value",0);
+    }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "messages");
+    out += ": ";
+    enc_list<ChatMessage>(out, v.messages, depth + 1, enc_chat_message);
+    encoded_counter.check(out, 67108864);
+    if (!v.tools.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "tools");
+        out += ": ";
+        enc_list<ChatTool>(out, v.tools, depth + 1, enc_chat_tool);
+    }
+    encoded_counter.check(out, 67108864);
+    if (v.options.has_value()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "options");
+        out += ": ";
+        enc_chat_options_v4(out, *v.options, depth + 1);
+    }
+    encoded_counter.check(out, 67108864);
+    if (!v.extensions.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "extensions");
+        out += ": ";
+        strmap(out, v.extensions, depth + 1);
+    }
+    encoded_counter.check(out, 67108864);
+    if (!v.required_extensions.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "required_extensions");
+        out += ": ";
+        strs(out, v.required_extensions, depth + 1);
+    }
+    encoded_counter.check(out, 67108864);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "guarantees");
+    out += ": ";
+    strs(out, v.guarantees, depth + 1);
+    encoded_counter.check(out, 67108864);
+    if (!v.credential.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "credential");
+        out += ": ";
+        esc(out, v.credential);
+    }
+    encoded_counter.check(out, 67108864);
+    if (!v.message_lists.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "message_lists");
+        out += ": ";
+        strs(out, v.message_lists, depth + 1);
+    }
+    encoded_counter.check(out, 67108864);
+    if (!v.tool_lists.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "tool_lists");
+        out += ": ";
+        strs(out, v.tool_lists, depth + 1);
+    }
+    encoded_counter.check(out, 67108864);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+    encoded_counter.check(out, 67108864);
+}
+
+inline void enc_request_v4(std::string& out, const RequestV4& v, int depth) {
+    CompactEncodedCounter encoded_counter(out.size());
+    if (const auto n = static_cast<std::uint64_t>(v.model_ref.size()); n != 0 && (n < 71ULL || n > 135ULL)) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.conversation.size()); n != 0 && (n < 1ULL || n > 128ULL)) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.conversation.size(); ++i) { const auto c = static_cast<unsigned char>(v.conversation[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.conversation.size() && static_cast<unsigned char>(v.conversation[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    if (v.use.has_value() && wire_name(*v.use).empty()) throw Refusal("bad_enum", 0);
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "identity");
+    out += ": ";
+    enc_oa_imported0(out, v.identity, depth + 1);
+    encoded_counter.check(out, 67108864);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "target");
+    out += ": ";
+    enc_chat_target(out, v.target, depth + 1);
+    encoded_counter.check(out, 67108864);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "content");
+    out += ": ";
+    enc_chat_content_v4(out, v.content, depth + 1);
     encoded_counter.check(out, 67108864);
     if (!v.model_ref.empty()) {
         out += ',';
@@ -8762,6 +9196,81 @@ inline void enc_oa_chat_v3_cancel_arguments(std::string& out, const OAChatV3Canc
     out += '}';
 }
 
+inline void enc_oa_chat_v4_get_history_window_arguments(std::string& out, const OAChatV4GetHistoryWindowArguments& v, int depth) {
+    (void)v;
+    (void)depth;
+    out += '{';
+    out += '}';
+}
+
+inline void enc_oa_chat_v4_start_arguments(std::string& out, const OAChatV4StartArguments& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "request");
+    out += ": ";
+    enc_request_v4(out, v.request, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_chat_v4_observe_arguments(std::string& out, const OAChatV4ObserveArguments& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.request.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.request.size(); ++i) { const auto c = static_cast<unsigned char>(v.request[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.request.size() && static_cast<unsigned char>(v.request[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    if (v.cursor < 0LL || v.cursor > 9223372036854775807LL) throw Refusal("bad_value",0);
+    if (v.max_deltas < 1LL || v.max_deltas > 256LL) throw Refusal("bad_value",0);
+    if (v.max_bytes < 1LL || v.max_bytes > 65536LL) throw Refusal("bad_value",0);
+    if (v.wait_ms < 0LL || v.wait_ms > 30000LL) throw Refusal("bad_value",0);
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "request");
+    out += ": ";
+    esc(out, v.request);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "cursor");
+    out += ": ";
+    num(out, v.cursor);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "max_deltas");
+    out += ": ";
+    num(out, v.max_deltas);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "max_bytes");
+    out += ": ";
+    num(out, v.max_bytes);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "wait_ms");
+    out += ": ";
+    num(out, v.wait_ms);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_chat_v4_cancel_arguments(std::string& out, const OAChatV4CancelArguments& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.request.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.request.size(); ++i) { const auto c = static_cast<unsigned char>(v.request[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.request.size() && static_cast<unsigned char>(v.request[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "request");
+    out += ": ";
+    esc(out, v.request);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
 inline void enc_oa_preloader_preload_arguments(std::string& out, const OAPreloaderPreloadArguments& v, int depth) {
     out += '{';
     out += '\n';
@@ -9801,6 +10310,54 @@ inline void enc_oa_chat_v3_cancel_result(std::string& out, const OAChatV3CancelR
     out += '}';
 }
 
+inline void enc_oa_chat_v4_get_history_window_result(std::string& out, const OAChatV4GetHistoryWindowResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_chat_history_read(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_chat_v4_start_result(std::string& out, const OAChatV4StartResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_chat_admission(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_chat_v4_observe_result(std::string& out, const OAChatV4ObserveResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_chat_page(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_chat_v4_cancel_result(std::string& out, const OAChatV4CancelResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_chat_cancellation(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
 inline void enc_oa_preloader_preload_result(std::string& out, const OAPreloaderPreloadResult& v, int depth) {
     out += '{';
     out += '\n';
@@ -10415,6 +10972,8 @@ struct Reader {
     int depth = 0;
     int limit = 0;
     int ceiling = 0;
+    // The max_encoded a check proved for the value ending before proven_end.
+    mutable std::size_t proven = 0, proven_end = 0;
     int depth_limit() const {int own=ceiling>0?ceiling:kDepthLimit;return limit>0&&limit<own?limit:own;}
 
     [[noreturn]] void refuse(const char* word) const { throw Refusal(word, pos); }
@@ -10798,6 +11357,7 @@ inline std::string write_timestamp(std::string_view s) {
 }
 
 inline void check_encoded_size(const Reader& r, std::size_t limit) {
+    if (r.proven > 0 && limit >= r.proven && r.pos < r.proven_end) return;
     auto depth = r.depth; bool quoted = false, escaped = false; std::size_t count = 0;
     for (auto i = r.pos; i < r.buf.size(); ++i) {
         if (i-r.pos >= (limit > 1048576 ? limit : 1048576)) r.refuse("encoded_size");
@@ -10810,7 +11370,7 @@ inline void check_encoded_size(const Reader& r, std::size_t limit) {
             else if (c == '"') quoted = false;
         } else if (c == '"') quoted = true;
         else if (c == '{' || c == '[') { if (++depth > r.depth_limit()) r.refuse("depth_exceeded"); }
-        else if (c == '}' || c == ']') { if (--depth <= r.depth) return; }
+        else if (c == '}' || c == ']') { if (--depth <= r.depth) { r.proven = limit; r.proven_end = i; return; } }
     }
 }
 
@@ -10837,6 +11397,8 @@ inline ChatToolChoice decode_chat_tool_choice(Reader& r);
 inline ChatTool decode_chat_tool(Reader& r);
 inline ChatReasoning decode_chat_reasoning(Reader& r);
 inline ChatOptions decode_chat_options(Reader& r);
+inline ChatReasoningV4 decode_chat_reasoning_v4(Reader& r);
+inline ChatOptionsV4 decode_chat_options_v4(Reader& r);
 inline ChatPart decode_chat_part(Reader& r);
 inline ChatBlockEnd decode_chat_block_end(Reader& r);
 inline ReasoningSeal decode_reasoning_seal(Reader& r);
@@ -10847,6 +11409,8 @@ inline ChatMessage decode_chat_message(Reader& r);
 inline ChatTarget decode_chat_target(Reader& r);
 inline ChatContent decode_chat_content(Reader& r);
 inline RequestV3 decode_request_v3(Reader& r);
+inline ChatContentV4 decode_chat_content_v4(Reader& r);
+inline RequestV4 decode_request_v4(Reader& r);
 inline ChatTiming decode_chat_timing(Reader& r);
 inline ChatReasoningApplied decode_chat_reasoning_applied(Reader& r);
 inline ChatResult decode_chat_result(Reader& r);
@@ -10922,6 +11486,10 @@ inline OAChatV3GetHistoryWindowArguments decode_oa_chat_v3_get_history_window_ar
 inline OAChatV3StartArguments decode_oa_chat_v3_start_arguments(Reader& r);
 inline OAChatV3ObserveArguments decode_oa_chat_v3_observe_arguments(Reader& r);
 inline OAChatV3CancelArguments decode_oa_chat_v3_cancel_arguments(Reader& r);
+inline OAChatV4GetHistoryWindowArguments decode_oa_chat_v4_get_history_window_arguments(Reader& r);
+inline OAChatV4StartArguments decode_oa_chat_v4_start_arguments(Reader& r);
+inline OAChatV4ObserveArguments decode_oa_chat_v4_observe_arguments(Reader& r);
+inline OAChatV4CancelArguments decode_oa_chat_v4_cancel_arguments(Reader& r);
 inline OAPreloaderPreloadArguments decode_oa_preloader_preload_arguments(Reader& r);
 inline OAEmbedderEmbedArguments decode_oa_embedder_embed_arguments(Reader& r);
 inline OATranscriptionStartArguments decode_oa_transcription_start_arguments(Reader& r);
@@ -10983,6 +11551,10 @@ inline OAChatV3GetHistoryWindowResult decode_oa_chat_v3_get_history_window_resul
 inline OAChatV3StartResult decode_oa_chat_v3_start_result(Reader& r);
 inline OAChatV3ObserveResult decode_oa_chat_v3_observe_result(Reader& r);
 inline OAChatV3CancelResult decode_oa_chat_v3_cancel_result(Reader& r);
+inline OAChatV4GetHistoryWindowResult decode_oa_chat_v4_get_history_window_result(Reader& r);
+inline OAChatV4StartResult decode_oa_chat_v4_start_result(Reader& r);
+inline OAChatV4ObserveResult decode_oa_chat_v4_observe_result(Reader& r);
+inline OAChatV4CancelResult decode_oa_chat_v4_cancel_result(Reader& r);
 inline OAPreloaderPreloadResult decode_oa_preloader_preload_result(Reader& r);
 inline OAEmbedderEmbedResult decode_oa_embedder_embed_result(Reader& r);
 inline OATranscriptionStartResult decode_oa_transcription_start_result(Reader& r);
@@ -12317,6 +12889,113 @@ inline ChatOptions decode_chat_options(Reader& r) {
     return v;
 }
 
+inline ChatReasoningV4 decode_chat_reasoning_v4(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    ChatReasoningV4 v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "level") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.level = r.str();
+            } else if (key == "budget") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.budget = r.integer(INT64_MIN, INT64_MAX);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    if (v.budget.has_value()) {
+    if (*v.budget < 1LL || *v.budget > 1048576LL) r.refuse("bad_value");
+    }
+    return v;
+}
+
+inline ChatOptionsV4 decode_chat_options_v4(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    check_encoded_size(r, 1048576);
+    r.enter();
+    ++r.pos;
+    ChatOptionsV4 v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "max_output") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.max_output = r.integer(INT64_MIN, INT64_MAX);
+            } else if (key == "temperature") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.temperature = decode_temperature(r);
+            } else if (key == "stop") {
+                if (seen & 4u) r.refuse("duplicate_field");
+                seen |= 4u;
+                v.stop = r.str_list();
+            } else if (key == "json_schema") {
+                if (seen & 8u) r.refuse("duplicate_field");
+                seen |= 8u;
+                v.json_schema = r.str();
+            } else if (key == "tool_choice") {
+                if (seen & 16u) r.refuse("duplicate_field");
+                seen |= 16u;
+                v.tool_choice = decode_chat_tool_choice(r);
+            } else if (key == "parallel_tools") {
+                if (seen & 32u) r.refuse("duplicate_field");
+                seen |= 32u;
+                v.parallel_tools = r.boolean();
+            } else if (key == "reasoning") {
+                if (seen & 64u) r.refuse("duplicate_field");
+                seen |= 64u;
+                v.reasoning = decode_chat_reasoning_v4(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if (v.max_output < 0LL || v.max_output > 9223372036854775807LL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.stop.size()); n > 8ULL) r.refuse("bad_value");
+    for (const auto& oaElement : v.stop) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n > 1048576ULL) r.refuse("bad_value");
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.json_schema.size()); n != 0 && (n < 1ULL || n > 1048576ULL)) r.refuse("bad_value");
+    return v;
+}
+
 inline ChatPart decode_chat_part(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
     check_encoded_size(r, 1048576);
@@ -12862,6 +13541,163 @@ inline RequestV3 decode_request_v3(Reader& r) {
                 if (seen & 4u) r.refuse("duplicate_field");
                 seen |= 4u;
                 v.content = decode_chat_content(r);
+            } else if (key == "model_ref") {
+                if (seen & 8u) r.refuse("duplicate_field");
+                seen |= 8u;
+                v.model_ref = r.str();
+            } else if (key == "conversation") {
+                if (seen & 16u) r.refuse("duplicate_field");
+                seen |= 16u;
+                v.conversation = r.str();
+            } else if (key == "use") {
+                if (seen & 32u) r.refuse("duplicate_field");
+                seen |= 32u;
+                wire_use = r.str();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 7u) != 7u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.model_ref.size()); n != 0 && (n < 71ULL || n > 135ULL)) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.conversation.size()); n != 0 && (n < 1ULL || n > 128ULL)) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.conversation.size(); ++i) { const auto c = static_cast<unsigned char>(v.conversation[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.conversation.size() && static_cast<unsigned char>(v.conversation[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    if (wire_use) {
+        const auto parsed = parse_chat_use(*wire_use);
+        if (!parsed) r.refuse("bad_enum");
+        v.use = *parsed;
+    }
+    return v;
+}
+
+inline ChatContentV4 decode_chat_content_v4(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    check_encoded_size(r, 67108864);
+    r.enter();
+    ++r.pos;
+    ChatContentV4 v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "messages") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.messages = decode_list<ChatMessage>(r, decode_chat_message);
+            } else if (key == "tools") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.tools = decode_list<ChatTool>(r, decode_chat_tool);
+            } else if (key == "options") {
+                if (seen & 4u) r.refuse("duplicate_field");
+                seen |= 4u;
+                v.options = decode_chat_options_v4(r);
+            } else if (key == "extensions") {
+                if (seen & 8u) r.refuse("duplicate_field");
+                seen |= 8u;
+                v.extensions = str_map(r);
+            } else if (key == "required_extensions") {
+                if (seen & 16u) r.refuse("duplicate_field");
+                seen |= 16u;
+                v.required_extensions = r.str_list();
+            } else if (key == "guarantees") {
+                if (seen & 32u) r.refuse("duplicate_field");
+                seen |= 32u;
+                v.guarantees = r.str_list();
+            } else if (key == "credential") {
+                if (seen & 64u) r.refuse("duplicate_field");
+                seen |= 64u;
+                v.credential = r.str();
+            } else if (key == "message_lists") {
+                if (seen & 128u) r.refuse("duplicate_field");
+                seen |= 128u;
+                v.message_lists = r.str_list();
+            } else if (key == "tool_lists") {
+                if (seen & 256u) r.refuse("duplicate_field");
+                seen |= 256u;
+                v.tool_lists = r.str_list();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 33u) != 33u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.messages.size()); n > 65536ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.tools.size()); n > 4096ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.extensions.size()); n > 1048576ULL) r.refuse("bad_value");
+    for (const auto& oaEntry : v.extensions) { const auto& oaElement = oaEntry.first;
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
+    }
+    for (const auto& oaEntry : v.extensions) { const auto& oaElement = oaEntry.second;
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n > 67108864ULL) r.refuse("bad_value");
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.required_extensions.size()); n > 1048576ULL) r.refuse("bad_value");
+    for (const auto& oaElement : v.required_extensions) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.guarantees.size()); n > 4ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.credential.size()); n != 0 && (n < 1ULL || n > 64ULL)) r.refuse("bad_value");
+    for (const char ch : v.credential) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) r.refuse("bad_value"); }
+    if (const auto n = static_cast<std::uint64_t>(v.message_lists.size()); n > 8192ULL) r.refuse("bad_value");
+    for (const auto& oaElement : v.message_lists) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 71ULL || n > 71ULL) r.refuse("bad_value");
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.tool_lists.size()); n > 8192ULL) r.refuse("bad_value");
+    for (const auto& oaElement : v.tool_lists) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 71ULL || n > 71ULL) r.refuse("bad_value");
+    }
+    return v;
+}
+
+inline RequestV4 decode_request_v4(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    check_encoded_size(r, 67108864);
+    r.enter();
+    ++r.pos;
+    RequestV4 v;
+    std::optional<std::string> wire_use;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "identity") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.identity = decode_oa_imported0(r);
+            } else if (key == "target") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.target = decode_chat_target(r);
+            } else if (key == "content") {
+                if (seen & 4u) r.refuse("duplicate_field");
+                seen |= 4u;
+                v.content = decode_chat_content_v4(r);
             } else if (key == "model_ref") {
                 if (seen & 8u) r.refuse("duplicate_field");
                 seen |= 8u;
@@ -17188,6 +18024,165 @@ inline OAChatV3CancelArguments decode_oa_chat_v3_cancel_arguments(Reader& r) {
     return v;
 }
 
+inline OAChatV4GetHistoryWindowArguments decode_oa_chat_v4_get_history_window_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAChatV4GetHistoryWindowArguments v;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (false) {
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    return v;
+}
+
+inline OAChatV4StartArguments decode_oa_chat_v4_start_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAChatV4StartArguments v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "request") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.request = decode_request_v4(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
+inline OAChatV4ObserveArguments decode_oa_chat_v4_observe_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAChatV4ObserveArguments v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "request") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.request = r.str();
+            } else if (key == "cursor") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.cursor = r.integer(INT64_MIN, INT64_MAX);
+            } else if (key == "max_deltas") {
+                if (seen & 4u) r.refuse("duplicate_field");
+                seen |= 4u;
+                v.max_deltas = r.integer(INT64_MIN, INT64_MAX);
+            } else if (key == "max_bytes") {
+                if (seen & 8u) r.refuse("duplicate_field");
+                seen |= 8u;
+                v.max_bytes = r.integer(INT64_MIN, INT64_MAX);
+            } else if (key == "wait_ms") {
+                if (seen & 16u) r.refuse("duplicate_field");
+                seen |= 16u;
+                v.wait_ms = r.integer(INT64_MIN, INT64_MAX);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 31u) != 31u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.request.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.request.size(); ++i) { const auto c = static_cast<unsigned char>(v.request[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.request.size() && static_cast<unsigned char>(v.request[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    if (v.cursor < 0LL || v.cursor > 9223372036854775807LL) r.refuse("bad_value");
+    if (v.max_deltas < 1LL || v.max_deltas > 256LL) r.refuse("bad_value");
+    if (v.max_bytes < 1LL || v.max_bytes > 65536LL) r.refuse("bad_value");
+    if (v.wait_ms < 0LL || v.wait_ms > 30000LL) r.refuse("bad_value");
+    return v;
+}
+
+inline OAChatV4CancelArguments decode_oa_chat_v4_cancel_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAChatV4CancelArguments v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "request") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.request = r.str();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.request.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.request.size(); ++i) { const auto c = static_cast<unsigned char>(v.request[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.request.size() && static_cast<unsigned char>(v.request[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    return v;
+}
+
 inline OAPreloaderPreloadArguments decode_oa_preloader_preload_arguments(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
     r.enter();
@@ -19526,6 +20521,146 @@ inline OAChatV3CancelResult decode_oa_chat_v3_cancel_result(Reader& r) {
     return v;
 }
 
+inline OAChatV4GetHistoryWindowResult decode_oa_chat_v4_get_history_window_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAChatV4GetHistoryWindowResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_chat_history_read(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
+inline OAChatV4StartResult decode_oa_chat_v4_start_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAChatV4StartResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_chat_admission(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
+inline OAChatV4ObserveResult decode_oa_chat_v4_observe_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAChatV4ObserveResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_chat_page(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
+inline OAChatV4CancelResult decode_oa_chat_v4_cancel_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAChatV4CancelResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_chat_cancellation(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
 inline OAPreloaderPreloadResult decode_oa_preloader_preload_result(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
     r.enter();
@@ -21555,6 +22690,36 @@ template <> inline ChatOptions from_json<ChatOptions>(std::string_view data) {
     return v;
 }
 
+inline std::string to_json(const ChatReasoningV4& v) {
+    std::string out;
+    detail::enc_chat_reasoning_v4(out, v, 0);
+    return out;
+}
+
+template <> inline ChatReasoningV4 from_json<ChatReasoningV4>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    ChatReasoningV4 v = detail::decode_chat_reasoning_v4(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
+inline std::string to_json(const ChatOptionsV4& v) {
+    std::string out;
+    detail::enc_chat_options_v4(out, v, 0);
+    return out;
+}
+
+template <> inline ChatOptionsV4 from_json<ChatOptionsV4>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    ChatOptionsV4 v = detail::decode_chat_options_v4(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
 inline std::string to_json(const ChatPart& v) {
     std::string out;
     detail::enc_chat_part(out, v, 0);
@@ -21700,6 +22865,36 @@ template <> inline RequestV3 from_json<RequestV3>(std::string_view data) {
     detail::Reader r{data};
     r.skip_ws();
     RequestV3 v = detail::decode_request_v3(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
+inline std::string to_json(const ChatContentV4& v) {
+    std::string out;
+    detail::enc_chat_content_v4(out, v, 0);
+    return out;
+}
+
+template <> inline ChatContentV4 from_json<ChatContentV4>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    ChatContentV4 v = detail::decode_chat_content_v4(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
+inline std::string to_json(const RequestV4& v) {
+    std::string out;
+    detail::enc_request_v4(out, v, 0);
+    return out;
+}
+
+template <> inline RequestV4 from_json<RequestV4>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    RequestV4 v = detail::decode_request_v4(r);
     r.skip_ws();
     if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
     return v;
@@ -23049,7 +24244,7 @@ struct ChatV3Dispatcher:FrameWriter,FrameExchanger{ChatV3&handler;explicit ChatV
 template<class H,class=decltype(static_cast<ChatV3&>(*static_cast<H*>(nullptr)))>explicit ChatV3Dispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
 // This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
 DescribedService describe_service()const{DescribedService s{"abstraction.inference/chat@3",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
-std::string describe_service_definition_hash()const{return "sha256:11c2b2a03d3aaf6c0eb7fe3004fb8c1ee708147298bc371bd84bc6bb5e1f9d7a";}
+std::string describe_service_definition_hash()const{return "sha256:36e673e1c72282be0683378dee28491cf43637a8c3af79acaf346ab766648b49";}
 std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
 void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.inference/chat@3")throw DispatchError("unknown_service");
 if(v.method=="GetHistoryWindow"){
@@ -23123,6 +24318,129 @@ try{
 detail::OAChatV3CancelResult value;
 value.value=result;
 Raw payload;detail::enc_oa_chat_v3_cancel_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_chat_v3_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
+private:
+void* ready_self_=nullptr;
+bool(*ready_hook_)(void*,std::string&)=nullptr;
+std::pair<std::vector<std::string>,std::map<std::string,std::string>>(*metadata_hook_)(void*)=nullptr;
+};
+struct ChatV4{virtual ~ChatV4()=default;
+virtual ChatHistoryRead get_history_window()=0;
+virtual ChatAdmission start(const RequestV4& request)=0;
+virtual ChatPage observe(const std::string& request,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)=0;
+virtual ChatCancellation cancel(const std::string& request)=0;
+};
+template<class Transport>struct ChatV4Client:ChatV4{Transport& transport_;explicit ChatV4Client(Transport&t):transport_(t){}
+ChatHistoryRead get_history_window()override{detail::OAChatV4GetHistoryWindowArguments args;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@4";v.method="GetHistoryWindow";detail::enc_oa_chat_v4_get_history_window_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v4_get_history_window_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+if ((wire_name(result.value.outcome)=="available")!=result.value.window.has_value()) throw ServiceError("invalid_result","");
+return result.value;
+}
+ChatAdmission start(const RequestV4& request)override{detail::OAChatV4StartArguments args;
+args.request=request;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@4";v.method="Start";detail::enc_oa_chat_v4_start_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v4_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+return result.value;
+}
+ChatPage observe(const std::string& request,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)override{detail::OAChatV4ObserveArguments args;
+args.request=request;
+args.cursor=cursor;
+args.max_deltas=max_deltas;
+args.max_bytes=max_bytes;
+args.wait_ms=wait_ms;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@4";v.method="Observe";detail::enc_oa_chat_v4_observe_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v4_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+return result.value;
+}
+ChatCancellation cancel(const std::string& request)override{detail::OAChatV4CancelArguments args;
+args.request=request;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@4";v.method="Cancel";detail::enc_oa_chat_v4_cancel_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v4_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+return result.value;
+}
+};
+struct ChatV4Service{inline static constexpr std::string_view kWireName="abstraction.inference/chat@4";inline static constexpr std::string_view kCapability="abstraction.inference";template<class Transport>using Client=ChatV4Client<Transport>;};
+struct ChatV4Dispatcher:FrameWriter,FrameExchanger{ChatV4&handler;explicit ChatV4Dispatcher(ChatV4&h):handler(h){}
+// A handler whose own type has ready(), returning a pair of bool and std::string, reports its readiness through describe_service.
+template<class H,class=decltype(static_cast<ChatV4&>(*static_cast<H*>(nullptr)))>explicit ChatV4Dispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
+// This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
+DescribedService describe_service()const{DescribedService s{"abstraction.inference/chat@4",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
+std::string describe_service_definition_hash()const{return "sha256:dc92cf6553526d0e366c319306a58a5a8375815f8f83922fd9983903397ca268";}
+std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
+void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.inference/chat@4")throw DispatchError("unknown_service");
+if(v.method=="GetHistoryWindow"){
+throw DispatchError("wrong_mode");}
+if(v.method=="Start"){
+throw DispatchError("wrong_mode");}
+if(v.method=="Observe"){
+throw DispatchError("wrong_mode");}
+if(v.method=="Cancel"){
+throw DispatchError("wrong_mode");}
+throw DispatchError("unknown_method");}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/chat@4"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
+try{
+if(v.method=="GetHistoryWindow"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_chat_v4_get_history_window_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_get_history_window(args);return detail::service_reply(v,payload);}
+if(v.method=="Start"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_chat_v4_start_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start(args);return detail::service_reply(v,payload);}
+if(v.method=="Observe"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_chat_v4_observe_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_observe(args);return detail::service_reply(v,payload);}
+if(v.method=="Cancel"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_chat_v4_cancel_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_cancel(args);return detail::service_reply(v,payload);}
+throw ServiceError("unknown_method","");}catch(const ServiceError&e){return detail::service_reply(v,"",&e);}catch(const Refusal&e){ServiceError error(e.word,"");return detail::service_reply(v,"",&error);}
+}
+private:
+Raw invoke_get_history_window(const detail::OAChatV4GetHistoryWindowArguments&args){
+(void)args;
+ChatHistoryRead result{};
+try{
+result=handler.get_history_window();
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+if ((wire_name(result.outcome)=="available")!=result.window.has_value()) throw ServiceError("invalid_result","");
+detail::OAChatV4GetHistoryWindowResult value;
+value.value=result;
+Raw payload;detail::enc_oa_chat_v4_get_history_window_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_chat_v4_get_history_window_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
+Raw invoke_start(const detail::OAChatV4StartArguments&args){
+ChatAdmission result{};
+try{
+result=handler.start(args.request);
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+detail::OAChatV4StartResult value;
+value.value=result;
+Raw payload;detail::enc_oa_chat_v4_start_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_chat_v4_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
+Raw invoke_observe(const detail::OAChatV4ObserveArguments&args){
+ChatPage result{};
+try{
+result=handler.observe(args.request,args.cursor,args.max_deltas,args.max_bytes,args.wait_ms);
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+detail::OAChatV4ObserveResult value;
+value.value=result;
+Raw payload;detail::enc_oa_chat_v4_observe_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_chat_v4_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
+Raw invoke_cancel(const detail::OAChatV4CancelArguments&args){
+ChatCancellation result{};
+try{
+result=handler.cancel(args.request);
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+detail::OAChatV4CancelResult value;
+value.value=result;
+Raw payload;detail::enc_oa_chat_v4_cancel_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_chat_v4_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
 }catch(...){throw ServiceError("invalid_result","");}
 }
 private:
@@ -24681,6 +25999,20 @@ inline std::string encode_chat_options(const ChatOptions& v){return detail::enco
 inline ChatOptions decode_chat_options(std::string_view in){std::size_t n=0;auto v=detail::decode_chat_options_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
 
 namespace detail {
+inline ChatReasoningV4 decode_chat_reasoning_v4_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_chat_reasoning_v4(r);consumed=r.pos;return v;}
+inline std::string encode_chat_reasoning_v4_at(const ChatReasoningV4& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_chat_reasoning_v4(out,v,depth);std::size_t n=0;decode_chat_reasoning_v4_at(out,depth,64,n);return out;}
+}  // namespace detail
+inline std::string encode_chat_reasoning_v4(const ChatReasoningV4& v){return detail::encode_chat_reasoning_v4_at(v,0)+"\n";}
+inline ChatReasoningV4 decode_chat_reasoning_v4(std::string_view in){std::size_t n=0;auto v=detail::decode_chat_reasoning_v4_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
+
+namespace detail {
+inline ChatOptionsV4 decode_chat_options_v4_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_chat_options_v4(r);consumed=r.pos;return v;}
+inline std::string encode_chat_options_v4_at(const ChatOptionsV4& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_chat_options_v4(out,v,depth);std::size_t n=0;decode_chat_options_v4_at(out,depth,64,n);return out;}
+}  // namespace detail
+inline std::string encode_chat_options_v4(const ChatOptionsV4& v){return detail::encode_chat_options_v4_at(v,0)+"\n";}
+inline ChatOptionsV4 decode_chat_options_v4(std::string_view in){std::size_t n=0;auto v=detail::decode_chat_options_v4_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
+
+namespace detail {
 inline ChatPart decode_chat_part_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_chat_part(r);consumed=r.pos;return v;}
 inline std::string encode_chat_part_at(const ChatPart& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_chat_part(out,v,depth);std::size_t n=0;decode_chat_part_at(out,depth,64,n);return out;}
 }  // namespace detail
@@ -24749,6 +26081,20 @@ inline std::string encode_request_v3_at(const RequestV3& v,int depth){detail::Re
 }  // namespace detail
 inline std::string encode_request_v3(const RequestV3& v){return detail::encode_request_v3_at(v,0)+"\n";}
 inline RequestV3 decode_request_v3(std::string_view in){std::size_t n=0;auto v=detail::decode_request_v3_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
+
+namespace detail {
+inline ChatContentV4 decode_chat_content_v4_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_chat_content_v4(r);consumed=r.pos;return v;}
+inline std::string encode_chat_content_v4_at(const ChatContentV4& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_chat_content_v4(out,v,depth);std::size_t n=0;decode_chat_content_v4_at(out,depth,64,n);return out;}
+}  // namespace detail
+inline std::string encode_chat_content_v4(const ChatContentV4& v){return detail::encode_chat_content_v4_at(v,0)+"\n";}
+inline ChatContentV4 decode_chat_content_v4(std::string_view in){std::size_t n=0;auto v=detail::decode_chat_content_v4_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
+
+namespace detail {
+inline RequestV4 decode_request_v4_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_request_v4(r);consumed=r.pos;return v;}
+inline std::string encode_request_v4_at(const RequestV4& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_request_v4(out,v,depth);std::size_t n=0;decode_request_v4_at(out,depth,64,n);return out;}
+}  // namespace detail
+inline std::string encode_request_v4(const RequestV4& v){return detail::encode_request_v4_at(v,0)+"\n";}
+inline RequestV4 decode_request_v4(std::string_view in){std::size_t n=0;auto v=detail::decode_request_v4_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
 
 namespace detail {
 inline ChatTiming decode_chat_timing_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_chat_timing(r);consumed=r.pos;return v;}

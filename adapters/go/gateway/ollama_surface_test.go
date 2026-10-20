@@ -222,42 +222,48 @@ func TestThinkTakesTheModelsOwnDepth(t *testing.T) {
 		name  string
 		think string
 		model ollamaModel
-		want  wire.ChatReasoningEffort
+		want  wire.ChatReasoningLevel
 	}{
-		{"true, declared medium", "true", declared("medium"), wire.ChatReasoningEffortMedium},
-		{"true, no facts", "true", ollamaModel{name: model}, wire.ChatReasoningEffortMedium},
-		{"low", `"low"`, declared("medium"), wire.ChatReasoningEffortLow},
-		{"medium", `"medium"`, undeclared, wire.ChatReasoningEffortMedium},
-		{"high", `"high"`, declared("low"), wire.ChatReasoningEffortHigh},
-		{"false", "false", declared("medium"), wire.ChatReasoningEffortNone},
+		{"true, declared medium", "true", declared("medium"), wire.ChatReasoningLevelOn},
+		{"true, no facts", "true", ollamaModel{name: model}, wire.ChatReasoningLevelOn},
+		{"low", `"low"`, declared("medium"), wire.ChatReasoningLevelLow},
+		{"medium", `"medium"`, undeclared, wire.ChatReasoningLevelMedium},
+		{"high", `"high"`, declared("low"), wire.ChatReasoningLevelHigh},
+		{"false", "false", declared("medium"), wire.ChatReasoningLevelNone},
 	}
 	for _, c := range cases {
-		var content wire.ChatContent
+		var content wire.ChatContentV4
 		if err := ollamaContent(&content, ollamaCommon{Think: json.RawMessage(c.think)}, c.model); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		if r := options(&content).Reasoning; r == nil || r.Effort != c.want {
+		if r := options(&content).Reasoning; r == nil || r.Level != c.want {
 			t.Errorf("%s: reasoning %+v, want %v", c.name, r, c.want)
 		}
 	}
-	var content wire.ChatContent
+	var content wire.ChatContentV4
 	if err := ollamaContent(&content, ollamaCommon{Think: json.RawMessage(`"max"`)}, undeclared); err == nil {
 		t.Error(`think "max" was accepted`)
 	}
 }
 
 // A body the window cannot read on an Ollama route is answered in Ollama's
-// error shape, and /api/embed, which carries no images, takes the same 1 MiB
-// body bound as /v1/embeddings.
+// error shape, and /api/embed takes a body past one frame, as /v1/embeddings
+// does: the caller's share bounds it, and the host's own limits pass through.
 func TestOllamaBodyFailuresAnswerInOllamasShape(t *testing.T) {
 	subject := inference.Subject{Account: account(t), Program: "/apps/ollama-client"}
 	f := ollamaWindow(t, func(net.Conn, time.Time) (Bound, error) { return fixedBound{subject}, nil })
 	f.grant("unused", subject.Program, true)
-	large := `{"model":"` + model + `","input":"` + strings.Repeat("a", MaxBodyBytes) + `"}`
+	// 64 texts of 32,000 bytes, within the request bounds: a body of 2 MiB.
+	texts := make([]string, 64)
+	for i := range texts {
+		texts[i] = strings.Repeat("a", 32000)
+	}
+	inputs, _ := json.Marshal(texts)
+	large := `{"model":"` + model + `","input":` + string(inputs) + `}`
 	cases := []struct{ name, path, body string }{
 		{"chat not JSON", "/api/chat", "not json"},
 		{"show not JSON", "/api/show", "[1,2]"},
-		{"embed over 1 MiB", "/api/embed", large},
+		{"embed not JSON", "/api/embed", "{"},
 		{"generate field of the wrong type", "/api/generate", `{"model":"` + model + `","prompt":7}`},
 	}
 	for _, c := range cases {
@@ -268,6 +274,9 @@ func TestOllamaBodyFailuresAnswerInOllamasShape(t *testing.T) {
 		}
 	}
 	if code, body := ollamaPost(t, f, "/api/embed", `{"model":"`+model+`","input":["a","b"]}`, nil); code != http.StatusOK || !strings.Contains(body, `"embeddings"`) {
-		t.Fatalf("an embed within the bound: %d %s", code, body)
+		t.Fatalf("an embed within one frame: %d %s", code, body)
+	}
+	if code, body := ollamaPost(t, f, "/api/embed", large, nil); code != http.StatusOK || !strings.Contains(body, `"embeddings"`) {
+		t.Fatalf("an embed of %d bytes: %d %.200s", len(large), code, body)
 	}
 }

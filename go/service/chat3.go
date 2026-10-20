@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/openabstractions/abstraction-identity/listen"
+	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
 )
@@ -20,8 +21,9 @@ type nativeChatFrameContext struct {
 func (c nativeChatFrameContext) ChatOperationFrame() *listen.FramedCall { return c.frame }
 
 func (r *chatV3Receiver) chatFrameContext(ctx context.Context) context.Context {
-	// ApplicationChatV3's owner is an ordinary unbound local service. A
-	// leaf, mediated or paired service keeps its own admission boundary.
+	// ApplicationChatV3's owner is an unbound application service, ordinary
+	// or hosted. A leaf, mediated or paired service keeps its own admission
+	// boundary.
 	if r.host.ApplicationChatV3 && r.call != nil {
 		return nativeChatFrameContext{ctx, r.call}
 	}
@@ -33,6 +35,22 @@ func (r *chatV3Receiver) GetHistoryWindow() (wire.ChatHistoryRead, error) {
 }
 
 func (r *chatV3Receiver) Start(request wire.RequestV3) (wire.ChatAdmission, error) {
+	return r.start(func(ctx context.Context, subject inference.Subject) wire.ChatAdmission {
+		return r.host.provider.StartV3(ctx, subject, request)
+	})
+}
+
+// chatV4Receiver serves chat@4 on the same operations as chat@3: History,
+// Observe and Cancel are chat@3's.
+type chatV4Receiver struct{ *chatV3Receiver }
+
+func (r *chatV4Receiver) Start(request wire.RequestV4) (wire.ChatAdmission, error) {
+	return r.start(func(ctx context.Context, subject inference.Subject) wire.ChatAdmission {
+		return r.host.provider.StartV4(ctx, subject, request)
+	})
+}
+
+func (r *chatV3Receiver) start(start func(context.Context, inference.Subject) wire.ChatAdmission) (wire.ChatAdmission, error) {
 	r.host.admission.RLock()
 	defer r.host.admission.RUnlock()
 	if r.host.retired {
@@ -41,7 +59,7 @@ func (r *chatV3Receiver) Start(request wire.RequestV3) (wire.ChatAdmission, erro
 	subject, rung, peer := r.bound()
 	var result wire.ChatAdmission
 	err := r.awaitAdmission(subject, rung, peer, func(ctx context.Context) (string, *string) {
-		result = r.host.provider.StartV3(r.chatFrameContext(ctx), subject, request)
+		result = start(r.chatFrameContext(ctx), subject)
 		return result.Outcome.String(), &result.Reason
 	})
 	if err != nil {
@@ -71,6 +89,13 @@ func (r *remoteChatV3) Observe(request string, cursor, maxEvents, maxBytes, wait
 }
 func (r *remoteChatV3) Cancel(request string) (wire.ChatCancellation, error) {
 	return r.provider.CancelV3(r.ctx, r.subject, request), nil
+}
+
+// remoteChatV4 serves chat@4 to a paired runtime on chat@3's operations.
+type remoteChatV4 struct{ *remoteChatV3 }
+
+func (r *remoteChatV4) Start(request wire.RequestV4) (wire.ChatAdmission, error) {
+	return r.provider.StartV4(r.ctx, r.subject, request), nil
 }
 
 // DescribeMetadata states the provider's model capabilities for Describe; it

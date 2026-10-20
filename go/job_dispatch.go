@@ -172,6 +172,10 @@ func (e *JobExecution) planOnHost(ctx context.Context, store job.Store, held *jo
 		default:
 		}
 		clear(plan.headers)
+		// The plan is made again once the slot is held; its inputs leave
+		// memory and the caller's share while it waits.
+		plan.inputs = nil
+		plan.charge.release()
 		if !shown {
 			shown = true
 			waiting := checkpoint

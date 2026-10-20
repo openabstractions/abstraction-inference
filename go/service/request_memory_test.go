@@ -11,10 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/openabstractions/abstraction-identity/listen"
 	inference "github.com/openabstractions/abstraction-inference/go"
@@ -252,26 +250,7 @@ func TestLargestChatMemory(t *testing.T) {
 					t.Errorf("%v\n%s", err, said)
 				}
 			}
-			runtime.GC()
-			var base runtime.MemStats
-			runtime.ReadMemStats(&base)
-			peak, stop, stopped := uint64(0), make(chan struct{}), make(chan struct{})
-			go func() {
-				defer close(stopped)
-				var seen runtime.MemStats
-				tick := time.NewTicker(5 * time.Millisecond)
-				defer tick.Stop()
-				for {
-					runtime.GC()
-					runtime.ReadMemStats(&seen)
-					peak = max(peak, seen.HeapAlloc)
-					select {
-					case <-stop:
-						return
-					case <-tick.C:
-					}
-				}
-			}()
+			measure := heldPeak()
 			posts := s.posts.Load()
 			cmd, out, said := run(self, c.caller)
 			if c.posts > 0 {
@@ -302,15 +281,14 @@ func TestLargestChatMemory(t *testing.T) {
 			close(open)
 			finish(cmd, out, said)
 			emptied(t, s.provider.Requests(), s.caller)
-			close(stop)
-			<-stopped
+			heldBytes, inUse, base := measure()
 			if got := s.posts.Load() - posts; got != c.posts {
 				t.Errorf("%d chats reached the host, want %d\n%s", got, c.posts, said)
 			}
-			used := (peak - base.HeapAlloc) / mib
-			t.Logf("MEMORY %s: live peak %d MiB above %d MiB", c.caller, used, base.HeapAlloc/mib)
+			used := (heldBytes - min(heldBytes, base)) / mib
+			t.Logf("MEMORY %s: held %d MiB above %d MiB live; in use with garbage %d MiB", c.caller, used, base/mib, inUse/mib)
 			if used > c.most {
-				t.Errorf("peak %d MiB above the baseline, at most %d", used, c.most)
+				t.Errorf("held %d MiB above the baseline, at most %d", used, c.most)
 			}
 		})
 	}

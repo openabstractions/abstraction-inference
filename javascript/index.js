@@ -5,8 +5,8 @@
 // typed deltas; leaving a for-await loop early cancels the operation. start()
 // is never retried.
 import {ChatClient, ChatV2Client, DeltaKind, PageOutcome, ReplyOutcome, Role, StartOutcome, StopReason} from './js/abstraction/inference/api/index.mjs';
-import {ChatV3Client, ChatEventKind, ChatPartKind, ChatResultOutcome, FinishReason} from './js/abstraction/inference/api/index.mjs';
-export {ChatV3Client, ChatEventKind, ChatPartKind, ChatStartOutcome, ChatResultOutcome,
+import {ChatV3Client, ChatV4Client, ChatReasoningLevel, newChatReasoning, newChatOptions as newOptionsV3, newChatContent as newContentV3, newRequestV3 as newV3, ChatEventKind, ChatPartKind, ChatResultOutcome, FinishReason} from './js/abstraction/inference/api/index.mjs';
+export {ChatV3Client, ChatV4Client, ChatReasoningLevel, newRequestV4, newChatContentV4, newChatOptionsV4, newChatReasoningV4, ChatEventKind, ChatPartKind, ChatStartOutcome, ChatResultOutcome,
   ChatHistoryOutcome, ChatProgressPhase, FinishReason, SealOmission, ServedPlace,
   newRequestV3, newChatTarget, newChatContent, newChatMessage, newChatInputPart,
   newChatTool, newChatOptions, newChatUsage, newChatProgress, newReasoningSeal,
@@ -19,8 +19,8 @@ export {ChatV3Client, ChatEventKind, ChatPartKind, ChatStartOutcome, ChatResultO
 // chat@2 return a Chat, chat@3 a ChatV3, each call bounded by the call budget
 // plus its own wait.
 export {
-  inferenceChatContract, inferenceChatV2Contract, inferenceChatV3Contract, inferencePreloadContract,
-  resolveInferenceChat, resolveInferenceChatV2, resolveInferenceChatV3, resolveInferencePreload,
+  inferenceChatContract, inferenceChatV2Contract, inferenceChatV3Contract, inferenceChatV4Contract, inferencePreloadContract,
+  resolveInferenceChat, resolveInferenceChatV2, resolveInferenceChatV3, resolveInferenceChatV4, resolveInferencePreload,
 } from './js/abstraction/inference/api/index.mjs';
 
 /** Ordered chat@3 output. Retaining public reasoning is an explicit choice. */
@@ -69,10 +69,10 @@ function requireV3(ok, field) { if (!ok) throw new Error(`inconsistent chat@3 ${
 
 /** Explicit Start and resumable observation. Calls never retry or implicitly cancel. */
 export class ChatV3 {
-  constructor(transport) { this.transport = transport; }
-  // The caller's limit, if any, bounds each call; the library adds none (IPC-D1).
+  constructor(transport, Client = ChatV3Client) { this.transport = transport; this.Client = Client; }
+  // The caller's limit, if any, bounds each call; the library adds none.
   #client() {
-    return new ChatV3Client(this.transport);
+    return new this.Client(this.transport);
   }
   start(request) { return this.#client().start(request); }
   cancel(request) { return this.#client().cancel(request); }
@@ -298,4 +298,30 @@ export class Chat {
     require(reply !== null, 'stream ended without an end delta');
     return reply;
   }
+}
+
+// chat@3 requests of any size: inline within one frame, stored lists past it.
+export {prepareChatV4, storesAgain, ChatMemory, encodeMessageList, contentUnknown, RequestCannotTravel, StorageFull, StoreForbidden, StoreRefused, StoreUnavailable, frameBytes} from './message-lists.js';
+export {embedAll, embedGroups} from './embed-batches.js';
+
+/** chat@4's Start and resumable observation, with chat@3's call bounds. */
+export class ChatV4 extends ChatV3 {
+  constructor(transport) { super(transport, ChatV4Client); }
+}
+
+const nearerLevel = {max: 'high', on: 'medium'};
+
+/** A chat@4 request as chat@3 carries it, for a runtime before chat@4: null
+ * when it uses stored lists or text by digest, which chat@3 lacks. A
+ * reasoning level chat@3 lacks travels as the nearer one, and `approximated`
+ * names the level asked for. */
+export function requestV3Of(request) {
+  const {messageLists = [], toolLists = [], options, ...content} = request.content;
+  if (messageLists.length || toolLists.length || content.messages.some(m => m.parts.some(p => p.digest))) return null;
+  const reasoning = options?.reasoning;
+  const level = reasoning?.level;
+  const v3 = {...newV3(), ...request, content: {...newContentV3(), ...content,
+    options: options ? {...newOptionsV3(), ...options, reasoning: reasoning ? {...newChatReasoning(),
+      effort: nearerLevel[level] ?? level, budget: reasoning.budget} : null} : null}};
+  return {request: v3, approximated: nearerLevel[level] ? level : ''};
 }

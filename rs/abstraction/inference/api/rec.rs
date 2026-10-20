@@ -863,8 +863,10 @@ pub mod chat_reasoning_level {
 pub mod seal_omission {
     pub const ENCODED_SIZE: &str = "encoded_size";
     pub const INCOMPATIBLE_ORIGIN: &str = "incompatible_origin";
+    pub const REASONING_OFF: &str = "reasoning_off";
+    pub const INCOMPLETE_HISTORY: &str = "incomplete_history";
     /// Every name this definition declares, in declaration order.
-    pub const ALL: [&str; 2] = [ENCODED_SIZE, INCOMPATIBLE_ORIGIN];
+    pub const ALL: [&str; 4] = [ENCODED_SIZE, INCOMPATIBLE_ORIGIN, REASONING_OFF, INCOMPLETE_HISTORY];
 }
 
 /// Names of the open vocabulary ServedPlace. A reader keeps a name it has never heard
@@ -2489,7 +2491,8 @@ pub struct Delta {
 /// retained_deltas deltas stay readable. Every refusal carries the same reason
 /// words as Reply, an empty operation, host and model, and zero bounds.
 /// exhausted means the caller's concurrent operations are at the provider's
-/// bound.
+/// bound. unavailable may carry integration_update:<app>: an installed
+/// integration that brings this capability waits for its update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admission {
     pub outcome: StartOutcome,
@@ -2638,6 +2641,38 @@ pub struct ChatOptions {
     pub reasoning: ::std::option::Option<ChatReasoning>,
 }
 
+/// The caller's reasoning choice. budget is a token cap on reasoning: where the
+/// model takes a budget it wins over level, and elsewhere it is ignored and
+/// reported in ChatResult reasoning_applied. An unsupported choice never
+/// refuses the call; the answer proceeds and reasoning_applied says what
+/// happened.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatReasoningV4 {
+    pub level: ::std::string::String,
+    pub budget: ::std::option::Option<i64>,
+}
+
+/// chat@4 controls, as ChatOptions, with reasoning in ChatReasoningV4.
+/// max_output is the total generated-output token cap, including reasoning
+/// where the provider counts it; zero keeps the provider default. reasoning is
+/// the caller's reasoning level and optional reasoning budget; absent sends no
+/// reasoning parameter, and the model reasons as it does by itself. stop
+/// retains the existing eight-sequence bound. JSON Schema and stop payload
+/// ceilings derive from IPC-F1; the whole request must fit one frame. Required
+/// tool/schema semantics are checked against router-owned capabilities before
+/// upstream bytes. No option promises an answer or increases a declared
+/// cost/resource/operation bound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatOptionsV4 {
+    pub max_output: i64,
+    pub temperature: ::std::option::Option<Temperature>,
+    pub stop: ::std::vec::Vec<::std::string::String>,
+    pub json_schema: ::std::string::String,
+    pub tool_choice: ::std::option::Option<ChatToolChoice>,
+    pub parallel_tools: ::std::option::Option<bool>,
+    pub reasoning: ::std::option::Option<ChatReasoningV4>,
+}
+
 /// One append to a uint32-indexed output block. text belongs to text,
 /// reasoning, reasoning_summary or model_refusal; arguments belongs to
 /// tool_call. call_id/name are set on that tool block's first event. The event
@@ -2662,13 +2697,16 @@ pub struct ChatBlockEnd {
     pub seal_omitted: ::std::option::Option<::std::string::String>,
 }
 
-/// Byte-preserved replay material for its originating wire family, never
-/// display text. The 512 KiB raw byte bound is the largest power of two whose
-/// base64 leaves at least one quarter of IPC-F1's 1 MiB frame for
-/// envelope/block fields. Whole events also enforce their encoded ceiling.
-/// Oversized or incompatible material is omitted whole, audited and named by
-/// SealOmission; the answer still completes. OA never truncates or reconstructs
-/// a seal.
+/// Replay material for its originating wire family, never display text. The 512
+/// KiB raw byte bound is the largest power of two whose base64 leaves at least
+/// one quarter of IPC-F1's 1 MiB frame for envelope/block fields. Whole events
+/// also enforce their encoded ceiling. Oversized or incompatible material is
+/// omitted whole, audited and named by SealOmission; the answer still
+/// completes. On a wire that takes earlier turns' seals all or none, every
+/// earlier seal of a chat is omitted as incomplete_history when an earlier
+/// assistant turn of that chat carries none. OA never truncates a seal. A seal
+/// of a wire family that carries seals as JSON may be sent re-encoded from its
+/// checked fields; any other seal is sent byte for byte.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReasoningSeal {
     pub origin: ::std::string::String,
@@ -2699,9 +2737,13 @@ pub struct ServedBy {
 /// distinct from output reasoning blocks. Images carry a CONV-T3
 /// sha256:lowercase-hex or sha512:lowercase-hex reference, never image bytes,
 /// and one of image/png, image/jpeg, image/gif or image/webp. Tool name retains
-/// its 64-byte grammar; text, call id and argument ceilings are the largest
-/// request an endpoint may state. The service checks kind-specific fields
-/// before any lookup or spend. Old Part is unchanged.
+/// its 64-byte grammar; text, call id and arguments hold at most 1,048,576
+/// bytes. The service checks kind-specific fields before any lookup or spend.
+/// Old Part is unchanged. In chat@4, a text, tool_call or tool_result part may
+/// name its text or arguments by digest instead: sha256: and 64 lowercase hex
+/// digits of their UTF-8 bytes, stored as a message list is. Leave media_type
+/// empty; a tool_call keeps call_id and name. chat@3 refuses such a part as
+/// invalid (part:text).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatInputPart {
     pub kind: PartKind,
@@ -2791,6 +2833,77 @@ pub struct RequestV3 {
     pub chat_use: ::std::option::Option<ChatUse>,
 }
 
+/// chat@4 content, as ChatContent, with options in ChatOptionsV4 and stored
+/// message lists. A stored list of earlier chat messages, named sha256: and the
+/// 64 lowercase hex digits of the SHA-256 of its bytes. The bytes are [ , each
+/// message as a generated OpenAbstractions client writes it in a request,
+/// joined by commas, and ], with no spaces and no final newline: at least one
+/// message and at most 1,048,576 bytes. OpenAbstractions client libraries cut,
+/// store and name the lists inside Start. A client of its own asks the storage
+/// content reader which lists it lacks (Missing), then stores those with the
+/// content writer (Begin, Append, Commit). Only requests from the program that
+/// stored a list can use it, and the store drops it about ten minutes after its
+/// last use. message_lists are earlier messages stored ahead of the request,
+/// oldest list first, and messages follow them. messages holds at least the
+/// newest message, or is empty when the newest message ends the last message
+/// list; a request with neither messages nor message_lists is invalid with
+/// reason messages:none. tool_lists are tools stored the same way, each list [
+/// , each tool as a generated client writes it, joined by commas, and ]; tools
+/// follow the listed tools. A list passes 1,048,576 bytes only when it holds
+/// one item that alone passes one frame. A list that is missing, or that
+/// another program stored, makes Start answer invalid with reason
+/// content:unknown; store it again and send again. Extensions retain
+/// <owner>/<name> keys up to 128 bytes; their value and entry-count ceilings
+/// derive from the one-frame input limit, independently enforced over the whole
+/// request. Guarantees are distinct and required extensions must name present
+/// keys. For selection_policy, credential stays empty and guarantees contains
+/// only distinct local_only and free_capacity caller restrictions; duplicate,
+/// hosted_allowed or any other inline policy guarantee is invalid.
+/// Free_capacity is retained through native and remote relays and a model
+/// server without enforcement refuses before effects. This restriction
+/// intersects the stored candidate and the endpoint placement through the
+/// existing caller-guarantee owner. A hosted candidate refuses before survey,
+/// credential or admission and never falls back to another candidate. Facade
+/// service scope alone never protects model placement. Stored candidates retain
+/// authority, subject to live rights and budget checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatContentV4 {
+    pub messages: ::std::vec::Vec<ChatMessage>,
+    pub tools: ::std::vec::Vec<ChatTool>,
+    pub options: ::std::option::Option<ChatOptionsV4>,
+    pub extensions: ::std::collections::BTreeMap<::std::string::String, ::std::string::String>,
+    pub required_extensions: ::std::vec::Vec<::std::string::String>,
+    pub guarantees: ::std::vec::Vec<::std::string::String>,
+    pub credential: ::std::string::String,
+    pub message_lists: ::std::vec::Vec<::std::string::String>,
+    pub tool_lists: ::std::vec::Vec<::std::string::String>,
+}
+
+/// One chat@4 request. Persist the Job-owned identity and canonical body before
+/// first send; key is scoped to the attested caller and this contract. Identity
+/// carries the owner-issued history epoch and explicit attempt under
+/// JOB-A2..A5. Body equality is this record's canonical compact encoding
+/// excluding identity. model_ref is an optional CONV-T3 digest; until
+/// descriptor resolution exists, setting it refuses unsupported before upstream
+/// bytes. conversation is a caller-local label granting no authority. The
+/// service derives cache scope as a CONV-T3 digest of the attested account,
+/// attested program and label; an absent label retains the account/program
+/// partition without chat affinity. Selection is service-owned and never
+/// retried after acceptance or a possible send. Every request fits the size its
+/// endpoint states (IPC-S6). A request travels as one message of at most
+/// 1,048,576 bytes; longer content goes in message_lists and parts by digest. A
+/// retry is compared by those digests, so send it with the same lists and
+/// digests as the first attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestV4 {
+    pub identity: OAImported0,
+    pub target: ChatTarget,
+    pub content: ChatContentV4,
+    pub model_ref: ::std::string::String,
+    pub conversation: ::std::string::String,
+    pub chat_use: ::std::option::Option<ChatUse>,
+}
+
 /// Timing is measured by the runtime named in served_by and copied from its
 /// inference operation record. At a relaying runtime these values are delegated
 /// claims, passed through unchanged. Milliseconds use the serving runtime's
@@ -2811,10 +2924,10 @@ pub struct ChatTiming {
     pub load_source: ::std::option::Option<::std::string::String>,
 }
 
-/// The reasoning a chat@3 answer ran with. level and budget are what the model
-/// was given, or the model's own default when the caller named none; effort
-/// repeats level when it is none, low, medium or high, and is absent for max
-/// and on. support says what became of the effort, and budget_support of a
+/// The reasoning a chat@3 or chat@4 answer ran with. level and budget are what
+/// the model was given, or the model's own default when the caller named none;
+/// effort repeats level when it is none, low, medium or high, and is absent for
+/// max and on. support says what became of the effort, and budget_support of a
 /// budget the caller named. A display fact; it grants nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatReasoningApplied {
@@ -2947,13 +3060,16 @@ pub struct PreloadReply {
     pub tokens: i64,
 }
 
-/// model is a model family or alias as in Request. inputs is 1..64 texts of
-/// 1..32768 bytes each. dimensions, when not zero, is 1..4096 and asks the host
-/// for vectors of that length; a reply of another length reads unavailable with
-/// reason upstream:dimensions. guarantees and credential select hosts and spend
+/// model is a model family or alias as in Request. inputs is one or more texts,
+/// as many and as long as the encoded request's one 1 MiB control frame
+/// (IPC-F1) holds; a library splits a larger batch into calls of one frame, and
+/// a text longer than the model's context is the host's overflow. dimensions,
+/// when not zero, is 1..131072, the float32 count whose base64 still fits one
+/// reply frame with its envelope (IPC-F1), and asks the host for vectors of
+/// that length; a reply of another length reads unavailable with reason
+/// upstream:dimensions. guarantees and credential select hosts and spend
 /// exactly as in Request. extensions holds vendor-prefixed keys <owner>/<name>
-/// with string values that a host ignores unless it knows them. The encoded
-/// request fits one 1 MiB control frame.
+/// with string values that a host ignores unless it knows them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EmbedRequest {
     pub model: ::std::string::String,
@@ -3216,7 +3332,8 @@ pub struct ImageResult {
 /// The terminal result of one image operation. Completed carries exactly count
 /// ordered deliveries equal to the streamed image_result deltas and images is
 /// the charged output count. Other outcomes carry no deliveries. host and model
-/// name what served the call.
+/// name what served the call. unavailable may carry integration_update:<app>:
+/// an installed integration that brings this capability waits for its update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageReply {
     pub outcome: ReplyOutcome,
@@ -3773,6 +3890,29 @@ struct OAChatV3CancelArguments {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OAChatV4GetHistoryWindowArguments {
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OAChatV4StartArguments {
+    request: RequestV4,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OAChatV4ObserveArguments {
+    request: ::std::string::String,
+    cursor: i64,
+    max_deltas: i64,
+    max_bytes: i64,
+    wait_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OAChatV4CancelArguments {
+    request: ::std::string::String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OAPreloaderPreloadArguments {
     request: Request,
 }
@@ -4121,6 +4261,26 @@ struct OAChatV3ObserveResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OAChatV3CancelResult {
+    value: ChatCancellation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAChatV4GetHistoryWindowResult {
+    value: ChatHistoryRead,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAChatV4StartResult {
+    value: ChatAdmission,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAChatV4ObserveResult {
+    value: ChatPage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAChatV4CancelResult {
     value: ChatCancellation,
 }
 
@@ -5420,6 +5580,131 @@ fn enc_chat_options(out: &mut ::std::vec::Vec<u8>, v: &ChatOptions, depth: i32) 
     encoded_counter.check(out, 1048576);
 }
 
+fn enc_chat_reasoning_v4(out: &mut ::std::vec::Vec<u8>, v: &ChatReasoningV4, depth: i32) {
+    if let Some(oa_value) = v.budget {
+    if !(1..=1048576).contains(&oa_value) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "level");
+    out.extend_from_slice(b": ");
+    esc(out, &v.level);
+    if let Some(value) = &v.budget {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "budget");
+        out.extend_from_slice(b": ");
+        num(out, *value);
+    }
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
+fn enc_chat_options_v4(out: &mut ::std::vec::Vec<u8>, v: &ChatOptionsV4, depth: i32) {
+    let mut encoded_counter = CompactEncodedCounter::new(out.len());
+    if !(0..=9223372036854775807).contains(&v.max_output) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.stop.len();
+    if n > 8 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.stop.iter() {
+    let n = oa_element.len();
+    if n > 1048576 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    let n = v.json_schema.len();
+    if n != 0 && !(1..=1048576).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    let mut first = true;
+    if v.max_output != 0 {
+        first = false;
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "max_output");
+        out.extend_from_slice(b": ");
+        num(out, v.max_output);
+    }
+    encoded_counter.check(out, 1048576);
+    if let Some(value) = &v.temperature {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "temperature");
+        out.extend_from_slice(b": ");
+        enc_temperature(out, value, depth + 1);
+    }
+    encoded_counter.check(out, 1048576);
+    if !v.stop.is_empty() {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "stop");
+        out.extend_from_slice(b": ");
+        strs(out, &v.stop, depth + 1);
+    }
+    encoded_counter.check(out, 1048576);
+    if !v.json_schema.is_empty() {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "json_schema");
+        out.extend_from_slice(b": ");
+        esc(out, &v.json_schema);
+    }
+    encoded_counter.check(out, 1048576);
+    if let Some(value) = &v.tool_choice {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "tool_choice");
+        out.extend_from_slice(b": ");
+        enc_chat_tool_choice(out, value, depth + 1);
+    }
+    encoded_counter.check(out, 1048576);
+    if let Some(value) = &v.parallel_tools {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "parallel_tools");
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(if *value { b"true" } else { b"false" });
+    }
+    encoded_counter.check(out, 1048576);
+    if let Some(value) = &v.reasoning {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "reasoning");
+        out.extend_from_slice(b": ");
+        enc_chat_reasoning_v4(out, value, depth + 1);
+    }
+    encoded_counter.check(out, 1048576);
+    if !first {
+        out.push(b'\n');
+        pad(out, depth);
+    }
+    out.push(b'}');
+    encoded_counter.check(out, 1048576);
+}
+
 fn enc_chat_part(out: &mut ::std::vec::Vec<u8>, v: &ChatPart, depth: i32) {
     let mut encoded_counter = CompactEncodedCounter::new(out.len());
     if !(0..=4294967295).contains(&v.block) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
@@ -5917,6 +6202,189 @@ fn enc_request_v3(out: &mut ::std::vec::Vec<u8>, v: &RequestV3, depth: i32) {
     esc(out, "content");
     out.extend_from_slice(b": ");
     enc_chat_content(out, &v.content, depth + 1);
+    encoded_counter.check(out, 67108864);
+    if !v.model_ref.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "model_ref");
+        out.extend_from_slice(b": ");
+        esc(out, &v.model_ref);
+    }
+    encoded_counter.check(out, 67108864);
+    if !v.conversation.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "conversation");
+        out.extend_from_slice(b": ");
+        esc(out, &v.conversation);
+    }
+    encoded_counter.check(out, 67108864);
+    if let Some(value) = &v.chat_use {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "use");
+        out.extend_from_slice(b": ");
+        esc(out, value.as_str());
+    }
+    encoded_counter.check(out, 67108864);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+    encoded_counter.check(out, 67108864);
+}
+
+fn enc_chat_content_v4(out: &mut ::std::vec::Vec<u8>, v: &ChatContentV4, depth: i32) {
+    let mut encoded_counter = CompactEncodedCounter::new(out.len());
+    let n = v.messages.len();
+    if n > 65536 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.tools.len();
+    if n > 4096 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.extensions.len();
+    if n > 1048576 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.extensions.keys() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    for oa_element in v.extensions.values() {
+    let n = oa_element.len();
+    if n > 67108864 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    let n = v.required_extensions.len();
+    if n > 1048576 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.required_extensions.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    let n = v.guarantees.len();
+    if n > 4 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.credential.len();
+    if n != 0 && !(1..=64).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !v.credential.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.message_lists.len();
+    if n > 8192 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.message_lists.iter() {
+    let n = oa_element.len();
+    if !(71..=71).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    let n = v.tool_lists.len();
+    if n > 8192 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.tool_lists.iter() {
+    let n = oa_element.len();
+    if !(71..=71).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "messages");
+    out.extend_from_slice(b": ");
+    enc_list(out, &v.messages, depth + 1, enc_chat_message);
+    encoded_counter.check(out, 67108864);
+    if !v.tools.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "tools");
+        out.extend_from_slice(b": ");
+        enc_list(out, &v.tools, depth + 1, enc_chat_tool);
+    }
+    encoded_counter.check(out, 67108864);
+    if let Some(value) = &v.options {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "options");
+        out.extend_from_slice(b": ");
+        enc_chat_options_v4(out, value, depth + 1);
+    }
+    encoded_counter.check(out, 67108864);
+    if !v.extensions.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "extensions");
+        out.extend_from_slice(b": ");
+        strmap(out, &v.extensions, depth + 1);
+    }
+    encoded_counter.check(out, 67108864);
+    if !v.required_extensions.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "required_extensions");
+        out.extend_from_slice(b": ");
+        strs(out, &v.required_extensions, depth + 1);
+    }
+    encoded_counter.check(out, 67108864);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "guarantees");
+    out.extend_from_slice(b": ");
+    strs(out, &v.guarantees, depth + 1);
+    encoded_counter.check(out, 67108864);
+    if !v.credential.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "credential");
+        out.extend_from_slice(b": ");
+        esc(out, &v.credential);
+    }
+    encoded_counter.check(out, 67108864);
+    if !v.message_lists.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "message_lists");
+        out.extend_from_slice(b": ");
+        strs(out, &v.message_lists, depth + 1);
+    }
+    encoded_counter.check(out, 67108864);
+    if !v.tool_lists.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "tool_lists");
+        out.extend_from_slice(b": ");
+        strs(out, &v.tool_lists, depth + 1);
+    }
+    encoded_counter.check(out, 67108864);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+    encoded_counter.check(out, 67108864);
+}
+
+fn enc_request_v4(out: &mut ::std::vec::Vec<u8>, v: &RequestV4, depth: i32) {
+    let mut encoded_counter = CompactEncodedCounter::new(out.len());
+    let n = v.model_ref.len();
+    if n != 0 && !(71..=135).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.conversation.len();
+    if n != 0 && !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.conversation.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "identity");
+    out.extend_from_slice(b": ");
+    enc_oa_imported0(out, &v.identity, depth + 1);
+    encoded_counter.check(out, 67108864);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "target");
+    out.extend_from_slice(b": ");
+    enc_chat_target(out, &v.target, depth + 1);
+    encoded_counter.check(out, 67108864);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "content");
+    out.extend_from_slice(b": ");
+    enc_chat_content_v4(out, &v.content, depth + 1);
     encoded_counter.check(out, 67108864);
     if !v.model_ref.is_empty() {
         out.push(b',');
@@ -8978,6 +9446,81 @@ fn enc_oa_chat_v3_cancel_arguments(out: &mut ::std::vec::Vec<u8>, v: &OAChatV3Ca
     out.push(b'}');
 }
 
+fn enc_oa_chat_v4_get_history_window_arguments(out: &mut ::std::vec::Vec<u8>, _v: &OAChatV4GetHistoryWindowArguments, _depth: i32) {
+    out.push(b'{');
+    out.push(b'}');
+}
+
+fn enc_oa_chat_v4_start_arguments(out: &mut ::std::vec::Vec<u8>, v: &OAChatV4StartArguments, depth: i32) {
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "request");
+    out.extend_from_slice(b": ");
+    enc_request_v4(out, &v.request, depth + 1);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
+fn enc_oa_chat_v4_observe_arguments(out: &mut ::std::vec::Vec<u8>, v: &OAChatV4ObserveArguments, depth: i32) {
+    let n = v.request.len();
+    if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.request.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !(0..=9223372036854775807).contains(&v.cursor) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !(1..=256).contains(&v.max_deltas) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !(1..=65536).contains(&v.max_bytes) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !(0..=30000).contains(&v.wait_ms) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "request");
+    out.extend_from_slice(b": ");
+    esc(out, &v.request);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "cursor");
+    out.extend_from_slice(b": ");
+    num(out, v.cursor);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "max_deltas");
+    out.extend_from_slice(b": ");
+    num(out, v.max_deltas);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "max_bytes");
+    out.extend_from_slice(b": ");
+    num(out, v.max_bytes);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "wait_ms");
+    out.extend_from_slice(b": ");
+    num(out, v.wait_ms);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
+fn enc_oa_chat_v4_cancel_arguments(out: &mut ::std::vec::Vec<u8>, v: &OAChatV4CancelArguments, depth: i32) {
+    let n = v.request.len();
+    if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.request.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "request");
+    out.extend_from_slice(b": ");
+    esc(out, &v.request);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
 fn enc_oa_preloader_preload_arguments(out: &mut ::std::vec::Vec<u8>, v: &OAPreloaderPreloadArguments, depth: i32) {
     out.push(b'{');
     out.push(b'\n');
@@ -9882,6 +10425,8 @@ struct Reader<'a> {
     pos: usize,
     depth: i32,
     limit: i32,
+    // The max_encoded a check proved for the value ending before the second.
+    proven: ::std::cell::Cell<(usize, usize)>,
 }
 
 impl<'a> Reader<'a> {
@@ -10342,6 +10887,8 @@ impl CompactEncodedCounter {
 }
 
 fn check_encoded_size(r: &Reader<'_>, limit: usize) -> ::std::result::Result<(), Refusal> {
+    let (proven, proven_end) = r.proven.get();
+    if proven > 0 && limit >= proven && r.pos < proven_end { return Ok(()); }
     let mut depth = r.depth; let mut quoted = false; let mut escaped = false; let mut count: usize = 0;
     for i in r.pos..r.buf.len() {
         if i-r.pos >= limit.max(1048576) { return r.refuse("encoded_size"); }
@@ -10353,7 +10900,7 @@ fn check_encoded_size(r: &Reader<'_>, limit: usize) -> ::std::result::Result<(),
             if escaped { escaped = false; } else if c == b'\\' { escaped = true; } else if c == b'"' { quoted = false; }
         } else if c == b'"' { quoted = true; }
         else if c == b'{' || c == b'[' { depth += 1; if depth > 64 { return r.refuse("depth_exceeded"); } }
-        else if c == b'}' || c == b']' { depth -= 1; if depth <= r.depth { return Ok(()); } }
+        else if c == b'}' || c == b']' { depth -= 1; if depth <= r.depth { r.proven.set((limit, i)); return Ok(()); } }
     }
     Ok(())
 }
@@ -12504,6 +13051,187 @@ fn decode_chat_options(r: &mut Reader) -> ::std::result::Result<ChatOptions, Ref
     })
 }
 
+fn decode_chat_reasoning_v4(r: &mut Reader) -> ::std::result::Result<ChatReasoningV4, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_level: ::std::string::String = ::std::default::Default::default();
+    let mut field_budget: ::std::option::Option<i64> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "level" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_level = r.string()?;
+                }
+                "budget" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_budget = Some(r.integer(i64::MIN, i64::MAX)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    if let Some(oa_value) = field_budget {
+    if !(1..=1048576).contains(&oa_value) { return r.refuse("bad_value"); }
+    }
+    Ok(ChatReasoningV4 {
+        level: field_level,
+        budget: field_budget,
+    })
+}
+
+fn decode_chat_options_v4(r: &mut Reader) -> ::std::result::Result<ChatOptionsV4, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    check_encoded_size(r, 1048576)?;
+    r.enter()?;
+    r.pos += 1;
+    let mut field_max_output: i64 = ::std::default::Default::default();
+    let mut field_temperature: ::std::option::Option<Temperature> = None;
+    let mut field_stop: ::std::vec::Vec<::std::string::String> = ::std::default::Default::default();
+    let mut field_json_schema: ::std::string::String = ::std::default::Default::default();
+    let mut field_tool_choice: ::std::option::Option<ChatToolChoice> = None;
+    let mut field_parallel_tools: ::std::option::Option<bool> = None;
+    let mut field_reasoning: ::std::option::Option<ChatReasoningV4> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "max_output" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_max_output = r.integer(i64::MIN, i64::MAX)?;
+                }
+                "temperature" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_temperature = Some(decode_temperature(r)?);
+                }
+                "stop" => {
+                    if seen & 4 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 4;
+                    field_stop = r.str_list()?;
+                }
+                "json_schema" => {
+                    if seen & 8 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 8;
+                    field_json_schema = r.string()?;
+                }
+                "tool_choice" => {
+                    if seen & 16 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 16;
+                    field_tool_choice = Some(decode_chat_tool_choice(r)?);
+                }
+                "parallel_tools" => {
+                    if seen & 32 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 32;
+                    field_parallel_tools = Some(r.boolean()?);
+                }
+                "reasoning" => {
+                    if seen & 64 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 64;
+                    field_reasoning = Some(decode_chat_reasoning_v4(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if !(0..=9223372036854775807).contains(&field_max_output) { return r.refuse("bad_value"); }
+    let n = field_stop.len();
+    if n > 8 { return r.refuse("bad_value"); }
+    for oa_element in field_stop.iter() {
+    let n = oa_element.len();
+    if n > 1048576 { return r.refuse("bad_value"); }
+    }
+    let n = field_json_schema.len();
+    if n != 0 && !(1..=1048576).contains(&n) { return r.refuse("bad_value"); }
+    Ok(ChatOptionsV4 {
+        max_output: field_max_output,
+        temperature: field_temperature,
+        stop: field_stop,
+        json_schema: field_json_schema,
+        tool_choice: field_tool_choice,
+        parallel_tools: field_parallel_tools,
+        reasoning: field_reasoning,
+    })
+}
+
 fn decode_chat_part(r: &mut Reader) -> ::std::result::Result<ChatPart, Refusal> {
     if r.at() != b'{' {
         return r.refuse("wrong_type");
@@ -13458,6 +14186,282 @@ fn decode_request_v3(r: &mut Reader) -> ::std::result::Result<RequestV3, Refusal
         None => None,
     };
     Ok(RequestV3 {
+        identity: field_identity,
+        target: field_target,
+        content: field_content,
+        model_ref: field_model_ref,
+        conversation: field_conversation,
+        chat_use: field_chat_use,
+    })
+}
+
+fn decode_chat_content_v4(r: &mut Reader) -> ::std::result::Result<ChatContentV4, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    check_encoded_size(r, 67108864)?;
+    r.enter()?;
+    r.pos += 1;
+    let mut field_messages: ::std::vec::Vec<ChatMessage> = ::std::default::Default::default();
+    let mut field_tools: ::std::vec::Vec<ChatTool> = ::std::default::Default::default();
+    let mut field_options: ::std::option::Option<ChatOptionsV4> = None;
+    let mut field_extensions: ::std::collections::BTreeMap<::std::string::String, ::std::string::String> = ::std::default::Default::default();
+    let mut field_required_extensions: ::std::vec::Vec<::std::string::String> = ::std::default::Default::default();
+    let mut field_guarantees: ::std::vec::Vec<::std::string::String> = ::std::default::Default::default();
+    let mut field_credential: ::std::string::String = ::std::default::Default::default();
+    let mut field_message_lists: ::std::vec::Vec<::std::string::String> = ::std::default::Default::default();
+    let mut field_tool_lists: ::std::vec::Vec<::std::string::String> = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "messages" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_messages = decode_list(r, decode_chat_message)?;
+                }
+                "tools" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_tools = decode_list(r, decode_chat_tool)?;
+                }
+                "options" => {
+                    if seen & 4 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 4;
+                    field_options = Some(decode_chat_options_v4(r)?);
+                }
+                "extensions" => {
+                    if seen & 8 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 8;
+                    field_extensions = str_map(r)?;
+                }
+                "required_extensions" => {
+                    if seen & 16 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 16;
+                    field_required_extensions = r.str_list()?;
+                }
+                "guarantees" => {
+                    if seen & 32 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 32;
+                    field_guarantees = r.str_list()?;
+                }
+                "credential" => {
+                    if seen & 64 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 64;
+                    field_credential = r.string()?;
+                }
+                "message_lists" => {
+                    if seen & 128 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 128;
+                    field_message_lists = r.str_list()?;
+                }
+                "tool_lists" => {
+                    if seen & 256 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 256;
+                    field_tool_lists = r.str_list()?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 33 != 33 {
+        return r.refuse("missing_field");
+    }
+    let n = field_messages.len();
+    if n > 65536 { return r.refuse("bad_value"); }
+    let n = field_tools.len();
+    if n > 4096 { return r.refuse("bad_value"); }
+    let n = field_extensions.len();
+    if n > 1048576 { return r.refuse("bad_value"); }
+    for oa_element in field_extensions.keys() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    for oa_element in field_extensions.values() {
+    let n = oa_element.len();
+    if n > 67108864 { return r.refuse("bad_value"); }
+    }
+    let n = field_required_extensions.len();
+    if n > 1048576 { return r.refuse("bad_value"); }
+    for oa_element in field_required_extensions.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    let n = field_guarantees.len();
+    if n > 4 { return r.refuse("bad_value"); }
+    let n = field_credential.len();
+    if n != 0 && !(1..=64).contains(&n) { return r.refuse("bad_value"); }
+    if !field_credential.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
+    let n = field_message_lists.len();
+    if n > 8192 { return r.refuse("bad_value"); }
+    for oa_element in field_message_lists.iter() {
+    let n = oa_element.len();
+    if !(71..=71).contains(&n) { return r.refuse("bad_value"); }
+    }
+    let n = field_tool_lists.len();
+    if n > 8192 { return r.refuse("bad_value"); }
+    for oa_element in field_tool_lists.iter() {
+    let n = oa_element.len();
+    if !(71..=71).contains(&n) { return r.refuse("bad_value"); }
+    }
+    Ok(ChatContentV4 {
+        messages: field_messages,
+        tools: field_tools,
+        options: field_options,
+        extensions: field_extensions,
+        required_extensions: field_required_extensions,
+        guarantees: field_guarantees,
+        credential: field_credential,
+        message_lists: field_message_lists,
+        tool_lists: field_tool_lists,
+    })
+}
+
+fn decode_request_v4(r: &mut Reader) -> ::std::result::Result<RequestV4, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    check_encoded_size(r, 67108864)?;
+    r.enter()?;
+    r.pos += 1;
+    let mut field_identity: OAImported0 = ::std::default::Default::default();
+    let mut field_target: ChatTarget = ::std::default::Default::default();
+    let mut field_content: ChatContentV4 = ::std::default::Default::default();
+    let mut field_model_ref: ::std::string::String = ::std::default::Default::default();
+    let mut field_conversation: ::std::string::String = ::std::default::Default::default();
+    let mut field_chat_use: ::std::option::Option<::std::string::String> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "identity" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_identity = decode_oa_imported0(r)?;
+                }
+                "target" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_target = decode_chat_target(r)?;
+                }
+                "content" => {
+                    if seen & 4 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 4;
+                    field_content = decode_chat_content_v4(r)?;
+                }
+                "model_ref" => {
+                    if seen & 8 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 8;
+                    field_model_ref = r.string()?;
+                }
+                "conversation" => {
+                    if seen & 16 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 16;
+                    field_conversation = r.string()?;
+                }
+                "use" => {
+                    if seen & 32 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 32;
+                    field_chat_use = Some(r.string()?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 7 != 7 {
+        return r.refuse("missing_field");
+    }
+    let n = field_model_ref.len();
+    if n != 0 && !(71..=135).contains(&n) { return r.refuse("bad_value"); }
+    let n = field_conversation.len();
+    if n != 0 && !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    if field_conversation.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    let field_chat_use = match field_chat_use {
+        Some(name) => match ChatUse::from_wire(&name) {
+            Some(value) => Some(value),
+            None => return r.refuse("bad_enum"),
+        },
+        None => None,
+    };
+    Ok(RequestV4 {
         identity: field_identity,
         target: field_target,
         content: field_content,
@@ -20054,6 +21058,240 @@ fn decode_oa_chat_v3_cancel_arguments(r: &mut Reader) -> ::std::result::Result<O
     })
 }
 
+fn decode_oa_chat_v4_get_history_window_arguments(r: &mut Reader) -> ::std::result::Result<OAChatV4GetHistoryWindowArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    r.skip_ws();
+    if r.at() != b'}' {
+        if r.at() != b'"' {
+            return r.refuse("malformed");
+        }
+        r.string()?;
+        r.skip_ws();
+        if r.at() != b':' {
+            return r.refuse("malformed");
+        }
+        return r.refuse("unknown_field");
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    Ok(OAChatV4GetHistoryWindowArguments {})
+}
+
+fn decode_oa_chat_v4_start_arguments(r: &mut Reader) -> ::std::result::Result<OAChatV4StartArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_request: RequestV4 = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "request" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_request = decode_request_v4(r)?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    Ok(OAChatV4StartArguments {
+        request: field_request,
+    })
+}
+
+fn decode_oa_chat_v4_observe_arguments(r: &mut Reader) -> ::std::result::Result<OAChatV4ObserveArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_request: ::std::string::String = ::std::default::Default::default();
+    let mut field_cursor: i64 = ::std::default::Default::default();
+    let mut field_max_deltas: i64 = ::std::default::Default::default();
+    let mut field_max_bytes: i64 = ::std::default::Default::default();
+    let mut field_wait_ms: i64 = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "request" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_request = r.string()?;
+                }
+                "cursor" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_cursor = r.integer(i64::MIN, i64::MAX)?;
+                }
+                "max_deltas" => {
+                    if seen & 4 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 4;
+                    field_max_deltas = r.integer(i64::MIN, i64::MAX)?;
+                }
+                "max_bytes" => {
+                    if seen & 8 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 8;
+                    field_max_bytes = r.integer(i64::MIN, i64::MAX)?;
+                }
+                "wait_ms" => {
+                    if seen & 16 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 16;
+                    field_wait_ms = r.integer(i64::MIN, i64::MAX)?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 31 != 31 {
+        return r.refuse("missing_field");
+    }
+    let n = field_request.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    if field_request.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    if !(0..=9223372036854775807).contains(&field_cursor) { return r.refuse("bad_value"); }
+    if !(1..=256).contains(&field_max_deltas) { return r.refuse("bad_value"); }
+    if !(1..=65536).contains(&field_max_bytes) { return r.refuse("bad_value"); }
+    if !(0..=30000).contains(&field_wait_ms) { return r.refuse("bad_value"); }
+    Ok(OAChatV4ObserveArguments {
+        request: field_request,
+        cursor: field_cursor,
+        max_deltas: field_max_deltas,
+        max_bytes: field_max_bytes,
+        wait_ms: field_wait_ms,
+    })
+}
+
+fn decode_oa_chat_v4_cancel_arguments(r: &mut Reader) -> ::std::result::Result<OAChatV4CancelArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_request: ::std::string::String = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "request" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_request = r.string()?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let n = field_request.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    if field_request.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    Ok(OAChatV4CancelArguments {
+        request: field_request,
+    })
+}
+
 fn decode_oa_preloader_preload_arguments(r: &mut Reader) -> ::std::result::Result<OAPreloaderPreloadArguments, Refusal> {
     if r.at() != b'{' {
         return r.refuse("wrong_type");
@@ -23784,6 +25022,234 @@ fn decode_oa_chat_v3_cancel_result(r: &mut Reader) -> ::std::result::Result<OACh
     })
 }
 
+fn decode_oa_chat_v4_get_history_window_result(r: &mut Reader) -> ::std::result::Result<OAChatV4GetHistoryWindowResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: ::std::option::Option<ChatHistoryRead> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = Some(decode_chat_history_read(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_value) = field_value else {
+        return r.refuse("missing_field");
+    };
+    Ok(OAChatV4GetHistoryWindowResult {
+        value: field_value,
+    })
+}
+
+fn decode_oa_chat_v4_start_result(r: &mut Reader) -> ::std::result::Result<OAChatV4StartResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: ::std::option::Option<ChatAdmission> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = Some(decode_chat_admission(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_value) = field_value else {
+        return r.refuse("missing_field");
+    };
+    Ok(OAChatV4StartResult {
+        value: field_value,
+    })
+}
+
+fn decode_oa_chat_v4_observe_result(r: &mut Reader) -> ::std::result::Result<OAChatV4ObserveResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: ::std::option::Option<ChatPage> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = Some(decode_chat_page(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_value) = field_value else {
+        return r.refuse("missing_field");
+    };
+    Ok(OAChatV4ObserveResult {
+        value: field_value,
+    })
+}
+
+fn decode_oa_chat_v4_cancel_result(r: &mut Reader) -> ::std::result::Result<OAChatV4CancelResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: ::std::option::Option<ChatCancellation> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = Some(decode_chat_cancellation(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_value) = field_value else {
+        return r.refuse("missing_field");
+    };
+    Ok(OAChatV4CancelResult {
+        value: field_value,
+    })
+}
+
 fn decode_oa_preloader_preload_result(r: &mut Reader) -> ::std::result::Result<OAPreloaderPreloadResult, Refusal> {
     if r.at() != b'{' {
         return r.refuse("wrong_type");
@@ -26464,7 +27930,7 @@ fn decode_oa_selection_operator_v2_delete_account_default_result(r: &mut Reader)
 }
 
 pub fn decode(data: &[u8]) -> ::std::result::Result<Request, Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     let v = decode_request(&mut r)?;
     r.skip_ws();
@@ -26488,7 +27954,7 @@ impl JsonRecord for Part {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_part(&mut r)?;
         r.skip_ws();
@@ -26506,7 +27972,7 @@ impl JsonRecord for Message {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_message(&mut r)?;
         r.skip_ws();
@@ -26524,7 +27990,7 @@ impl JsonRecord for Tool {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_tool(&mut r)?;
         r.skip_ws();
@@ -26542,7 +28008,7 @@ impl JsonRecord for Temperature {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_temperature(&mut r)?;
         r.skip_ws();
@@ -26560,7 +28026,7 @@ impl JsonRecord for Options {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_options(&mut r)?;
         r.skip_ws();
@@ -26578,7 +28044,7 @@ impl JsonRecord for Request {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_request(&mut r)?;
         r.skip_ws();
@@ -26596,7 +28062,7 @@ impl JsonRecord for Target {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_target(&mut r)?;
         r.skip_ws();
@@ -26614,7 +28080,7 @@ impl JsonRecord for RequestContent {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_request_content(&mut r)?;
         r.skip_ws();
@@ -26632,7 +28098,7 @@ impl JsonRecord for RequestV2 {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_request_v2(&mut r)?;
         r.skip_ws();
@@ -26650,7 +28116,7 @@ impl JsonRecord for Usage {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_usage(&mut r)?;
         r.skip_ws();
@@ -26668,7 +28134,7 @@ impl JsonRecord for Cost {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_cost(&mut r)?;
         r.skip_ws();
@@ -26686,7 +28152,7 @@ impl JsonRecord for Reply {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_reply(&mut r)?;
         r.skip_ws();
@@ -26704,7 +28170,7 @@ impl JsonRecord for Delta {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_delta(&mut r)?;
         r.skip_ws();
@@ -26722,7 +28188,7 @@ impl JsonRecord for Admission {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_admission(&mut r)?;
         r.skip_ws();
@@ -26740,7 +28206,7 @@ impl JsonRecord for AdmissionV2 {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_admission_v2(&mut r)?;
         r.skip_ws();
@@ -26758,7 +28224,7 @@ impl JsonRecord for DeltaPage {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_delta_page(&mut r)?;
         r.skip_ws();
@@ -26776,7 +28242,7 @@ impl JsonRecord for Cancellation {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_cancellation(&mut r)?;
         r.skip_ws();
@@ -26794,7 +28260,7 @@ impl JsonRecord for ChatProgress {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_progress(&mut r)?;
         r.skip_ws();
@@ -26812,7 +28278,7 @@ impl JsonRecord for ChatUsage {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_usage(&mut r)?;
         r.skip_ws();
@@ -26830,7 +28296,7 @@ impl JsonRecord for ChatToolChoice {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_tool_choice(&mut r)?;
         r.skip_ws();
@@ -26848,7 +28314,7 @@ impl JsonRecord for ChatTool {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_tool(&mut r)?;
         r.skip_ws();
@@ -26866,7 +28332,7 @@ impl JsonRecord for ChatReasoning {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_reasoning(&mut r)?;
         r.skip_ws();
@@ -26884,9 +28350,45 @@ impl JsonRecord for ChatOptions {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_options(&mut r)?;
+        r.skip_ws();
+        if r.pos < r.buf.len() {
+            return r.refuse("trailing_bytes");
+        }
+        Ok(v)
+    }
+}
+
+impl JsonRecord for ChatReasoningV4 {
+    fn to_json(&self) -> ::std::vec::Vec<u8> {
+        let mut out = ::std::vec::Vec::new();
+        enc_chat_reasoning_v4(&mut out, self, 0);
+        out
+    }
+    fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+        r.skip_ws();
+        let v = decode_chat_reasoning_v4(&mut r)?;
+        r.skip_ws();
+        if r.pos < r.buf.len() {
+            return r.refuse("trailing_bytes");
+        }
+        Ok(v)
+    }
+}
+
+impl JsonRecord for ChatOptionsV4 {
+    fn to_json(&self) -> ::std::vec::Vec<u8> {
+        let mut out = ::std::vec::Vec::new();
+        enc_chat_options_v4(&mut out, self, 0);
+        out
+    }
+    fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+        r.skip_ws();
+        let v = decode_chat_options_v4(&mut r)?;
         r.skip_ws();
         if r.pos < r.buf.len() {
             return r.refuse("trailing_bytes");
@@ -26902,7 +28404,7 @@ impl JsonRecord for ChatPart {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_part(&mut r)?;
         r.skip_ws();
@@ -26920,7 +28422,7 @@ impl JsonRecord for ChatBlockEnd {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_block_end(&mut r)?;
         r.skip_ws();
@@ -26938,7 +28440,7 @@ impl JsonRecord for ReasoningSeal {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_reasoning_seal(&mut r)?;
         r.skip_ws();
@@ -26956,7 +28458,7 @@ impl JsonRecord for ServedBy {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_served_by(&mut r)?;
         r.skip_ws();
@@ -26974,7 +28476,7 @@ impl JsonRecord for ChatInputPart {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_input_part(&mut r)?;
         r.skip_ws();
@@ -26992,7 +28494,7 @@ impl JsonRecord for ChatReplay {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_replay(&mut r)?;
         r.skip_ws();
@@ -27010,7 +28512,7 @@ impl JsonRecord for ChatMessage {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_message(&mut r)?;
         r.skip_ws();
@@ -27028,7 +28530,7 @@ impl JsonRecord for ChatTarget {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_target(&mut r)?;
         r.skip_ws();
@@ -27046,7 +28548,7 @@ impl JsonRecord for ChatContent {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_content(&mut r)?;
         r.skip_ws();
@@ -27064,9 +28566,45 @@ impl JsonRecord for RequestV3 {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_request_v3(&mut r)?;
+        r.skip_ws();
+        if r.pos < r.buf.len() {
+            return r.refuse("trailing_bytes");
+        }
+        Ok(v)
+    }
+}
+
+impl JsonRecord for ChatContentV4 {
+    fn to_json(&self) -> ::std::vec::Vec<u8> {
+        let mut out = ::std::vec::Vec::new();
+        enc_chat_content_v4(&mut out, self, 0);
+        out
+    }
+    fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+        r.skip_ws();
+        let v = decode_chat_content_v4(&mut r)?;
+        r.skip_ws();
+        if r.pos < r.buf.len() {
+            return r.refuse("trailing_bytes");
+        }
+        Ok(v)
+    }
+}
+
+impl JsonRecord for RequestV4 {
+    fn to_json(&self) -> ::std::vec::Vec<u8> {
+        let mut out = ::std::vec::Vec::new();
+        enc_request_v4(&mut out, self, 0);
+        out
+    }
+    fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+        r.skip_ws();
+        let v = decode_request_v4(&mut r)?;
         r.skip_ws();
         if r.pos < r.buf.len() {
             return r.refuse("trailing_bytes");
@@ -27082,7 +28620,7 @@ impl JsonRecord for ChatTiming {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_timing(&mut r)?;
         r.skip_ws();
@@ -27100,7 +28638,7 @@ impl JsonRecord for ChatReasoningApplied {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_reasoning_applied(&mut r)?;
         r.skip_ws();
@@ -27118,7 +28656,7 @@ impl JsonRecord for ChatResult {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_result(&mut r)?;
         r.skip_ws();
@@ -27136,7 +28674,7 @@ impl JsonRecord for ChatEvent {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_event(&mut r)?;
         r.skip_ws();
@@ -27154,7 +28692,7 @@ impl JsonRecord for ChatAdmission {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_admission(&mut r)?;
         r.skip_ws();
@@ -27172,7 +28710,7 @@ impl JsonRecord for ChatPage {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_page(&mut r)?;
         r.skip_ws();
@@ -27190,7 +28728,7 @@ impl JsonRecord for ChatCancellation {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_cancellation(&mut r)?;
         r.skip_ws();
@@ -27208,7 +28746,7 @@ impl JsonRecord for ChatHistoryRead {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_chat_history_read(&mut r)?;
         r.skip_ws();
@@ -27226,7 +28764,7 @@ impl JsonRecord for PreloadReply {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_preload_reply(&mut r)?;
         r.skip_ws();
@@ -27244,7 +28782,7 @@ impl JsonRecord for EmbedRequest {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_embed_request(&mut r)?;
         r.skip_ws();
@@ -27262,7 +28800,7 @@ impl JsonRecord for Embeddings {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_embeddings(&mut r)?;
         r.skip_ws();
@@ -27280,7 +28818,7 @@ impl JsonRecord for TranscriptionRequest {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_transcription_request(&mut r)?;
         r.skip_ws();
@@ -27298,7 +28836,7 @@ impl JsonRecord for TranscriptSegment {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_transcript_segment(&mut r)?;
         r.skip_ws();
@@ -27316,7 +28854,7 @@ impl JsonRecord for TranscriptionReply {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_transcription_reply(&mut r)?;
         r.skip_ws();
@@ -27334,7 +28872,7 @@ impl JsonRecord for SpeechRequest {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_speech_request(&mut r)?;
         r.skip_ws();
@@ -27352,7 +28890,7 @@ impl JsonRecord for AudioChunk {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_audio_chunk(&mut r)?;
         r.skip_ws();
@@ -27370,7 +28908,7 @@ impl JsonRecord for Delivery {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_delivery(&mut r)?;
         r.skip_ws();
@@ -27388,7 +28926,7 @@ impl JsonRecord for SpeechReply {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_speech_reply(&mut r)?;
         r.skip_ws();
@@ -27406,7 +28944,7 @@ impl JsonRecord for LiveRequest {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_live_request(&mut r)?;
         r.skip_ws();
@@ -27424,7 +28962,7 @@ impl JsonRecord for LiveInputResult {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_live_input_result(&mut r)?;
         r.skip_ws();
@@ -27442,7 +28980,7 @@ impl JsonRecord for LiveTranscript {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_live_transcript(&mut r)?;
         r.skip_ws();
@@ -27460,7 +28998,7 @@ impl JsonRecord for LiveReply {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_live_reply(&mut r)?;
         r.skip_ws();
@@ -27478,7 +29016,7 @@ impl JsonRecord for ImageRequest {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_image_request(&mut r)?;
         r.skip_ws();
@@ -27496,7 +29034,7 @@ impl JsonRecord for ImageRequestContent {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_image_request_content(&mut r)?;
         r.skip_ws();
@@ -27514,7 +29052,7 @@ impl JsonRecord for ImageRequestV2 {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_image_request_v2(&mut r)?;
         r.skip_ws();
@@ -27532,7 +29070,7 @@ impl JsonRecord for ImageProgress {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_image_progress(&mut r)?;
         r.skip_ws();
@@ -27550,7 +29088,7 @@ impl JsonRecord for ImageResult {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_image_result(&mut r)?;
         r.skip_ws();
@@ -27568,7 +29106,7 @@ impl JsonRecord for ImageReply {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_image_reply(&mut r)?;
         r.skip_ws();
@@ -27586,7 +29124,7 @@ impl JsonRecord for VideoRequest {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_video_request(&mut r)?;
         r.skip_ws();
@@ -27604,7 +29142,7 @@ impl JsonRecord for VideoAdmission {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_video_admission(&mut r)?;
         r.skip_ws();
@@ -27622,7 +29160,7 @@ impl JsonRecord for VideoObservation {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_video_observation(&mut r)?;
         r.skip_ws();
@@ -27640,7 +29178,7 @@ impl JsonRecord for CeilingLimit {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_ceiling_limit(&mut r)?;
         r.skip_ws();
@@ -27658,7 +29196,7 @@ impl JsonRecord for HostEntry {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_host_entry(&mut r)?;
         r.skip_ws();
@@ -27676,7 +29214,7 @@ impl JsonRecord for Spend {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_spend(&mut r)?;
         r.skip_ws();
@@ -27694,7 +29232,7 @@ impl JsonRecord for HostState {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_host_state(&mut r)?;
         r.skip_ws();
@@ -27712,7 +29250,7 @@ impl JsonRecord for HostList {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_host_list(&mut r)?;
         r.skip_ws();
@@ -27730,7 +29268,7 @@ impl JsonRecord for HostChange {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_host_change(&mut r)?;
         r.skip_ws();
@@ -27748,7 +29286,7 @@ impl JsonRecord for LocalKey {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_local_key(&mut r)?;
         r.skip_ws();
@@ -27766,7 +29304,7 @@ impl JsonRecord for KeyList {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_key_list(&mut r)?;
         r.skip_ws();
@@ -27784,7 +29322,7 @@ impl JsonRecord for KeyIssued {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_key_issued(&mut r)?;
         r.skip_ws();
@@ -27802,7 +29340,7 @@ impl JsonRecord for KeyRevoked {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_key_revoked(&mut r)?;
         r.skip_ws();
@@ -27820,7 +29358,7 @@ impl JsonRecord for AuditEntry {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_audit_entry(&mut r)?;
         r.skip_ws();
@@ -27838,7 +29376,7 @@ impl JsonRecord for AuditPage {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_audit_page(&mut r)?;
         r.skip_ws();
@@ -27856,7 +29394,7 @@ impl JsonRecord for RequestEntry {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_request_entry(&mut r)?;
         r.skip_ws();
@@ -27874,7 +29412,7 @@ impl JsonRecord for RequestPage {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_request_page(&mut r)?;
         r.skip_ws();
@@ -27892,7 +29430,7 @@ impl JsonRecord for GatewayState {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_gateway_state(&mut r)?;
         r.skip_ws();
@@ -27910,7 +29448,7 @@ impl JsonRecord for GatewayChange {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_gateway_change(&mut r)?;
         r.skip_ws();
@@ -27928,7 +29466,7 @@ impl JsonRecord for OllamaState {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_ollama_state(&mut r)?;
         r.skip_ws();
@@ -27946,7 +29484,7 @@ impl JsonRecord for OllamaChange {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_ollama_change(&mut r)?;
         r.skip_ws();
@@ -27964,7 +29502,7 @@ impl JsonRecord for ProgramBudget {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_program_budget(&mut r)?;
         r.skip_ws();
@@ -27982,7 +29520,7 @@ impl JsonRecord for ProgramBudgetEntry {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_program_budget_entry(&mut r)?;
         r.skip_ws();
@@ -28000,7 +29538,7 @@ impl JsonRecord for ProgramBudgetPage {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_program_budget_page(&mut r)?;
         r.skip_ws();
@@ -28018,7 +29556,7 @@ impl JsonRecord for ProgramBudgetResult {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_program_budget_result(&mut r)?;
         r.skip_ws();
@@ -28036,7 +29574,7 @@ impl JsonRecord for ProgramBudgetChange {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_program_budget_change(&mut r)?;
         r.skip_ws();
@@ -28054,7 +29592,7 @@ impl JsonRecord for OperatorObservation {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_operator_observation(&mut r)?;
         r.skip_ws();
@@ -28072,7 +29610,7 @@ impl JsonRecord for SelectionChange {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_selection_change(&mut r)?;
         r.skip_ws();
@@ -28090,7 +29628,7 @@ impl JsonRecord for SelectionCandidateV2 {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_selection_candidate_v2(&mut r)?;
         r.skip_ws();
@@ -28108,7 +29646,7 @@ impl JsonRecord for SelectionPolicyV2 {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_selection_policy_v2(&mut r)?;
         r.skip_ws();
@@ -28126,7 +29664,7 @@ impl JsonRecord for SelectionReadV2 {
         out
     }
     fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
-        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
         r.skip_ws();
         let v = decode_selection_read_v2(&mut r)?;
         r.skip_ws();
@@ -28200,7 +29738,7 @@ fn service_check_request_v2(v: &RequestV2) -> ::std::result::Result<(), Refusal>
 }
 
 fn service_check_chat_tool_choice(v: &ChatToolChoice) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.name.len();
     if n != 0 && !(1..=64).contains(&n) { return r.refuse("bad_value"); }
     if !v.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
@@ -28208,7 +29746,7 @@ fn service_check_chat_tool_choice(v: &ChatToolChoice) -> ::std::result::Result<(
 }
 
 fn service_check_chat_tool(v: &ChatTool) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.name.len();
     if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
     if !v.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
@@ -28220,7 +29758,7 @@ fn service_check_chat_tool(v: &ChatTool) -> ::std::result::Result<(), Refusal> {
 }
 
 fn service_check_chat_reasoning(v: &ChatReasoning) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     if let Some(oa_value) = v.budget {
     if !(1..=1048576).contains(&oa_value) { return r.refuse("bad_value"); }
     }
@@ -28228,7 +29766,7 @@ fn service_check_chat_reasoning(v: &ChatReasoning) -> ::std::result::Result<(), 
 }
 
 fn service_check_chat_options(v: &ChatOptions) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     if !(0..=9223372036854775807).contains(&v.max_output) { return r.refuse("bad_value"); }
     let n = v.stop.len();
     if n > 8 { return r.refuse("bad_value"); }
@@ -28250,8 +29788,39 @@ fn service_check_chat_options(v: &ChatOptions) -> ::std::result::Result<(), Refu
     Ok(())
 }
 
+fn service_check_chat_reasoning_v4(v: &ChatReasoningV4) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+    if let Some(oa_value) = v.budget {
+    if !(1..=1048576).contains(&oa_value) { return r.refuse("bad_value"); }
+    }
+    Ok(())
+}
+
+fn service_check_chat_options_v4(v: &ChatOptionsV4) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+    if !(0..=9223372036854775807).contains(&v.max_output) { return r.refuse("bad_value"); }
+    let n = v.stop.len();
+    if n > 8 { return r.refuse("bad_value"); }
+    for oa_element in v.stop.iter() {
+    let n = oa_element.len();
+    if n > 1048576 { return r.refuse("bad_value"); }
+    }
+    let n = v.json_schema.len();
+    if n != 0 && !(1..=1048576).contains(&n) { return r.refuse("bad_value"); }
+    if let Some(value) = &v.temperature {
+        service_check_temperature(value)?;
+    }
+    if let Some(value) = &v.tool_choice {
+        service_check_chat_tool_choice(value)?;
+    }
+    if let Some(value) = &v.reasoning {
+        service_check_chat_reasoning_v4(value)?;
+    }
+    Ok(())
+}
+
 fn service_check_reasoning_seal(v: &ReasoningSeal) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.origin.len();
     if !(1..=256).contains(&n) { return r.refuse("bad_value"); }
     if v.origin.chars().any(char::is_control) { return r.refuse("bad_value"); }
@@ -28261,7 +29830,7 @@ fn service_check_reasoning_seal(v: &ReasoningSeal) -> ::std::result::Result<(), 
 }
 
 fn service_check_chat_input_part(v: &ChatInputPart) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.text.len();
     if n > 67108864 { return r.refuse("bad_value"); }
     let n = v.digest.len();
@@ -28279,14 +29848,14 @@ fn service_check_chat_input_part(v: &ChatInputPart) -> ::std::result::Result<(),
 }
 
 fn service_check_chat_replay(v: &ChatReplay) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     if !(0..=4294967295).contains(&v.block) { return r.refuse("bad_value"); }
     service_check_reasoning_seal(&v.seal)?;
     Ok(())
 }
 
 fn service_check_chat_message(v: &ChatMessage) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.parts.len();
     if !(1..=4096).contains(&n) { return r.refuse("bad_value"); }
     let n = v.reasoning.len();
@@ -28301,7 +29870,7 @@ fn service_check_chat_message(v: &ChatMessage) -> ::std::result::Result<(), Refu
 }
 
 fn service_check_chat_target(v: &ChatTarget) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.model.len();
     if n != 0 && !(1..=256).contains(&n) { return r.refuse("bad_value"); }
     let n = v.selection_policy.len();
@@ -28311,7 +29880,7 @@ fn service_check_chat_target(v: &ChatTarget) -> ::std::result::Result<(), Refusa
 }
 
 fn service_check_chat_content(v: &ChatContent) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.messages.len();
     if !(1..=65536).contains(&n) { return r.refuse("bad_value"); }
     let n = v.tools.len();
@@ -28350,7 +29919,7 @@ fn service_check_chat_content(v: &ChatContent) -> ::std::result::Result<(), Refu
 }
 
 fn service_check_request_v3(v: &RequestV3) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.model_ref.len();
     if n != 0 && !(71..=135).contains(&n) { return r.refuse("bad_value"); }
     let n = v.conversation.len();
@@ -28359,6 +29928,70 @@ fn service_check_request_v3(v: &RequestV3) -> ::std::result::Result<(), Refusal>
     service_check_oa_imported0(&v.identity)?;
     service_check_chat_target(&v.target)?;
     service_check_chat_content(&v.content)?;
+    Ok(())
+}
+
+fn service_check_chat_content_v4(v: &ChatContentV4) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+    let n = v.messages.len();
+    if n > 65536 { return r.refuse("bad_value"); }
+    let n = v.tools.len();
+    if n > 4096 { return r.refuse("bad_value"); }
+    let n = v.extensions.len();
+    if n > 1048576 { return r.refuse("bad_value"); }
+    for oa_element in v.extensions.keys() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    for oa_element in v.extensions.values() {
+    let n = oa_element.len();
+    if n > 67108864 { return r.refuse("bad_value"); }
+    }
+    let n = v.required_extensions.len();
+    if n > 1048576 { return r.refuse("bad_value"); }
+    for oa_element in v.required_extensions.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    let n = v.guarantees.len();
+    if n > 4 { return r.refuse("bad_value"); }
+    let n = v.credential.len();
+    if n != 0 && !(1..=64).contains(&n) { return r.refuse("bad_value"); }
+    if !v.credential.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
+    let n = v.message_lists.len();
+    if n > 8192 { return r.refuse("bad_value"); }
+    for oa_element in v.message_lists.iter() {
+    let n = oa_element.len();
+    if !(71..=71).contains(&n) { return r.refuse("bad_value"); }
+    }
+    let n = v.tool_lists.len();
+    if n > 8192 { return r.refuse("bad_value"); }
+    for oa_element in v.tool_lists.iter() {
+    let n = oa_element.len();
+    if !(71..=71).contains(&n) { return r.refuse("bad_value"); }
+    }
+    for value in &v.messages {
+        service_check_chat_message(value)?;
+    }
+    for value in &v.tools {
+        service_check_chat_tool(value)?;
+    }
+    if let Some(value) = &v.options {
+        service_check_chat_options_v4(value)?;
+    }
+    Ok(())
+}
+
+fn service_check_request_v4(v: &RequestV4) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+    let n = v.model_ref.len();
+    if n != 0 && !(71..=135).contains(&n) { return r.refuse("bad_value"); }
+    let n = v.conversation.len();
+    if n != 0 && !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    if v.conversation.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    service_check_oa_imported0(&v.identity)?;
+    service_check_chat_target(&v.target)?;
+    service_check_chat_content_v4(&v.content)?;
     Ok(())
 }
 
@@ -28408,7 +30041,7 @@ fn service_check_host_entry(v: &HostEntry) -> ::std::result::Result<(), Refusal>
 }
 
 fn service_check_program_budget(v: &ProgramBudget) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     if !(0..=9223372036854775807).contains(&v.tokens_per_day) { return r.refuse("bad_value"); }
     if !(0..=9223372036854775807).contains(&v.micros_per_day) { return r.refuse("bad_value"); }
     if !(0..=9223372036854775807).contains(&v.requests_per_day) { return r.refuse("bad_value"); }
@@ -28419,7 +30052,7 @@ fn service_check_program_budget(v: &ProgramBudget) -> ::std::result::Result<(), 
 }
 
 fn service_check_program_budget_change(v: &ProgramBudgetChange) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.expected_revision.len();
     if n > 128 { return r.refuse("bad_value"); }
     let n = v.credential.len();
@@ -28457,7 +30090,7 @@ fn service_check_oa_chat_cancel_arguments(_v: &OAChatCancelArguments) -> ::std::
 }
 
 fn service_check_oa_chat_v2_start_with_guarantees_arguments(v: &OAChatV2StartWithGuaranteesArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.guarantees.len();
     if n > 1 { return r.refuse("bad_value"); }
     service_check_request_v2(&v.request)?;
@@ -28487,7 +30120,7 @@ fn service_check_oa_chat_v3_start_arguments(v: &OAChatV3StartArguments) -> ::std
 }
 
 fn service_check_oa_chat_v3_observe_arguments(v: &OAChatV3ObserveArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.request.len();
     if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
     if v.request.chars().any(char::is_control) { return r.refuse("bad_value"); }
@@ -28499,7 +30132,36 @@ fn service_check_oa_chat_v3_observe_arguments(v: &OAChatV3ObserveArguments) -> :
 }
 
 fn service_check_oa_chat_v3_cancel_arguments(v: &OAChatV3CancelArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+    let n = v.request.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    if v.request.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    Ok(())
+}
+
+fn service_check_oa_chat_v4_get_history_window_arguments(_v: &OAChatV4GetHistoryWindowArguments) -> ::std::result::Result<(), Refusal> {
+    Ok(())
+}
+
+fn service_check_oa_chat_v4_start_arguments(v: &OAChatV4StartArguments) -> ::std::result::Result<(), Refusal> {
+    service_check_request_v4(&v.request)?;
+    Ok(())
+}
+
+fn service_check_oa_chat_v4_observe_arguments(v: &OAChatV4ObserveArguments) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+    let n = v.request.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    if v.request.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    if !(0..=9223372036854775807).contains(&v.cursor) { return r.refuse("bad_value"); }
+    if !(1..=256).contains(&v.max_deltas) { return r.refuse("bad_value"); }
+    if !(1..=65536).contains(&v.max_bytes) { return r.refuse("bad_value"); }
+    if !(0..=30000).contains(&v.wait_ms) { return r.refuse("bad_value"); }
+    Ok(())
+}
+
+fn service_check_oa_chat_v4_cancel_arguments(v: &OAChatV4CancelArguments) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.request.len();
     if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
     if v.request.chars().any(char::is_control) { return r.refuse("bad_value"); }
@@ -28522,7 +30184,7 @@ fn service_check_oa_transcription_start_arguments(v: &OATranscriptionStartArgume
 }
 
 fn service_check_oa_transcription_start_by_policy_arguments(v: &OATranscriptionStartByPolicyArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.selection_policy.len();
     if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
     if v.selection_policy.chars().any(char::is_control) { return r.refuse("bad_value"); }
@@ -28544,7 +30206,7 @@ fn service_check_oa_speech_start_arguments(v: &OASpeechStartArguments) -> ::std:
 }
 
 fn service_check_oa_speech_start_by_policy_arguments(v: &OASpeechStartByPolicyArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.selection_policy.len();
     if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
     if v.selection_policy.chars().any(char::is_control) { return r.refuse("bad_value"); }
@@ -28595,7 +30257,7 @@ fn service_check_oa_image_cancel_arguments(_v: &OAImageCancelArguments) -> ::std
 }
 
 fn service_check_oa_image_v2_start_with_guarantees_arguments(v: &OAImageV2StartWithGuaranteesArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.guarantees.len();
     if n > 1 { return r.refuse("bad_value"); }
     service_check_image_request_v2(&v.request)?;
@@ -28674,7 +30336,7 @@ fn service_check_oa_operator_ollama_arguments(_v: &OAOperatorOllamaArguments) ->
 }
 
 fn service_check_oa_operator_observe_operator_arguments(v: &OAOperatorObserveOperatorArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.after.len();
     if n > 256 { return r.refuse("bad_value"); }
     if v.after.chars().any(char::is_control) { return r.refuse("bad_value"); }
@@ -28683,7 +30345,7 @@ fn service_check_oa_operator_observe_operator_arguments(v: &OAOperatorObserveOpe
 }
 
 fn service_check_oa_operator_set_ollama_arguments(v: &OAOperatorSetOllamaArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.expected_revision.len();
     if n > 128 { return r.refuse("bad_value"); }
     let n = v.extension_origins.len();
@@ -28696,7 +30358,7 @@ fn service_check_oa_operator_set_ollama_arguments(v: &OAOperatorSetOllamaArgumen
 }
 
 fn service_check_oa_operator_program_budgets_arguments(v: &OAOperatorProgramBudgetsArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.credential.len();
     if n > 64 { return r.refuse("bad_value"); }
     Ok(())
@@ -28708,7 +30370,7 @@ fn service_check_oa_operator_set_program_budget_arguments(v: &OAOperatorSetProgr
 }
 
 fn service_check_oa_selection_operator_v2_read_effective_arguments(v: &OASelectionOperatorV2ReadEffectiveArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.name.len();
     if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
     Ok(())
@@ -28728,14 +30390,14 @@ fn service_check_oa_selection_operator_v2_delete_policy_arguments(_v: &OASelecti
 }
 
 fn service_check_oa_selection_operator_v2_read_account_default_arguments(v: &OASelectionOperatorV2ReadAccountDefaultArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.name.len();
     if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
     Ok(())
 }
 
 fn service_check_oa_selection_operator_v2_put_account_default_arguments(v: &OASelectionOperatorV2PutAccountDefaultArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.expected_revision.len();
     if n > 256 { return r.refuse("bad_value"); }
     service_check_selection_policy_v2(&v.policy)?;
@@ -28743,7 +30405,7 @@ fn service_check_oa_selection_operator_v2_put_account_default_arguments(v: &OASe
 }
 
 fn service_check_oa_selection_operator_v2_delete_account_default_arguments(v: &OASelectionOperatorV2DeleteAccountDefaultArguments) -> ::std::result::Result<(), Refusal> {
-    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     let n = v.expected_revision.len();
     if n > 256 { return r.refuse("bad_value"); }
     let n = v.name.len();
@@ -28774,7 +30436,7 @@ pub enum CallError<E> {
 }
 
 fn service_decode<T>(data: &[u8], decode: fn(&mut Reader) -> ::std::result::Result<T, Refusal>) -> ::std::result::Result<T, Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     let value = decode(&mut r)?;
     r.skip_ws();
@@ -29208,6 +30870,159 @@ impl<T: FrameTransport> ChatV3 for ChatV3Client<T> {
             return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
         }
         let result = service_decode(&reply.payload, decode_oa_chat_v3_cancel_result).map_err(CallError::Refusal)?;
+        Ok(result.value)
+    }
+}
+
+/// The chat service, version 4: reasoning levels max and on, stored message
+/// lists and text parts by digest. Use chat@4; chat@3 serves runtimes before
+/// 0.9.1. Native or paired through the same capability API.
+/// Discovery/select/fallback happens before dispatch; an accepted operation,
+/// possible send or partial stream never authorizes retry or weaker fallback.
+/// New events and types are reachable only through this version; native
+/// chat@1/@2 receiving is unchanged. The receiving native subject or
+/// certificate-mapped remote runtime owns authority; claimed-program is audit
+/// data and never a decision subject.
+pub trait ChatV4 {
+    type Error;
+    /// Read the existing Job-owned epoch/retention record before first send;
+    /// creates no work. Every runtime start issues a never-reused 128-bit
+    /// epoch. Rotation of the bounded key table closes its old epoch before
+    /// dropping evidence. An old or foreign epoch never admits unseen work. No
+    /// durable Job or downstream recovery guarantee is added.
+    fn get_history_window(&self) -> ::std::result::Result<ChatHistoryRead, Self::Error>;
+    /// Admit one request after shape, required support, router selection,
+    /// rights, content, credentials, budget and capacity checks. Same current
+    /// epoch/key/equal canonical body replays admission; another body is
+    /// conflict. Closed/restarted/foreign epochs are unknown and never
+    /// resubmitted automatically. An explicit attempt is eligible only after
+    /// its predecessor failed terminally. The relay derives a T3 key from local
+    /// subject, caller key and caller epoch, retains the remote epoch and never
+    /// resubmits on remote unknown. `accepted` names an operation and grants
+    /// nothing. A valid request whose provider is activating, or whose Rights
+    /// decision is unavailable, is accepted. The request waits inside the
+    /// operation (`activating`, `authorizing`), and nothing runs before the
+    /// final decision.
+    fn start(&self, request: RequestV4) -> ::std::result::Result<ChatAdmission, Self::Error>;
+    /// Observe the attested caller's accepted chat@4 request without selection
+    /// or resubmission. A wait deadline or disconnect ends only this wait.
+    /// Cursor/gap/retention and 10-second unobserved cancellation retain their
+    /// existing operation owner. The remote relay passes progress, reasoning,
+    /// seals, usage and terminal events through unchanged.
+    fn observe(&self, request: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<ChatPage, Self::Error>;
+    /// Explicitly cancel this caller's accepted chat@4 request and propagate
+    /// upstream. An acknowledgement timeout does not prove closure. Never
+    /// invoked implicitly because an Observe wait expired, a cursor has a gap,
+    /// or a page was refused.
+    fn cancel(&self, request: ::std::string::String) -> ::std::result::Result<ChatCancellation, Self::Error>;
+}
+
+pub struct ChatV4Client<T> {
+    transport: T,
+}
+
+impl<T> ChatV4Client<T> {
+    pub fn new(transport: T) -> Self {
+        Self { transport }
+    }
+
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+}
+
+impl<T: FrameTransport> ChatV4 for ChatV4Client<T> {
+    type Error = CallError<T::Error>;
+    fn get_history_window(&self) -> ::std::result::Result<ChatHistoryRead, Self::Error> {
+        let args = OAChatV4GetHistoryWindowArguments {};
+        let arguments = service_encode(&args, service_check_oa_chat_v4_get_history_window_arguments, enc_oa_chat_v4_get_history_window_arguments, decode_oa_chat_v4_get_history_window_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@4".into(), method: "GetHistoryWindow".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.inference/chat@4" || reply.method != "GetHistoryWindow" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_chat_v4_get_history_window_result).map_err(CallError::Refusal)?;
+        if (result.value.outcome.as_str() == "available") != result.value.window.is_some() { return Err(CallError::Service(ServiceError { code: "invalid_result".into(), message: ::std::string::String::new() })); }
+        Ok(result.value)
+    }
+
+    fn start(&self, request: RequestV4) -> ::std::result::Result<ChatAdmission, Self::Error> {
+        let args = OAChatV4StartArguments { request };
+        let arguments = service_encode(&args, service_check_oa_chat_v4_start_arguments, enc_oa_chat_v4_start_arguments, decode_oa_chat_v4_start_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@4".into(), method: "Start".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.inference/chat@4" || reply.method != "Start" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_chat_v4_start_result).map_err(CallError::Refusal)?;
+        Ok(result.value)
+    }
+
+    fn observe(&self, request: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<ChatPage, Self::Error> {
+        let args = OAChatV4ObserveArguments { request, cursor, max_deltas, max_bytes, wait_ms };
+        let arguments = service_encode(&args, service_check_oa_chat_v4_observe_arguments, enc_oa_chat_v4_observe_arguments, decode_oa_chat_v4_observe_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@4".into(), method: "Observe".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.inference/chat@4" || reply.method != "Observe" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_chat_v4_observe_result).map_err(CallError::Refusal)?;
+        Ok(result.value)
+    }
+
+    fn cancel(&self, request: ::std::string::String) -> ::std::result::Result<ChatCancellation, Self::Error> {
+        let args = OAChatV4CancelArguments { request };
+        let arguments = service_encode(&args, service_check_oa_chat_v4_cancel_arguments, enc_oa_chat_v4_cancel_arguments, decode_oa_chat_v4_cancel_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@4".into(), method: "Cancel".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.inference/chat@4" || reply.method != "Cancel" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_chat_v4_cancel_result).map_err(CallError::Refusal)?;
         Ok(result.value)
     }
 }
@@ -30795,7 +32610,7 @@ impl<T: FrameTransport> SelectionOperatorV2 for SelectionOperatorV2Client<T> {
     }
 }
 
-/// A fresh key for the keyed methods of abstraction.inference/chat@3: 32 base64url characters from 24 random bytes.
+/// A fresh key for the keyed methods of abstraction.inference/chat@3, abstraction.inference/chat@4: 32 base64url characters from 24 random bytes.
 /// Keep the key to retry the same request; a new operation needs a new key.
 pub fn new_idempotency_key() -> ::std::io::Result<String> {
     let mut nonce = [0u8; 24];
@@ -30894,7 +32709,7 @@ fn named_encode_part(v: &Part, depth: i32) -> ::std::result::Result<::std::vec::
 }
 
 fn decode_part_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Part, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -30928,7 +32743,7 @@ pub fn encode_part_document(v: &Part) -> ::std::result::Result<::std::vec::Vec<u
 
 pub fn decode_part_document(data: &[u8]) -> ::std::result::Result<Part, Refusal> {
     let (v, n) = decode_part_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -30951,7 +32766,7 @@ fn named_encode_message(v: &Message, depth: i32) -> ::std::result::Result<::std:
 }
 
 fn decode_message_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Message, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -30985,7 +32800,7 @@ pub fn encode_message_document(v: &Message) -> ::std::result::Result<::std::vec:
 
 pub fn decode_message_document(data: &[u8]) -> ::std::result::Result<Message, Refusal> {
     let (v, n) = decode_message_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31008,7 +32823,7 @@ fn named_encode_tool(v: &Tool, depth: i32) -> ::std::result::Result<::std::vec::
 }
 
 fn decode_tool_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Tool, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31042,7 +32857,7 @@ pub fn encode_tool_document(v: &Tool) -> ::std::result::Result<::std::vec::Vec<u
 
 pub fn decode_tool_document(data: &[u8]) -> ::std::result::Result<Tool, Refusal> {
     let (v, n) = decode_tool_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31065,7 +32880,7 @@ fn named_encode_temperature(v: &Temperature, depth: i32) -> ::std::result::Resul
 }
 
 fn decode_temperature_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Temperature, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31099,7 +32914,7 @@ pub fn encode_temperature_document(v: &Temperature) -> ::std::result::Result<::s
 
 pub fn decode_temperature_document(data: &[u8]) -> ::std::result::Result<Temperature, Refusal> {
     let (v, n) = decode_temperature_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31122,7 +32937,7 @@ fn named_encode_options(v: &Options, depth: i32) -> ::std::result::Result<::std:
 }
 
 fn decode_options_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Options, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31156,7 +32971,7 @@ pub fn encode_options_document(v: &Options) -> ::std::result::Result<::std::vec:
 
 pub fn decode_options_document(data: &[u8]) -> ::std::result::Result<Options, Refusal> {
     let (v, n) = decode_options_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31179,7 +32994,7 @@ fn named_encode_request(v: &Request, depth: i32) -> ::std::result::Result<::std:
 }
 
 fn decode_request_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Request, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31213,7 +33028,7 @@ pub fn encode_request_document(v: &Request) -> ::std::result::Result<::std::vec:
 
 pub fn decode_request_document(data: &[u8]) -> ::std::result::Result<Request, Refusal> {
     let (v, n) = decode_request_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31236,7 +33051,7 @@ fn named_encode_target(v: &Target, depth: i32) -> ::std::result::Result<::std::v
 }
 
 fn decode_target_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Target, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31270,7 +33085,7 @@ pub fn encode_target_document(v: &Target) -> ::std::result::Result<::std::vec::V
 
 pub fn decode_target_document(data: &[u8]) -> ::std::result::Result<Target, Refusal> {
     let (v, n) = decode_target_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31293,7 +33108,7 @@ fn named_encode_request_content(v: &RequestContent, depth: i32) -> ::std::result
 }
 
 fn decode_request_content_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(RequestContent, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31327,7 +33142,7 @@ pub fn encode_request_content_document(v: &RequestContent) -> ::std::result::Res
 
 pub fn decode_request_content_document(data: &[u8]) -> ::std::result::Result<RequestContent, Refusal> {
     let (v, n) = decode_request_content_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31350,7 +33165,7 @@ fn named_encode_request_v2(v: &RequestV2, depth: i32) -> ::std::result::Result<:
 }
 
 fn decode_request_v2_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(RequestV2, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31384,7 +33199,7 @@ pub fn encode_request_v2_document(v: &RequestV2) -> ::std::result::Result<::std:
 
 pub fn decode_request_v2_document(data: &[u8]) -> ::std::result::Result<RequestV2, Refusal> {
     let (v, n) = decode_request_v2_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31407,7 +33222,7 @@ fn named_encode_usage(v: &Usage, depth: i32) -> ::std::result::Result<::std::vec
 }
 
 fn decode_usage_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Usage, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31441,7 +33256,7 @@ pub fn encode_usage_document(v: &Usage) -> ::std::result::Result<::std::vec::Vec
 
 pub fn decode_usage_document(data: &[u8]) -> ::std::result::Result<Usage, Refusal> {
     let (v, n) = decode_usage_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31464,7 +33279,7 @@ fn named_encode_cost(v: &Cost, depth: i32) -> ::std::result::Result<::std::vec::
 }
 
 fn decode_cost_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Cost, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31498,7 +33313,7 @@ pub fn encode_cost_document(v: &Cost) -> ::std::result::Result<::std::vec::Vec<u
 
 pub fn decode_cost_document(data: &[u8]) -> ::std::result::Result<Cost, Refusal> {
     let (v, n) = decode_cost_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31521,7 +33336,7 @@ fn named_encode_reply(v: &Reply, depth: i32) -> ::std::result::Result<::std::vec
 }
 
 fn decode_reply_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Reply, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31555,7 +33370,7 @@ pub fn encode_reply_document(v: &Reply) -> ::std::result::Result<::std::vec::Vec
 
 pub fn decode_reply_document(data: &[u8]) -> ::std::result::Result<Reply, Refusal> {
     let (v, n) = decode_reply_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31578,7 +33393,7 @@ fn named_encode_delta(v: &Delta, depth: i32) -> ::std::result::Result<::std::vec
 }
 
 fn decode_delta_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Delta, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31612,7 +33427,7 @@ pub fn encode_delta_document(v: &Delta) -> ::std::result::Result<::std::vec::Vec
 
 pub fn decode_delta_document(data: &[u8]) -> ::std::result::Result<Delta, Refusal> {
     let (v, n) = decode_delta_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31635,7 +33450,7 @@ fn named_encode_admission(v: &Admission, depth: i32) -> ::std::result::Result<::
 }
 
 fn decode_admission_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Admission, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31669,7 +33484,7 @@ pub fn encode_admission_document(v: &Admission) -> ::std::result::Result<::std::
 
 pub fn decode_admission_document(data: &[u8]) -> ::std::result::Result<Admission, Refusal> {
     let (v, n) = decode_admission_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31692,7 +33507,7 @@ fn named_encode_admission_v2(v: &AdmissionV2, depth: i32) -> ::std::result::Resu
 }
 
 fn decode_admission_v2_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(AdmissionV2, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31726,7 +33541,7 @@ pub fn encode_admission_v2_document(v: &AdmissionV2) -> ::std::result::Result<::
 
 pub fn decode_admission_v2_document(data: &[u8]) -> ::std::result::Result<AdmissionV2, Refusal> {
     let (v, n) = decode_admission_v2_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31749,7 +33564,7 @@ fn named_encode_delta_page(v: &DeltaPage, depth: i32) -> ::std::result::Result<:
 }
 
 fn decode_delta_page_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(DeltaPage, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31783,7 +33598,7 @@ pub fn encode_delta_page_document(v: &DeltaPage) -> ::std::result::Result<::std:
 
 pub fn decode_delta_page_document(data: &[u8]) -> ::std::result::Result<DeltaPage, Refusal> {
     let (v, n) = decode_delta_page_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31806,7 +33621,7 @@ fn named_encode_cancellation(v: &Cancellation, depth: i32) -> ::std::result::Res
 }
 
 fn decode_cancellation_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Cancellation, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31840,7 +33655,7 @@ pub fn encode_cancellation_document(v: &Cancellation) -> ::std::result::Result<:
 
 pub fn decode_cancellation_document(data: &[u8]) -> ::std::result::Result<Cancellation, Refusal> {
     let (v, n) = decode_cancellation_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31863,7 +33678,7 @@ fn named_encode_chat_progress(v: &ChatProgress, depth: i32) -> ::std::result::Re
 }
 
 fn decode_chat_progress_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatProgress, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31897,7 +33712,7 @@ pub fn encode_chat_progress_document(v: &ChatProgress) -> ::std::result::Result<
 
 pub fn decode_chat_progress_document(data: &[u8]) -> ::std::result::Result<ChatProgress, Refusal> {
     let (v, n) = decode_chat_progress_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31920,7 +33735,7 @@ fn named_encode_chat_usage(v: &ChatUsage, depth: i32) -> ::std::result::Result<:
 }
 
 fn decode_chat_usage_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatUsage, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -31954,7 +33769,7 @@ pub fn encode_chat_usage_document(v: &ChatUsage) -> ::std::result::Result<::std:
 
 pub fn decode_chat_usage_document(data: &[u8]) -> ::std::result::Result<ChatUsage, Refusal> {
     let (v, n) = decode_chat_usage_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -31977,7 +33792,7 @@ fn named_encode_chat_tool_choice(v: &ChatToolChoice, depth: i32) -> ::std::resul
 }
 
 fn decode_chat_tool_choice_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatToolChoice, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32011,7 +33826,7 @@ pub fn encode_chat_tool_choice_document(v: &ChatToolChoice) -> ::std::result::Re
 
 pub fn decode_chat_tool_choice_document(data: &[u8]) -> ::std::result::Result<ChatToolChoice, Refusal> {
     let (v, n) = decode_chat_tool_choice_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32034,7 +33849,7 @@ fn named_encode_chat_tool(v: &ChatTool, depth: i32) -> ::std::result::Result<::s
 }
 
 fn decode_chat_tool_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatTool, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32068,7 +33883,7 @@ pub fn encode_chat_tool_document(v: &ChatTool) -> ::std::result::Result<::std::v
 
 pub fn decode_chat_tool_document(data: &[u8]) -> ::std::result::Result<ChatTool, Refusal> {
     let (v, n) = decode_chat_tool_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32091,7 +33906,7 @@ fn named_encode_chat_reasoning(v: &ChatReasoning, depth: i32) -> ::std::result::
 }
 
 fn decode_chat_reasoning_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatReasoning, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32125,7 +33940,7 @@ pub fn encode_chat_reasoning_document(v: &ChatReasoning) -> ::std::result::Resul
 
 pub fn decode_chat_reasoning_document(data: &[u8]) -> ::std::result::Result<ChatReasoning, Refusal> {
     let (v, n) = decode_chat_reasoning_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32148,7 +33963,7 @@ fn named_encode_chat_options(v: &ChatOptions, depth: i32) -> ::std::result::Resu
 }
 
 fn decode_chat_options_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatOptions, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32182,7 +33997,121 @@ pub fn encode_chat_options_document(v: &ChatOptions) -> ::std::result::Result<::
 
 pub fn decode_chat_options_document(data: &[u8]) -> ::std::result::Result<ChatOptions, Refusal> {
     let (v, n) = decode_chat_options_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+    r.skip_ws();
+    if r.pos != data.len() {
+        return r.refuse("trailing_bytes");
+    }
+    Ok(v)
+}
+
+fn named_encode_chat_reasoning_v4(v: &ChatReasoningV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let mut out = ::std::vec::Vec::new();
+        enc_chat_reasoning_v4(&mut out, v, depth);
+        out
+    })) {
+        Ok(out) => Ok(out),
+        Err(p) => match p.downcast::<Refusal>() {
+            Ok(e) => Err(*e),
+            Err(p) => ::std::panic::resume_unwind(p),
+        },
+    }
+}
+
+fn decode_chat_reasoning_v4_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatReasoningV4, usize), Refusal> {
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
+    if depth < 0 || limit < 1 {
+        return r.refuse("depth_exceeded");
+    }
+    r.skip_ws();
+    let v = decode_chat_reasoning_v4(&mut r)?;
+    Ok((v, r.pos))
+}
+
+fn check_chat_reasoning_v4(v: &ChatReasoningV4, depth: i32, limit: i32) -> ::std::result::Result<(), Refusal> {
+    if depth < 0 || limit < 1 {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_chat_reasoning_v4(v, depth)?;
+    decode_chat_reasoning_v4_at(&out, depth, limit).map(|_| ())
+}
+
+fn encode_chat_reasoning_v4_at(v: &ChatReasoningV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    if !(0..DEPTH_LIMIT).contains(&depth) {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_chat_reasoning_v4(v, depth)?;
+    decode_chat_reasoning_v4_at(&out, depth, DEPTH_LIMIT)?;
+    Ok(out)
+}
+
+pub fn encode_chat_reasoning_v4_document(v: &ChatReasoningV4) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    let mut out = encode_chat_reasoning_v4_at(v, 0)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+pub fn decode_chat_reasoning_v4_document(data: &[u8]) -> ::std::result::Result<ChatReasoningV4, Refusal> {
+    let (v, n) = decode_chat_reasoning_v4_at(data, 0, DEPTH_LIMIT)?;
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+    r.skip_ws();
+    if r.pos != data.len() {
+        return r.refuse("trailing_bytes");
+    }
+    Ok(v)
+}
+
+fn named_encode_chat_options_v4(v: &ChatOptionsV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let mut out = ::std::vec::Vec::new();
+        enc_chat_options_v4(&mut out, v, depth);
+        out
+    })) {
+        Ok(out) => Ok(out),
+        Err(p) => match p.downcast::<Refusal>() {
+            Ok(e) => Err(*e),
+            Err(p) => ::std::panic::resume_unwind(p),
+        },
+    }
+}
+
+fn decode_chat_options_v4_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatOptionsV4, usize), Refusal> {
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
+    if depth < 0 || limit < 1 {
+        return r.refuse("depth_exceeded");
+    }
+    r.skip_ws();
+    let v = decode_chat_options_v4(&mut r)?;
+    Ok((v, r.pos))
+}
+
+fn check_chat_options_v4(v: &ChatOptionsV4, depth: i32, limit: i32) -> ::std::result::Result<(), Refusal> {
+    if depth < 0 || limit < 1 {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_chat_options_v4(v, depth)?;
+    decode_chat_options_v4_at(&out, depth, limit).map(|_| ())
+}
+
+fn encode_chat_options_v4_at(v: &ChatOptionsV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    if !(0..DEPTH_LIMIT).contains(&depth) {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_chat_options_v4(v, depth)?;
+    decode_chat_options_v4_at(&out, depth, DEPTH_LIMIT)?;
+    Ok(out)
+}
+
+pub fn encode_chat_options_v4_document(v: &ChatOptionsV4) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    let mut out = encode_chat_options_v4_at(v, 0)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+pub fn decode_chat_options_v4_document(data: &[u8]) -> ::std::result::Result<ChatOptionsV4, Refusal> {
+    let (v, n) = decode_chat_options_v4_at(data, 0, DEPTH_LIMIT)?;
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32205,7 +34134,7 @@ fn named_encode_chat_part(v: &ChatPart, depth: i32) -> ::std::result::Result<::s
 }
 
 fn decode_chat_part_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatPart, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32239,7 +34168,7 @@ pub fn encode_chat_part_document(v: &ChatPart) -> ::std::result::Result<::std::v
 
 pub fn decode_chat_part_document(data: &[u8]) -> ::std::result::Result<ChatPart, Refusal> {
     let (v, n) = decode_chat_part_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32262,7 +34191,7 @@ fn named_encode_chat_block_end(v: &ChatBlockEnd, depth: i32) -> ::std::result::R
 }
 
 fn decode_chat_block_end_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatBlockEnd, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32296,7 +34225,7 @@ pub fn encode_chat_block_end_document(v: &ChatBlockEnd) -> ::std::result::Result
 
 pub fn decode_chat_block_end_document(data: &[u8]) -> ::std::result::Result<ChatBlockEnd, Refusal> {
     let (v, n) = decode_chat_block_end_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32319,7 +34248,7 @@ fn named_encode_reasoning_seal(v: &ReasoningSeal, depth: i32) -> ::std::result::
 }
 
 fn decode_reasoning_seal_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ReasoningSeal, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32353,7 +34282,7 @@ pub fn encode_reasoning_seal_document(v: &ReasoningSeal) -> ::std::result::Resul
 
 pub fn decode_reasoning_seal_document(data: &[u8]) -> ::std::result::Result<ReasoningSeal, Refusal> {
     let (v, n) = decode_reasoning_seal_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32376,7 +34305,7 @@ fn named_encode_served_by(v: &ServedBy, depth: i32) -> ::std::result::Result<::s
 }
 
 fn decode_served_by_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ServedBy, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32410,7 +34339,7 @@ pub fn encode_served_by_document(v: &ServedBy) -> ::std::result::Result<::std::v
 
 pub fn decode_served_by_document(data: &[u8]) -> ::std::result::Result<ServedBy, Refusal> {
     let (v, n) = decode_served_by_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32433,7 +34362,7 @@ fn named_encode_chat_input_part(v: &ChatInputPart, depth: i32) -> ::std::result:
 }
 
 fn decode_chat_input_part_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatInputPart, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32467,7 +34396,7 @@ pub fn encode_chat_input_part_document(v: &ChatInputPart) -> ::std::result::Resu
 
 pub fn decode_chat_input_part_document(data: &[u8]) -> ::std::result::Result<ChatInputPart, Refusal> {
     let (v, n) = decode_chat_input_part_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32490,7 +34419,7 @@ fn named_encode_chat_replay(v: &ChatReplay, depth: i32) -> ::std::result::Result
 }
 
 fn decode_chat_replay_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatReplay, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32524,7 +34453,7 @@ pub fn encode_chat_replay_document(v: &ChatReplay) -> ::std::result::Result<::st
 
 pub fn decode_chat_replay_document(data: &[u8]) -> ::std::result::Result<ChatReplay, Refusal> {
     let (v, n) = decode_chat_replay_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32547,7 +34476,7 @@ fn named_encode_chat_message(v: &ChatMessage, depth: i32) -> ::std::result::Resu
 }
 
 fn decode_chat_message_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatMessage, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32581,7 +34510,7 @@ pub fn encode_chat_message_document(v: &ChatMessage) -> ::std::result::Result<::
 
 pub fn decode_chat_message_document(data: &[u8]) -> ::std::result::Result<ChatMessage, Refusal> {
     let (v, n) = decode_chat_message_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32604,7 +34533,7 @@ fn named_encode_chat_target(v: &ChatTarget, depth: i32) -> ::std::result::Result
 }
 
 fn decode_chat_target_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatTarget, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32638,7 +34567,7 @@ pub fn encode_chat_target_document(v: &ChatTarget) -> ::std::result::Result<::st
 
 pub fn decode_chat_target_document(data: &[u8]) -> ::std::result::Result<ChatTarget, Refusal> {
     let (v, n) = decode_chat_target_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32661,7 +34590,7 @@ fn named_encode_chat_content(v: &ChatContent, depth: i32) -> ::std::result::Resu
 }
 
 fn decode_chat_content_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatContent, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32695,7 +34624,7 @@ pub fn encode_chat_content_document(v: &ChatContent) -> ::std::result::Result<::
 
 pub fn decode_chat_content_document(data: &[u8]) -> ::std::result::Result<ChatContent, Refusal> {
     let (v, n) = decode_chat_content_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32718,7 +34647,7 @@ fn named_encode_request_v3(v: &RequestV3, depth: i32) -> ::std::result::Result<:
 }
 
 fn decode_request_v3_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(RequestV3, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32752,7 +34681,121 @@ pub fn encode_request_v3_document(v: &RequestV3) -> ::std::result::Result<::std:
 
 pub fn decode_request_v3_document(data: &[u8]) -> ::std::result::Result<RequestV3, Refusal> {
     let (v, n) = decode_request_v3_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+    r.skip_ws();
+    if r.pos != data.len() {
+        return r.refuse("trailing_bytes");
+    }
+    Ok(v)
+}
+
+fn named_encode_chat_content_v4(v: &ChatContentV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let mut out = ::std::vec::Vec::new();
+        enc_chat_content_v4(&mut out, v, depth);
+        out
+    })) {
+        Ok(out) => Ok(out),
+        Err(p) => match p.downcast::<Refusal>() {
+            Ok(e) => Err(*e),
+            Err(p) => ::std::panic::resume_unwind(p),
+        },
+    }
+}
+
+fn decode_chat_content_v4_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatContentV4, usize), Refusal> {
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
+    if depth < 0 || limit < 1 {
+        return r.refuse("depth_exceeded");
+    }
+    r.skip_ws();
+    let v = decode_chat_content_v4(&mut r)?;
+    Ok((v, r.pos))
+}
+
+fn check_chat_content_v4(v: &ChatContentV4, depth: i32, limit: i32) -> ::std::result::Result<(), Refusal> {
+    if depth < 0 || limit < 1 {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_chat_content_v4(v, depth)?;
+    decode_chat_content_v4_at(&out, depth, limit).map(|_| ())
+}
+
+fn encode_chat_content_v4_at(v: &ChatContentV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    if !(0..DEPTH_LIMIT).contains(&depth) {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_chat_content_v4(v, depth)?;
+    decode_chat_content_v4_at(&out, depth, DEPTH_LIMIT)?;
+    Ok(out)
+}
+
+pub fn encode_chat_content_v4_document(v: &ChatContentV4) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    let mut out = encode_chat_content_v4_at(v, 0)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+pub fn decode_chat_content_v4_document(data: &[u8]) -> ::std::result::Result<ChatContentV4, Refusal> {
+    let (v, n) = decode_chat_content_v4_at(data, 0, DEPTH_LIMIT)?;
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
+    r.skip_ws();
+    if r.pos != data.len() {
+        return r.refuse("trailing_bytes");
+    }
+    Ok(v)
+}
+
+fn named_encode_request_v4(v: &RequestV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let mut out = ::std::vec::Vec::new();
+        enc_request_v4(&mut out, v, depth);
+        out
+    })) {
+        Ok(out) => Ok(out),
+        Err(p) => match p.downcast::<Refusal>() {
+            Ok(e) => Err(*e),
+            Err(p) => ::std::panic::resume_unwind(p),
+        },
+    }
+}
+
+fn decode_request_v4_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(RequestV4, usize), Refusal> {
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
+    if depth < 0 || limit < 1 {
+        return r.refuse("depth_exceeded");
+    }
+    r.skip_ws();
+    let v = decode_request_v4(&mut r)?;
+    Ok((v, r.pos))
+}
+
+fn check_request_v4(v: &RequestV4, depth: i32, limit: i32) -> ::std::result::Result<(), Refusal> {
+    if depth < 0 || limit < 1 {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_request_v4(v, depth)?;
+    decode_request_v4_at(&out, depth, limit).map(|_| ())
+}
+
+fn encode_request_v4_at(v: &RequestV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    if !(0..DEPTH_LIMIT).contains(&depth) {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_request_v4(v, depth)?;
+    decode_request_v4_at(&out, depth, DEPTH_LIMIT)?;
+    Ok(out)
+}
+
+pub fn encode_request_v4_document(v: &RequestV4) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    let mut out = encode_request_v4_at(v, 0)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+pub fn decode_request_v4_document(data: &[u8]) -> ::std::result::Result<RequestV4, Refusal> {
+    let (v, n) = decode_request_v4_at(data, 0, DEPTH_LIMIT)?;
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32775,7 +34818,7 @@ fn named_encode_chat_timing(v: &ChatTiming, depth: i32) -> ::std::result::Result
 }
 
 fn decode_chat_timing_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatTiming, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32809,7 +34852,7 @@ pub fn encode_chat_timing_document(v: &ChatTiming) -> ::std::result::Result<::st
 
 pub fn decode_chat_timing_document(data: &[u8]) -> ::std::result::Result<ChatTiming, Refusal> {
     let (v, n) = decode_chat_timing_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32832,7 +34875,7 @@ fn named_encode_chat_reasoning_applied(v: &ChatReasoningApplied, depth: i32) -> 
 }
 
 fn decode_chat_reasoning_applied_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatReasoningApplied, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32866,7 +34909,7 @@ pub fn encode_chat_reasoning_applied_document(v: &ChatReasoningApplied) -> ::std
 
 pub fn decode_chat_reasoning_applied_document(data: &[u8]) -> ::std::result::Result<ChatReasoningApplied, Refusal> {
     let (v, n) = decode_chat_reasoning_applied_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32889,7 +34932,7 @@ fn named_encode_chat_result(v: &ChatResult, depth: i32) -> ::std::result::Result
 }
 
 fn decode_chat_result_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatResult, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32923,7 +34966,7 @@ pub fn encode_chat_result_document(v: &ChatResult) -> ::std::result::Result<::st
 
 pub fn decode_chat_result_document(data: &[u8]) -> ::std::result::Result<ChatResult, Refusal> {
     let (v, n) = decode_chat_result_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -32946,7 +34989,7 @@ fn named_encode_chat_event(v: &ChatEvent, depth: i32) -> ::std::result::Result<:
 }
 
 fn decode_chat_event_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatEvent, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -32980,7 +35023,7 @@ pub fn encode_chat_event_document(v: &ChatEvent) -> ::std::result::Result<::std:
 
 pub fn decode_chat_event_document(data: &[u8]) -> ::std::result::Result<ChatEvent, Refusal> {
     let (v, n) = decode_chat_event_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33003,7 +35046,7 @@ fn named_encode_chat_admission(v: &ChatAdmission, depth: i32) -> ::std::result::
 }
 
 fn decode_chat_admission_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatAdmission, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33037,7 +35080,7 @@ pub fn encode_chat_admission_document(v: &ChatAdmission) -> ::std::result::Resul
 
 pub fn decode_chat_admission_document(data: &[u8]) -> ::std::result::Result<ChatAdmission, Refusal> {
     let (v, n) = decode_chat_admission_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33060,7 +35103,7 @@ fn named_encode_chat_page(v: &ChatPage, depth: i32) -> ::std::result::Result<::s
 }
 
 fn decode_chat_page_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatPage, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33094,7 +35137,7 @@ pub fn encode_chat_page_document(v: &ChatPage) -> ::std::result::Result<::std::v
 
 pub fn decode_chat_page_document(data: &[u8]) -> ::std::result::Result<ChatPage, Refusal> {
     let (v, n) = decode_chat_page_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33117,7 +35160,7 @@ fn named_encode_chat_cancellation(v: &ChatCancellation, depth: i32) -> ::std::re
 }
 
 fn decode_chat_cancellation_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatCancellation, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33151,7 +35194,7 @@ pub fn encode_chat_cancellation_document(v: &ChatCancellation) -> ::std::result:
 
 pub fn decode_chat_cancellation_document(data: &[u8]) -> ::std::result::Result<ChatCancellation, Refusal> {
     let (v, n) = decode_chat_cancellation_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33174,7 +35217,7 @@ fn named_encode_chat_history_read(v: &ChatHistoryRead, depth: i32) -> ::std::res
 }
 
 fn decode_chat_history_read_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ChatHistoryRead, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33208,7 +35251,7 @@ pub fn encode_chat_history_read_document(v: &ChatHistoryRead) -> ::std::result::
 
 pub fn decode_chat_history_read_document(data: &[u8]) -> ::std::result::Result<ChatHistoryRead, Refusal> {
     let (v, n) = decode_chat_history_read_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33231,7 +35274,7 @@ fn named_encode_preload_reply(v: &PreloadReply, depth: i32) -> ::std::result::Re
 }
 
 fn decode_preload_reply_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(PreloadReply, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33265,7 +35308,7 @@ pub fn encode_preload_reply_document(v: &PreloadReply) -> ::std::result::Result<
 
 pub fn decode_preload_reply_document(data: &[u8]) -> ::std::result::Result<PreloadReply, Refusal> {
     let (v, n) = decode_preload_reply_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33288,7 +35331,7 @@ fn named_encode_embed_request(v: &EmbedRequest, depth: i32) -> ::std::result::Re
 }
 
 fn decode_embed_request_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(EmbedRequest, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33322,7 +35365,7 @@ pub fn encode_embed_request_document(v: &EmbedRequest) -> ::std::result::Result<
 
 pub fn decode_embed_request_document(data: &[u8]) -> ::std::result::Result<EmbedRequest, Refusal> {
     let (v, n) = decode_embed_request_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33345,7 +35388,7 @@ fn named_encode_embeddings(v: &Embeddings, depth: i32) -> ::std::result::Result<
 }
 
 fn decode_embeddings_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Embeddings, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33379,7 +35422,7 @@ pub fn encode_embeddings_document(v: &Embeddings) -> ::std::result::Result<::std
 
 pub fn decode_embeddings_document(data: &[u8]) -> ::std::result::Result<Embeddings, Refusal> {
     let (v, n) = decode_embeddings_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33402,7 +35445,7 @@ fn named_encode_transcription_request(v: &TranscriptionRequest, depth: i32) -> :
 }
 
 fn decode_transcription_request_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(TranscriptionRequest, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33436,7 +35479,7 @@ pub fn encode_transcription_request_document(v: &TranscriptionRequest) -> ::std:
 
 pub fn decode_transcription_request_document(data: &[u8]) -> ::std::result::Result<TranscriptionRequest, Refusal> {
     let (v, n) = decode_transcription_request_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33459,7 +35502,7 @@ fn named_encode_transcript_segment(v: &TranscriptSegment, depth: i32) -> ::std::
 }
 
 fn decode_transcript_segment_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(TranscriptSegment, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33493,7 +35536,7 @@ pub fn encode_transcript_segment_document(v: &TranscriptSegment) -> ::std::resul
 
 pub fn decode_transcript_segment_document(data: &[u8]) -> ::std::result::Result<TranscriptSegment, Refusal> {
     let (v, n) = decode_transcript_segment_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33516,7 +35559,7 @@ fn named_encode_transcription_reply(v: &TranscriptionReply, depth: i32) -> ::std
 }
 
 fn decode_transcription_reply_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(TranscriptionReply, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33550,7 +35593,7 @@ pub fn encode_transcription_reply_document(v: &TranscriptionReply) -> ::std::res
 
 pub fn decode_transcription_reply_document(data: &[u8]) -> ::std::result::Result<TranscriptionReply, Refusal> {
     let (v, n) = decode_transcription_reply_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33573,7 +35616,7 @@ fn named_encode_speech_request(v: &SpeechRequest, depth: i32) -> ::std::result::
 }
 
 fn decode_speech_request_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(SpeechRequest, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33607,7 +35650,7 @@ pub fn encode_speech_request_document(v: &SpeechRequest) -> ::std::result::Resul
 
 pub fn decode_speech_request_document(data: &[u8]) -> ::std::result::Result<SpeechRequest, Refusal> {
     let (v, n) = decode_speech_request_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33630,7 +35673,7 @@ fn named_encode_audio_chunk(v: &AudioChunk, depth: i32) -> ::std::result::Result
 }
 
 fn decode_audio_chunk_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(AudioChunk, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33664,7 +35707,7 @@ pub fn encode_audio_chunk_document(v: &AudioChunk) -> ::std::result::Result<::st
 
 pub fn decode_audio_chunk_document(data: &[u8]) -> ::std::result::Result<AudioChunk, Refusal> {
     let (v, n) = decode_audio_chunk_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33687,7 +35730,7 @@ fn named_encode_delivery(v: &Delivery, depth: i32) -> ::std::result::Result<::st
 }
 
 fn decode_delivery_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Delivery, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33721,7 +35764,7 @@ pub fn encode_delivery_document(v: &Delivery) -> ::std::result::Result<::std::ve
 
 pub fn decode_delivery_document(data: &[u8]) -> ::std::result::Result<Delivery, Refusal> {
     let (v, n) = decode_delivery_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33744,7 +35787,7 @@ fn named_encode_speech_reply(v: &SpeechReply, depth: i32) -> ::std::result::Resu
 }
 
 fn decode_speech_reply_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(SpeechReply, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33778,7 +35821,7 @@ pub fn encode_speech_reply_document(v: &SpeechReply) -> ::std::result::Result<::
 
 pub fn decode_speech_reply_document(data: &[u8]) -> ::std::result::Result<SpeechReply, Refusal> {
     let (v, n) = decode_speech_reply_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33801,7 +35844,7 @@ fn named_encode_live_request(v: &LiveRequest, depth: i32) -> ::std::result::Resu
 }
 
 fn decode_live_request_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(LiveRequest, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33835,7 +35878,7 @@ pub fn encode_live_request_document(v: &LiveRequest) -> ::std::result::Result<::
 
 pub fn decode_live_request_document(data: &[u8]) -> ::std::result::Result<LiveRequest, Refusal> {
     let (v, n) = decode_live_request_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33858,7 +35901,7 @@ fn named_encode_live_input_result(v: &LiveInputResult, depth: i32) -> ::std::res
 }
 
 fn decode_live_input_result_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(LiveInputResult, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33892,7 +35935,7 @@ pub fn encode_live_input_result_document(v: &LiveInputResult) -> ::std::result::
 
 pub fn decode_live_input_result_document(data: &[u8]) -> ::std::result::Result<LiveInputResult, Refusal> {
     let (v, n) = decode_live_input_result_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33915,7 +35958,7 @@ fn named_encode_live_transcript(v: &LiveTranscript, depth: i32) -> ::std::result
 }
 
 fn decode_live_transcript_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(LiveTranscript, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -33949,7 +35992,7 @@ pub fn encode_live_transcript_document(v: &LiveTranscript) -> ::std::result::Res
 
 pub fn decode_live_transcript_document(data: &[u8]) -> ::std::result::Result<LiveTranscript, Refusal> {
     let (v, n) = decode_live_transcript_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -33972,7 +36015,7 @@ fn named_encode_live_reply(v: &LiveReply, depth: i32) -> ::std::result::Result<:
 }
 
 fn decode_live_reply_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(LiveReply, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34006,7 +36049,7 @@ pub fn encode_live_reply_document(v: &LiveReply) -> ::std::result::Result<::std:
 
 pub fn decode_live_reply_document(data: &[u8]) -> ::std::result::Result<LiveReply, Refusal> {
     let (v, n) = decode_live_reply_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34029,7 +36072,7 @@ fn named_encode_image_request(v: &ImageRequest, depth: i32) -> ::std::result::Re
 }
 
 fn decode_image_request_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ImageRequest, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34063,7 +36106,7 @@ pub fn encode_image_request_document(v: &ImageRequest) -> ::std::result::Result<
 
 pub fn decode_image_request_document(data: &[u8]) -> ::std::result::Result<ImageRequest, Refusal> {
     let (v, n) = decode_image_request_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34086,7 +36129,7 @@ fn named_encode_image_request_content(v: &ImageRequestContent, depth: i32) -> ::
 }
 
 fn decode_image_request_content_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ImageRequestContent, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34120,7 +36163,7 @@ pub fn encode_image_request_content_document(v: &ImageRequestContent) -> ::std::
 
 pub fn decode_image_request_content_document(data: &[u8]) -> ::std::result::Result<ImageRequestContent, Refusal> {
     let (v, n) = decode_image_request_content_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34143,7 +36186,7 @@ fn named_encode_image_request_v2(v: &ImageRequestV2, depth: i32) -> ::std::resul
 }
 
 fn decode_image_request_v2_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ImageRequestV2, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34177,7 +36220,7 @@ pub fn encode_image_request_v2_document(v: &ImageRequestV2) -> ::std::result::Re
 
 pub fn decode_image_request_v2_document(data: &[u8]) -> ::std::result::Result<ImageRequestV2, Refusal> {
     let (v, n) = decode_image_request_v2_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34200,7 +36243,7 @@ fn named_encode_image_progress(v: &ImageProgress, depth: i32) -> ::std::result::
 }
 
 fn decode_image_progress_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ImageProgress, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34234,7 +36277,7 @@ pub fn encode_image_progress_document(v: &ImageProgress) -> ::std::result::Resul
 
 pub fn decode_image_progress_document(data: &[u8]) -> ::std::result::Result<ImageProgress, Refusal> {
     let (v, n) = decode_image_progress_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34257,7 +36300,7 @@ fn named_encode_image_result(v: &ImageResult, depth: i32) -> ::std::result::Resu
 }
 
 fn decode_image_result_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ImageResult, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34291,7 +36334,7 @@ pub fn encode_image_result_document(v: &ImageResult) -> ::std::result::Result<::
 
 pub fn decode_image_result_document(data: &[u8]) -> ::std::result::Result<ImageResult, Refusal> {
     let (v, n) = decode_image_result_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34314,7 +36357,7 @@ fn named_encode_image_reply(v: &ImageReply, depth: i32) -> ::std::result::Result
 }
 
 fn decode_image_reply_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ImageReply, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34348,7 +36391,7 @@ pub fn encode_image_reply_document(v: &ImageReply) -> ::std::result::Result<::st
 
 pub fn decode_image_reply_document(data: &[u8]) -> ::std::result::Result<ImageReply, Refusal> {
     let (v, n) = decode_image_reply_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34371,7 +36414,7 @@ fn named_encode_video_request(v: &VideoRequest, depth: i32) -> ::std::result::Re
 }
 
 fn decode_video_request_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(VideoRequest, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34405,7 +36448,7 @@ pub fn encode_video_request_document(v: &VideoRequest) -> ::std::result::Result<
 
 pub fn decode_video_request_document(data: &[u8]) -> ::std::result::Result<VideoRequest, Refusal> {
     let (v, n) = decode_video_request_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34428,7 +36471,7 @@ fn named_encode_video_admission(v: &VideoAdmission, depth: i32) -> ::std::result
 }
 
 fn decode_video_admission_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(VideoAdmission, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34462,7 +36505,7 @@ pub fn encode_video_admission_document(v: &VideoAdmission) -> ::std::result::Res
 
 pub fn decode_video_admission_document(data: &[u8]) -> ::std::result::Result<VideoAdmission, Refusal> {
     let (v, n) = decode_video_admission_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34485,7 +36528,7 @@ fn named_encode_video_observation(v: &VideoObservation, depth: i32) -> ::std::re
 }
 
 fn decode_video_observation_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(VideoObservation, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34519,7 +36562,7 @@ pub fn encode_video_observation_document(v: &VideoObservation) -> ::std::result:
 
 pub fn decode_video_observation_document(data: &[u8]) -> ::std::result::Result<VideoObservation, Refusal> {
     let (v, n) = decode_video_observation_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34542,7 +36585,7 @@ fn named_encode_ceiling_limit(v: &CeilingLimit, depth: i32) -> ::std::result::Re
 }
 
 fn decode_ceiling_limit_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(CeilingLimit, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34576,7 +36619,7 @@ pub fn encode_ceiling_limit_document(v: &CeilingLimit) -> ::std::result::Result<
 
 pub fn decode_ceiling_limit_document(data: &[u8]) -> ::std::result::Result<CeilingLimit, Refusal> {
     let (v, n) = decode_ceiling_limit_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34599,7 +36642,7 @@ fn named_encode_host_entry(v: &HostEntry, depth: i32) -> ::std::result::Result<:
 }
 
 fn decode_host_entry_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(HostEntry, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34633,7 +36676,7 @@ pub fn encode_host_entry_document(v: &HostEntry) -> ::std::result::Result<::std:
 
 pub fn decode_host_entry_document(data: &[u8]) -> ::std::result::Result<HostEntry, Refusal> {
     let (v, n) = decode_host_entry_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34656,7 +36699,7 @@ fn named_encode_spend(v: &Spend, depth: i32) -> ::std::result::Result<::std::vec
 }
 
 fn decode_spend_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(Spend, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34690,7 +36733,7 @@ pub fn encode_spend_document(v: &Spend) -> ::std::result::Result<::std::vec::Vec
 
 pub fn decode_spend_document(data: &[u8]) -> ::std::result::Result<Spend, Refusal> {
     let (v, n) = decode_spend_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34713,7 +36756,7 @@ fn named_encode_host_state(v: &HostState, depth: i32) -> ::std::result::Result<:
 }
 
 fn decode_host_state_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(HostState, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34747,7 +36790,7 @@ pub fn encode_host_state_document(v: &HostState) -> ::std::result::Result<::std:
 
 pub fn decode_host_state_document(data: &[u8]) -> ::std::result::Result<HostState, Refusal> {
     let (v, n) = decode_host_state_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34770,7 +36813,7 @@ fn named_encode_host_list(v: &HostList, depth: i32) -> ::std::result::Result<::s
 }
 
 fn decode_host_list_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(HostList, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34804,7 +36847,7 @@ pub fn encode_host_list_document(v: &HostList) -> ::std::result::Result<::std::v
 
 pub fn decode_host_list_document(data: &[u8]) -> ::std::result::Result<HostList, Refusal> {
     let (v, n) = decode_host_list_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34827,7 +36870,7 @@ fn named_encode_host_change(v: &HostChange, depth: i32) -> ::std::result::Result
 }
 
 fn decode_host_change_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(HostChange, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34861,7 +36904,7 @@ pub fn encode_host_change_document(v: &HostChange) -> ::std::result::Result<::st
 
 pub fn decode_host_change_document(data: &[u8]) -> ::std::result::Result<HostChange, Refusal> {
     let (v, n) = decode_host_change_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34884,7 +36927,7 @@ fn named_encode_local_key(v: &LocalKey, depth: i32) -> ::std::result::Result<::s
 }
 
 fn decode_local_key_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(LocalKey, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34918,7 +36961,7 @@ pub fn encode_local_key_document(v: &LocalKey) -> ::std::result::Result<::std::v
 
 pub fn decode_local_key_document(data: &[u8]) -> ::std::result::Result<LocalKey, Refusal> {
     let (v, n) = decode_local_key_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34941,7 +36984,7 @@ fn named_encode_key_list(v: &KeyList, depth: i32) -> ::std::result::Result<::std
 }
 
 fn decode_key_list_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(KeyList, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -34975,7 +37018,7 @@ pub fn encode_key_list_document(v: &KeyList) -> ::std::result::Result<::std::vec
 
 pub fn decode_key_list_document(data: &[u8]) -> ::std::result::Result<KeyList, Refusal> {
     let (v, n) = decode_key_list_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -34998,7 +37041,7 @@ fn named_encode_key_issued(v: &KeyIssued, depth: i32) -> ::std::result::Result<:
 }
 
 fn decode_key_issued_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(KeyIssued, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35032,7 +37075,7 @@ pub fn encode_key_issued_document(v: &KeyIssued) -> ::std::result::Result<::std:
 
 pub fn decode_key_issued_document(data: &[u8]) -> ::std::result::Result<KeyIssued, Refusal> {
     let (v, n) = decode_key_issued_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35055,7 +37098,7 @@ fn named_encode_key_revoked(v: &KeyRevoked, depth: i32) -> ::std::result::Result
 }
 
 fn decode_key_revoked_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(KeyRevoked, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35089,7 +37132,7 @@ pub fn encode_key_revoked_document(v: &KeyRevoked) -> ::std::result::Result<::st
 
 pub fn decode_key_revoked_document(data: &[u8]) -> ::std::result::Result<KeyRevoked, Refusal> {
     let (v, n) = decode_key_revoked_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35112,7 +37155,7 @@ fn named_encode_audit_entry(v: &AuditEntry, depth: i32) -> ::std::result::Result
 }
 
 fn decode_audit_entry_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(AuditEntry, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35146,7 +37189,7 @@ pub fn encode_audit_entry_document(v: &AuditEntry) -> ::std::result::Result<::st
 
 pub fn decode_audit_entry_document(data: &[u8]) -> ::std::result::Result<AuditEntry, Refusal> {
     let (v, n) = decode_audit_entry_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35169,7 +37212,7 @@ fn named_encode_audit_page(v: &AuditPage, depth: i32) -> ::std::result::Result<:
 }
 
 fn decode_audit_page_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(AuditPage, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35203,7 +37246,7 @@ pub fn encode_audit_page_document(v: &AuditPage) -> ::std::result::Result<::std:
 
 pub fn decode_audit_page_document(data: &[u8]) -> ::std::result::Result<AuditPage, Refusal> {
     let (v, n) = decode_audit_page_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35226,7 +37269,7 @@ fn named_encode_request_entry(v: &RequestEntry, depth: i32) -> ::std::result::Re
 }
 
 fn decode_request_entry_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(RequestEntry, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35260,7 +37303,7 @@ pub fn encode_request_entry_document(v: &RequestEntry) -> ::std::result::Result<
 
 pub fn decode_request_entry_document(data: &[u8]) -> ::std::result::Result<RequestEntry, Refusal> {
     let (v, n) = decode_request_entry_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35283,7 +37326,7 @@ fn named_encode_request_page(v: &RequestPage, depth: i32) -> ::std::result::Resu
 }
 
 fn decode_request_page_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(RequestPage, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35317,7 +37360,7 @@ pub fn encode_request_page_document(v: &RequestPage) -> ::std::result::Result<::
 
 pub fn decode_request_page_document(data: &[u8]) -> ::std::result::Result<RequestPage, Refusal> {
     let (v, n) = decode_request_page_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35340,7 +37383,7 @@ fn named_encode_gateway_state(v: &GatewayState, depth: i32) -> ::std::result::Re
 }
 
 fn decode_gateway_state_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(GatewayState, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35374,7 +37417,7 @@ pub fn encode_gateway_state_document(v: &GatewayState) -> ::std::result::Result<
 
 pub fn decode_gateway_state_document(data: &[u8]) -> ::std::result::Result<GatewayState, Refusal> {
     let (v, n) = decode_gateway_state_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35397,7 +37440,7 @@ fn named_encode_gateway_change(v: &GatewayChange, depth: i32) -> ::std::result::
 }
 
 fn decode_gateway_change_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(GatewayChange, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35431,7 +37474,7 @@ pub fn encode_gateway_change_document(v: &GatewayChange) -> ::std::result::Resul
 
 pub fn decode_gateway_change_document(data: &[u8]) -> ::std::result::Result<GatewayChange, Refusal> {
     let (v, n) = decode_gateway_change_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35454,7 +37497,7 @@ fn named_encode_ollama_state(v: &OllamaState, depth: i32) -> ::std::result::Resu
 }
 
 fn decode_ollama_state_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(OllamaState, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35488,7 +37531,7 @@ pub fn encode_ollama_state_document(v: &OllamaState) -> ::std::result::Result<::
 
 pub fn decode_ollama_state_document(data: &[u8]) -> ::std::result::Result<OllamaState, Refusal> {
     let (v, n) = decode_ollama_state_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35511,7 +37554,7 @@ fn named_encode_ollama_change(v: &OllamaChange, depth: i32) -> ::std::result::Re
 }
 
 fn decode_ollama_change_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(OllamaChange, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35545,7 +37588,7 @@ pub fn encode_ollama_change_document(v: &OllamaChange) -> ::std::result::Result<
 
 pub fn decode_ollama_change_document(data: &[u8]) -> ::std::result::Result<OllamaChange, Refusal> {
     let (v, n) = decode_ollama_change_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35568,7 +37611,7 @@ fn named_encode_program_budget(v: &ProgramBudget, depth: i32) -> ::std::result::
 }
 
 fn decode_program_budget_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ProgramBudget, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35602,7 +37645,7 @@ pub fn encode_program_budget_document(v: &ProgramBudget) -> ::std::result::Resul
 
 pub fn decode_program_budget_document(data: &[u8]) -> ::std::result::Result<ProgramBudget, Refusal> {
     let (v, n) = decode_program_budget_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35625,7 +37668,7 @@ fn named_encode_program_budget_entry(v: &ProgramBudgetEntry, depth: i32) -> ::st
 }
 
 fn decode_program_budget_entry_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ProgramBudgetEntry, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35659,7 +37702,7 @@ pub fn encode_program_budget_entry_document(v: &ProgramBudgetEntry) -> ::std::re
 
 pub fn decode_program_budget_entry_document(data: &[u8]) -> ::std::result::Result<ProgramBudgetEntry, Refusal> {
     let (v, n) = decode_program_budget_entry_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35682,7 +37725,7 @@ fn named_encode_program_budget_page(v: &ProgramBudgetPage, depth: i32) -> ::std:
 }
 
 fn decode_program_budget_page_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ProgramBudgetPage, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35716,7 +37759,7 @@ pub fn encode_program_budget_page_document(v: &ProgramBudgetPage) -> ::std::resu
 
 pub fn decode_program_budget_page_document(data: &[u8]) -> ::std::result::Result<ProgramBudgetPage, Refusal> {
     let (v, n) = decode_program_budget_page_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35739,7 +37782,7 @@ fn named_encode_program_budget_result(v: &ProgramBudgetResult, depth: i32) -> ::
 }
 
 fn decode_program_budget_result_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ProgramBudgetResult, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35773,7 +37816,7 @@ pub fn encode_program_budget_result_document(v: &ProgramBudgetResult) -> ::std::
 
 pub fn decode_program_budget_result_document(data: &[u8]) -> ::std::result::Result<ProgramBudgetResult, Refusal> {
     let (v, n) = decode_program_budget_result_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35796,7 +37839,7 @@ fn named_encode_program_budget_change(v: &ProgramBudgetChange, depth: i32) -> ::
 }
 
 fn decode_program_budget_change_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(ProgramBudgetChange, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35830,7 +37873,7 @@ pub fn encode_program_budget_change_document(v: &ProgramBudgetChange) -> ::std::
 
 pub fn decode_program_budget_change_document(data: &[u8]) -> ::std::result::Result<ProgramBudgetChange, Refusal> {
     let (v, n) = decode_program_budget_change_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35853,7 +37896,7 @@ fn named_encode_operator_observation(v: &OperatorObservation, depth: i32) -> ::s
 }
 
 fn decode_operator_observation_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(OperatorObservation, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35887,7 +37930,7 @@ pub fn encode_operator_observation_document(v: &OperatorObservation) -> ::std::r
 
 pub fn decode_operator_observation_document(data: &[u8]) -> ::std::result::Result<OperatorObservation, Refusal> {
     let (v, n) = decode_operator_observation_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35910,7 +37953,7 @@ fn named_encode_selection_change(v: &SelectionChange, depth: i32) -> ::std::resu
 }
 
 fn decode_selection_change_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(SelectionChange, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -35944,7 +37987,7 @@ pub fn encode_selection_change_document(v: &SelectionChange) -> ::std::result::R
 
 pub fn decode_selection_change_document(data: &[u8]) -> ::std::result::Result<SelectionChange, Refusal> {
     let (v, n) = decode_selection_change_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -35967,7 +38010,7 @@ fn named_encode_selection_candidate_v2(v: &SelectionCandidateV2, depth: i32) -> 
 }
 
 fn decode_selection_candidate_v2_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(SelectionCandidateV2, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -36001,7 +38044,7 @@ pub fn encode_selection_candidate_v2_document(v: &SelectionCandidateV2) -> ::std
 
 pub fn decode_selection_candidate_v2_document(data: &[u8]) -> ::std::result::Result<SelectionCandidateV2, Refusal> {
     let (v, n) = decode_selection_candidate_v2_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -36024,7 +38067,7 @@ fn named_encode_selection_policy_v2(v: &SelectionPolicyV2, depth: i32) -> ::std:
 }
 
 fn decode_selection_policy_v2_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(SelectionPolicyV2, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -36058,7 +38101,7 @@ pub fn encode_selection_policy_v2_document(v: &SelectionPolicyV2) -> ::std::resu
 
 pub fn decode_selection_policy_v2_document(data: &[u8]) -> ::std::result::Result<SelectionPolicyV2, Refusal> {
     let (v, n) = decode_selection_policy_v2_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -36081,7 +38124,7 @@ fn named_encode_selection_read_v2(v: &SelectionReadV2, depth: i32) -> ::std::res
 }
 
 fn decode_selection_read_v2_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(SelectionReadV2, usize), Refusal> {
-    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT }, proven: Default::default() };
     if depth < 0 || limit < 1 {
         return r.refuse("depth_exceeded");
     }
@@ -36115,7 +38158,7 @@ pub fn encode_selection_read_v2_document(v: &SelectionReadV2) -> ::std::result::
 
 pub fn decode_selection_read_v2_document(data: &[u8]) -> ::std::result::Result<SelectionReadV2, Refusal> {
     let (v, n) = decode_selection_read_v2_at(data, 0, DEPTH_LIMIT)?;
-    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT, proven: Default::default() };
     r.skip_ws();
     if r.pos != data.len() {
         return r.refuse("trailing_bytes");
@@ -36402,6 +38445,30 @@ pub mod internal {
         super::encode_chat_options_at(v, depth)
     }
 
+    pub fn decode_chat_reasoning_v4_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::ChatReasoningV4, usize), super::Refusal> {
+        super::decode_chat_reasoning_v4_at(data, depth, limit)
+    }
+
+    pub fn check_chat_reasoning_v4(v: &super::ChatReasoningV4, depth: i32, limit: i32) -> ::std::result::Result<(), super::Refusal> {
+        super::check_chat_reasoning_v4(v, depth, limit)
+    }
+
+    pub fn encode_chat_reasoning_v4_at(v: &super::ChatReasoningV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
+        super::encode_chat_reasoning_v4_at(v, depth)
+    }
+
+    pub fn decode_chat_options_v4_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::ChatOptionsV4, usize), super::Refusal> {
+        super::decode_chat_options_v4_at(data, depth, limit)
+    }
+
+    pub fn check_chat_options_v4(v: &super::ChatOptionsV4, depth: i32, limit: i32) -> ::std::result::Result<(), super::Refusal> {
+        super::check_chat_options_v4(v, depth, limit)
+    }
+
+    pub fn encode_chat_options_v4_at(v: &super::ChatOptionsV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
+        super::encode_chat_options_v4_at(v, depth)
+    }
+
     pub fn decode_chat_part_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::ChatPart, usize), super::Refusal> {
         super::decode_chat_part_at(data, depth, limit)
     }
@@ -36520,6 +38587,30 @@ pub mod internal {
 
     pub fn encode_request_v3_at(v: &super::RequestV3, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
         super::encode_request_v3_at(v, depth)
+    }
+
+    pub fn decode_chat_content_v4_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::ChatContentV4, usize), super::Refusal> {
+        super::decode_chat_content_v4_at(data, depth, limit)
+    }
+
+    pub fn check_chat_content_v4(v: &super::ChatContentV4, depth: i32, limit: i32) -> ::std::result::Result<(), super::Refusal> {
+        super::check_chat_content_v4(v, depth, limit)
+    }
+
+    pub fn encode_chat_content_v4_at(v: &super::ChatContentV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
+        super::encode_chat_content_v4_at(v, depth)
+    }
+
+    pub fn decode_request_v4_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::RequestV4, usize), super::Refusal> {
+        super::decode_request_v4_at(data, depth, limit)
+    }
+
+    pub fn check_request_v4(v: &super::RequestV4, depth: i32, limit: i32) -> ::std::result::Result<(), super::Refusal> {
+        super::check_request_v4(v, depth, limit)
+    }
+
+    pub fn encode_request_v4_at(v: &super::RequestV4, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
+        super::encode_request_v4_at(v, depth)
     }
 
     pub fn decode_chat_timing_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::ChatTiming, usize), super::Refusal> {

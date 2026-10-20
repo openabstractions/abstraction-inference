@@ -26,9 +26,7 @@ func TestAnEmbeddingsClientThroughTheWindow(t *testing.T) {
 		t.Skip("Program proof unavailable on current loopback transport")
 	}
 	f := setup(t, realBinding(t))
-	f.up.server.Config.Handler.(*http.ServeMux).HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"data":[{"index":0,"embedding":[0.5,-1]},{"index":1,"embedding":[2,0.25]}],"usage":{"prompt_tokens":3}}`))
-	})
+	f.up.server.Config.Handler.(*http.ServeMux).HandleFunc("/v1/embeddings", embedByText)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -66,16 +64,47 @@ func TestAnEmbeddingsClientThroughTheWindow(t *testing.T) {
 	if code, _ = post(`{"model":"` + model + `","input":[[1,2,3]]}`); code != http.StatusBadRequest {
 		t.Fatalf("token array input: %d", code)
 	}
-	records := f.waitLogged(t, 1)
-	last := records[len(records)-1]
+	// Each request is two embed@1 calls: the first, of one input, names the
+	// width. Their records together count each request's three tokens.
+	records := f.waitLogged(t, 4)
+	var completed, tokens int64
 	for _, r := range records {
-		if r.Outcome == "completed" {
-			last = r
+		if r.Outcome != "completed" {
+			continue
 		}
+		if r.Route != inference.RouteWindow || r.Profile != "embed" {
+			t.Fatalf("audit record %+v", r)
+		}
+		completed++
+		tokens += r.TokensIn
 	}
-	if last.Route != inference.RouteWindow || last.Profile != "embed" || last.TokensIn != 3 {
-		t.Fatalf("audit record %+v", last)
+	if completed != 4 || tokens != 6 {
+		t.Fatalf("%d completed records count %d tokens, want 4 and 6: %+v", completed, tokens, records)
 	}
+}
+
+// embedByText answers an OpenAI-style embeddings request with one vector
+// per input, as a host does: "b" is [2, 0.25] at two prompt tokens, any
+// other text [0.5, -1] at one.
+func embedByText(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Input []string `json:"input"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	data := make([]map[string]any, len(in.Input))
+	tokens := 0
+	for i, text := range in.Input {
+		vector, n := []float64{0.5, -1}, 1
+		if text == "b" {
+			vector, n = []float64{2, 0.25}, 2
+		}
+		data[i] = map[string]any{"index": i, "embedding": vector}
+		tokens += n
+	}
+	json.NewEncoder(w).Encode(map[string]any{"data": data, "usage": map[string]any{"prompt_tokens": tokens}})
 }
 
 // packFloat32 is the base64 of values as little-endian float32, the form a
@@ -151,15 +180,9 @@ func TestALargeEmbeddingsBatchIsSplitAndJoinedInOrder(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	total := 0
-	for _, n := range sizes {
-		if n > inference.MaxEmbedInputs {
-			t.Fatalf("one embed@1 call carried %d inputs: %v", n, sizes)
-		}
-		total += n
-	}
-	if len(sizes) < 3 || total != 150 {
-		t.Fatalf("provider calls %v", sizes)
+	// The first call learns the width; the rest fit one frame together.
+	if len(sizes) != 2 || sizes[0] != 1 || sizes[1] != 149 {
+		t.Fatalf("provider calls %v, want [1 149]", sizes)
 	}
 	code, out = post(`{"model":"` + model + `","input":[[1,2,3]]}`)
 	if msg, _ := out["error"].(map[string]any)["message"].(string); code != http.StatusBadRequest || !strings.Contains(msg, "check_embedding_ctx_length=False") {
@@ -167,13 +190,26 @@ func TestALargeEmbeddingsBatchIsSplitAndJoinedInOrder(t *testing.T) {
 	}
 }
 
-func TestEmbedBatchKeepsVectorsWithinTheValueBound(t *testing.T) {
+// A call's vectors fit one reply frame and its texts one request frame; a
+// text larger than a frame's share goes alone, for the host to take or
+// refuse.
+func TestEmbedBatchKeepsEachCallWithinAFrame(t *testing.T) {
+	short := make([]string, 4096)
+	for i := range short {
+		short[i] = "doc"
+	}
+	long := strings.Repeat("x", embedCallBytes/3)
 	for _, c := range []struct {
-		dims int64
-		want int
-	}{{0, 32}, {4096, 32}, {768, 64}, {2048, 64}, {3072, 42}} {
-		if got := embedBatch(c.dims); got != c.want || int64(got)*max(c.dims, 1) > inference.MaxEmbedValues && c.dims > 0 {
-			t.Fatalf("embedBatch(%d) = %d, want %d", c.dims, got, c.want)
+		inputs []string
+		dims   int64
+		want   int
+	}{
+		{short, 0, 1}, {short, 768, 170}, {short, 3072, 42}, {short, 1, 4096},
+		{[]string{long, long, long, long}, 2, 3}, {[]string{long + long + long + long, "doc"}, 2, 1},
+	} {
+		got := embedBatch(c.inputs, c.dims)
+		if got != c.want || c.dims > 0 && int64(got)*c.dims > inference.MaxEmbedValues {
+			t.Fatalf("embedBatch(%d inputs, %d) = %d, want %d", len(c.inputs), c.dims, got, c.want)
 		}
 	}
 }

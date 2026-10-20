@@ -79,7 +79,7 @@ func (p *Provider) acceptAuthorizingChat(ctx, runCtx context.Context, start *sta
 	if err != nil {
 		return refusal(wire.StartOutcomeInvalid, "request")
 	}
-	ownedChat, err := wire.DecodeRequestV3(encoded)
+	ownedChat, err := wire.DecodeRequestV4(encoded)
 	if err != nil {
 		return refusal(wire.StartOutcomeInvalid, "request")
 	}
@@ -372,7 +372,25 @@ func (p *Provider) prepareAuthorizingDispatch(ctx context.Context, start *startA
 	start.activity = activity
 	// Content is authorized for this attempt and the current caller proof.
 	// An interrupted attempt returns without its resolved image bytes.
-	images, outcome, reason := p.prepareChatImages(ctx, op.subject, req, op.host, p.modelCapabilities(op.host, op.model), true)
+	if op.chat3 != nil && op.chat3.stored != nil {
+		op.chat3.stored.hold = op.nameInputs
+	}
+	inputs, outcome, reason := op.chat3.checkStored(ctx, req)
+	if op.chat3 != nil && op.chat3.stored != nil {
+		// The lists name content the start named only by list.
+		op.nameInputs(append(imagePartDigests(inputs), op.chat3.stored.texts...))
+		op.chat3.stored.endHold()
+	}
+	if reason == "" {
+		op.checkedInputs()
+	}
+	var images map[string][]byte
+	if reason == "" {
+		var release func()
+		images, release, outcome, reason = p.prepareChatImages(ctx, op.subject, inputs, op.host, p.modelCapabilities(op.host, op.model), true, op.chat3.stored)
+		// The operation is running: its end drops the pictures.
+		op.holdRequest(release)
+	}
 	observed, current = p.afterAuthorizingRead(ctx, op, caller, peer)
 	if !current {
 		return observed, wire.StartOutcomeUnavailable, "binding:unavailable", nil
@@ -544,7 +562,7 @@ func (p *Provider) finishAuthorizingChat(start *startAdmission, end wire.Reply) 
 	op.mu.Unlock()
 	// This operation sent nothing. Its terminal is final for this identity.
 	p.chat3History.finish(op.chat3.history, false, now)
-	r := Record{ChatVersion: 3, Operation: op.id, Route: op.route.name, Rung: op.route.rung, Account: op.subject.Account,
+	r := Record{ChatVersion: op.chat3.version, Operation: op.id, Route: op.route.name, Rung: op.route.rung, Account: op.subject.Account,
 		Program: op.subject.Program, Host: op.host.Name, Model: op.model, Placement: op.placement,
 		Outcome: end.Outcome.String(), Reason: end.Reason, WallMS: now.Sub(op.started).Milliseconds(), ChatInputSize: op.chat3.inputSize()}
 	op.selection.apply(&r)

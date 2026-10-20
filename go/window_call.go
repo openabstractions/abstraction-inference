@@ -33,8 +33,9 @@ func declaredCredential(ctx context.Context) bool {
 // or found pending. The decision point adds them (AskedFrom); the boundary
 // that attached it reads them after Start returns.
 type Asked struct {
-	mu  sync.Mutex
-	ids []string
+	mu     sync.Mutex
+	ids    []string
+	causes []string
 }
 
 type askedKey struct{}
@@ -60,6 +61,29 @@ func (a *Asked) Add(id string) {
 	if !slices.Contains(a.ids, id) {
 		a.ids = append(a.ids, id)
 	}
+}
+
+// Cause records one refusal word that names why no question was raised,
+// such as application:turned_off; a repeated word is kept once.
+func (a *Asked) Cause(word string) {
+	if a == nil || word == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !slices.Contains(a.causes, word) {
+		a.causes = append(a.causes, word)
+	}
+}
+
+// Causes returns the recorded refusal words in the order they were added.
+func (a *Asked) Causes() []string {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.causes)
 }
 
 // IDs returns the recorded question ids in the order they were added.

@@ -15,13 +15,16 @@ import (
 
 const ChatV3Contract = "abstraction.inference/chat@3"
 
+// ChatV4Contract is chat@4, served beside chat@3 on the same operations.
+const ChatV4Contract = "abstraction.inference/chat@4"
+
 // chat3Digest is the SHA-256 of a request's canonical body. The history keeps
 // it in place of the body.
 type chat3Digest [sha256.Size]byte
 
 // chat3BodyDigest is request's digest without its identity: its canonical
 // encoding under one fixed identity.
-func chat3BodyDigest(request wire.RequestV3) (chat3Digest, error) {
+func chat3BodyDigest(request wire.RequestV4) (chat3Digest, error) {
 	request.Identity = acceptance.RequestIdentity{Key: "body", HistoryEpoch: "body"}
 	messages := request.Content.Messages
 	request.Content.Messages = messages[:min(1, len(messages))]

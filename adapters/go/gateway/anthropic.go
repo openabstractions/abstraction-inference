@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/openabstractions/abstraction-facade/go-core/jsonstream"
+	"github.com/openabstractions/abstraction-inference/go/chatlists"
 	"net/http"
+	"slices"
 	"strings"
 
 	inference "github.com/openabstractions/abstraction-inference/go"
@@ -131,11 +134,7 @@ func antImage(b antBlock, images *inlineImages) (wire.ChatInputPart, error) {
 	}
 	switch b.Source.Type {
 	case "base64":
-		data, err := decodeBase64("image source data", b.Source.Data)
-		if err != nil {
-			return wire.ChatInputPart{}, err
-		}
-		return images.part("image source data", data)
+		return images.base64("image source data", b.Source.Data)
 	case "url":
 		return wire.ChatInputPart{}, unsupported("image with a url source")
 	}
@@ -189,135 +188,165 @@ func antReplay(b antBlock, block int64) (wire.ChatReplay, bool) {
 // fromAnthropic translates a messages request into chat@3, with the images
 // its user messages carry. A user message's tool_result blocks become a tool
 // message ahead of its text and images.
-func fromAnthropic(in antRequest) (wire.RequestV3, []inlineImage, error) {
+func fromAnthropic(in antRequest) (wire.RequestV4, []inlineImage, error) {
 	var images inlineImages
 	req, err := fromAnthropicInto(in, &images)
 	return req, images.list, err
 }
 
-func fromAnthropicInto(in antRequest, images *inlineImages) (wire.RequestV3, error) {
-	req := wire.RequestV3{Target: wire.ChatTarget{Model: in.Model}}
+func fromAnthropicInto(in antRequest, images *inlineImages) (wire.RequestV4, error) {
+	req := wire.RequestV4{Target: wire.ChatTarget{Model: in.Model}}
 	c := &req.Content
 	var cache antCacheControls
+	system, err := antHead(in, &cache)
+	if err != nil {
+		return req, err
+	}
+	c.Messages = system
+	for _, m := range in.Messages {
+		out, marks, err := antMessageInto(m, images)
+		if err != nil {
+			return req, err
+		}
+		for k := range out {
+			cache.retainMessage(len(c.Messages), marks[k])
+			c.Messages = append(c.Messages, out[k])
+		}
+	}
+	return req, antTail(in, &req, &cache)
+}
+
+// antHead reads the request's cache_control and its system blocks, which
+// travel as the first message.
+func antHead(in antRequest, cache *antCacheControls) ([]wire.ChatMessage, error) {
 	if present(in.CacheControl) {
 		if !antCacheObject(in.CacheControl) {
-			return req, errors.New("cache_control must be an object")
+			return nil, errors.New("cache_control must be an object")
 		}
 		cache.Request = in.CacheControl
 	}
 	system, err := antBlocks(in.System)
 	if err != nil {
-		return req, fmt.Errorf("system: %w", err)
+		return nil, fmt.Errorf("system: %w", err)
 	}
 	if len(system) > 0 {
 		var texts []string
 		var markers map[int]json.RawMessage
 		for _, b := range system {
 			if b.Type != "text" {
-				return req, fmt.Errorf("system block type %q", b.Type)
+				return nil, fmt.Errorf("system block type %q", b.Type)
 			}
 			if err := retainAntCache(&markers, len(texts), b.CacheControl); err != nil {
-				return req, err
+				return nil, err
 			}
 			texts = append(texts, b.Text)
 		}
-		cache.retainMessage(len(c.Messages), markers)
-		c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleSystem, Parts: textParts(texts)})
+		cache.retainMessage(0, markers)
+		return []wire.ChatMessage{{Role: wire.RoleSystem, Parts: textParts(texts)}}, nil
 	}
-	for _, m := range in.Messages {
-		blocks, err := antBlocks(m.Content)
-		if err != nil {
-			return req, err
-		}
-		var parts, results []wire.ChatInputPart
-		var replay []wire.ChatReplay
-		var markers, resultMarkers map[int]json.RawMessage
-		for i, b := range blocks {
-			switch b.Type {
-			case "text":
-				parts = append(parts, wire.ChatInputPart{Kind: wire.PartKindText, Text: b.Text})
-			case "tool_use":
-				args := "{}"
-				if present(b.Input) {
-					args = strings.TrimSpace(string(b.Input))
-				}
-				parts = append(parts, wire.ChatInputPart{Kind: wire.PartKindToolCall, CallID: b.ID, Name: b.Name, Arguments: args})
-			case "tool_result":
-				inner, err := antBlocks(b.Content)
-				if err != nil {
-					return req, fmt.Errorf("tool_result: %w", err)
-				}
-				var text strings.Builder
-				for _, ib := range inner {
-					if ib.Type != "text" {
-						return req, unsupported(ib.Type + " content in a tool_result")
-					}
-					if present(ib.CacheControl) {
-						return req, unsupported("tool_result.content[].cache_control")
-					}
-					//unchecked: strings.Builder.WriteString never returns a non-nil error
-					text.WriteString(ib.Text)
-				}
-				results = append(results, wire.ChatInputPart{Kind: wire.PartKindToolResult, CallID: b.ToolUseID, Text: text.String()})
-			case "image":
-				if m.Role != "user" {
-					return req, unsupported("image content in an " + m.Role + " message")
-				}
-				part, err := antImage(b, images)
-				if err != nil {
-					return req, err
-				}
-				parts = append(parts, part)
-			case "document":
-				return req, unsupported(b.Type + " content")
-			case "thinking", "redacted_thinking":
-				if present(b.CacheControl) {
-					return req, unsupported(b.Type + ".cache_control")
-				}
-				if item, ok := antReplay(b, int64(i)); ok {
-					replay = append(replay, item)
-				}
-			default:
-				return req, fmt.Errorf("content block type %q", b.Type)
+	return nil, nil
+}
+
+// antMessageInto is one messages-API message as chat@3 messages, each with
+// its blocks' cache markers. A user message's tool_result blocks become a
+// tool message ahead of its text and images.
+func antMessageInto(m antMessage, images *inlineImages) (out []wire.ChatMessage, marks []map[int]json.RawMessage, err error) {
+	blocks, err := antBlocks(m.Content)
+	if err != nil {
+		return nil, nil, err
+	}
+	var parts, results []wire.ChatInputPart
+	var replay []wire.ChatReplay
+	var markers, resultMarkers map[int]json.RawMessage
+	for i, b := range blocks {
+		switch b.Type {
+		case "text":
+			parts = append(parts, wire.ChatInputPart{Kind: wire.PartKindText, Text: b.Text})
+		case "tool_use":
+			args := "{}"
+			if present(b.Input) {
+				args = strings.TrimSpace(string(b.Input))
 			}
-			if b.Type == "tool_result" {
-				err = retainAntCache(&resultMarkers, len(results)-1, b.CacheControl)
-			} else {
-				err = retainAntCache(&markers, len(parts)-1, b.CacheControl)
-			}
+			parts = append(parts, wire.ChatInputPart{Kind: wire.PartKindToolCall, CallID: b.ID, Name: b.Name, Arguments: args})
+		case "tool_result":
+			inner, err := antBlocks(b.Content)
 			if err != nil {
-				return req, err
+				return nil, nil, fmt.Errorf("tool_result: %w", err)
 			}
-		}
-		switch m.Role {
-		case "user":
-			if len(replay) > 0 {
-				return req, errors.New("thinking in a user message")
-			}
-			if len(results) > 0 {
-				cache.retainMessage(len(c.Messages), resultMarkers)
-				c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleTool, Parts: results})
-			}
-			if len(parts) > 0 || len(results) == 0 {
-				if len(parts) == 0 {
-					parts = textParts(nil)
+			var text strings.Builder
+			for _, ib := range inner {
+				if ib.Type != "text" {
+					return nil, nil, unsupported(ib.Type + " content in a tool_result")
 				}
-				cache.retainMessage(len(c.Messages), markers)
-				c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleUser, Parts: parts})
+				if present(ib.CacheControl) {
+					return nil, nil, unsupported("tool_result.content[].cache_control")
+				}
+				//unchecked: strings.Builder.WriteString never returns a non-nil error
+				text.WriteString(ib.Text)
 			}
-		case "assistant":
-			if len(results) > 0 {
-				return req, errors.New("tool_result in an assistant message")
+			results = append(results, wire.ChatInputPart{Kind: wire.PartKindToolResult, CallID: b.ToolUseID, Text: text.String()})
+		case "image":
+			if m.Role != "user" {
+				return nil, nil, unsupported("image content in an " + m.Role + " message")
 			}
+			part, err := antImage(b, images)
+			if err != nil {
+				return nil, nil, err
+			}
+			parts = append(parts, part)
+		case "document":
+			return nil, nil, unsupported(b.Type + " content")
+		case "thinking", "redacted_thinking":
+			if present(b.CacheControl) {
+				return nil, nil, unsupported(b.Type + ".cache_control")
+			}
+			if item, ok := antReplay(b, int64(i)); ok {
+				replay = append(replay, item)
+			}
+		default:
+			return nil, nil, fmt.Errorf("content block type %q", b.Type)
+		}
+		if b.Type == "tool_result" {
+			err = retainAntCache(&resultMarkers, len(results)-1, b.CacheControl)
+		} else {
+			err = retainAntCache(&markers, len(parts)-1, b.CacheControl)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	switch m.Role {
+	case "user":
+		if len(replay) > 0 {
+			return nil, nil, errors.New("thinking in a user message")
+		}
+		if len(results) > 0 {
+			out, marks = append(out, wire.ChatMessage{Role: wire.RoleTool, Parts: results}), append(marks, resultMarkers)
+		}
+		if len(parts) > 0 || len(results) == 0 {
 			if len(parts) == 0 {
 				parts = textParts(nil)
 			}
-			cache.retainMessage(len(c.Messages), markers)
-			c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleAssistant, Parts: parts, Reasoning: replay})
-		default:
-			return req, fmt.Errorf("message role %q", m.Role)
+			out, marks = append(out, wire.ChatMessage{Role: wire.RoleUser, Parts: parts}), append(marks, markers)
 		}
+	case "assistant":
+		if len(results) > 0 {
+			return nil, nil, errors.New("tool_result in an assistant message")
+		}
+		if len(parts) == 0 {
+			parts = textParts(nil)
+		}
+		out, marks = append(out, wire.ChatMessage{Role: wire.RoleAssistant, Parts: parts, Reasoning: replay}), append(marks, markers)
+	default:
+		return nil, nil, fmt.Errorf("message role %q", m.Role)
 	}
+	return out, marks, nil
+}
+
+// antTail reads the request's fields after its messages into req, and the
+// cache markers into its extension.
+func antTail(in antRequest, req *wire.RequestV4, cache *antCacheControls) error {
+	c := &req.Content
 	withhold := false
 	if tc := in.ToolChoice; tc != nil {
 		var choice *wire.ChatToolChoice
@@ -331,7 +360,7 @@ func fromAnthropicInto(in antRequest, images *inlineImages) (wire.RequestV3, err
 		case "none":
 			withhold = true
 		default:
-			return req, unsupported(fmt.Sprintf("tool_choice type %q", tc.Type))
+			return unsupported(fmt.Sprintf("tool_choice type %q", tc.Type))
 		}
 		if !withhold {
 			options(c).ToolChoice = choice
@@ -344,10 +373,10 @@ func fromAnthropicInto(in antRequest, images *inlineImages) (wire.RequestV3, err
 	if !withhold {
 		for _, t := range in.Tools {
 			if t.Type != "" && t.Type != "custom" {
-				return req, unsupported(fmt.Sprintf("tool type %q", t.Type))
+				return unsupported(fmt.Sprintf("tool type %q", t.Type))
 			}
 			if err := retainAntCache(&cache.Tools, len(c.Tools), t.CacheControl); err != nil {
-				return req, err
+				return err
 			}
 			params := string(t.InputSchema)
 			if !present(t.InputSchema) {
@@ -358,7 +387,7 @@ func fromAnthropicInto(in antRequest, images *inlineImages) (wire.RequestV3, err
 	} else {
 		for _, t := range in.Tools {
 			if present(t.CacheControl) {
-				return req, unsupported("tools[].cache_control with tool_choice none")
+				return unsupported("tools[].cache_control with tool_choice none")
 			}
 		}
 	}
@@ -374,37 +403,47 @@ func fromAnthropicInto(in antRequest, images *inlineImages) (wire.RequestV3, err
 	if t := in.Thinking; t != nil {
 		switch t.Type {
 		case "enabled":
-			// chat@3 has no word for thinking at the model's own depth;
-			// medium is the nearest. A named budget goes on as named where
-			// the model takes one.
-			reasoning := &wire.ChatReasoning{Effort: wire.ChatReasoningEffortMedium}
+			// Thinking at the model's own depth is the level on. A named
+			// budget goes on as named where the model takes one.
+			reasoning := &wire.ChatReasoningV4{Level: wire.ChatReasoningLevelOn}
 			if t.BudgetTokens > 0 {
 				budget := t.BudgetTokens
 				reasoning.Budget = &budget
 			}
 			options(c).Reasoning = reasoning
 		case "disabled":
-			options(c).Reasoning = &wire.ChatReasoning{Effort: wire.ChatReasoningEffortNone}
+			options(c).Reasoning = &wire.ChatReasoningV4{Level: wire.ChatReasoningLevelNone}
 		default:
-			return req, unsupported(fmt.Sprintf("thinking type %q", t.Type))
+			return unsupported(fmt.Sprintf("thinking type %q", t.Type))
 		}
 	}
 	if err := sampling(c, "top_p", in.TopP, false); err != nil {
-		return req, err
+		return err
 	}
-	if cache.Request != nil || len(cache.Messages) > 0 || len(cache.Tools) > 0 {
-		value, err := json.Marshal(cache)
-		if err != nil {
-			return req, err
-		}
-		if c.Extensions == nil {
-			c.Extensions = make(map[string]string)
-		}
-		const key = "anthropic/cache_control"
-		c.Extensions[key] = string(value)
-		c.RequiredExtensions = append(c.RequiredExtensions, key)
+	return cache.attach(c)
+}
+
+// antCacheKey is the extension the cache markers travel in.
+const antCacheKey = "anthropic/cache_control"
+
+// attach puts the markers into c's extension, replacing what an earlier
+// attach put there; with none it leaves c as it is.
+func (cache *antCacheControls) attach(c *wire.ChatContentV4) error {
+	if cache.Request == nil && len(cache.Messages) == 0 && len(cache.Tools) == 0 {
+		return nil
 	}
-	return req, nil
+	value, err := json.Marshal(cache)
+	if err != nil {
+		return err
+	}
+	if c.Extensions == nil {
+		c.Extensions = make(map[string]string)
+	}
+	c.Extensions[antCacheKey] = string(value)
+	if !slices.Contains(c.RequiredExtensions, antCacheKey) {
+		c.RequiredExtensions = append(c.RequiredExtensions, antCacheKey)
+	}
+	return nil
 }
 
 func anthropicStop(end *wire.ChatResult) string {
@@ -474,33 +513,125 @@ func antSeal(seal *wire.ReasoningSeal) (signature, data string) {
 	return block.Signature, ""
 }
 
+// antDialect is how a messages body's messages are read as they arrive.
+var antDialect = chatDialect{
+	picture: func(p []jsonstream.Step) pictureForm {
+		if pathIs(p, "content", 0, "source", "data") {
+			return pictureBase64
+		}
+		return notPicture
+	},
+	messages: "messages",
+	text: func(p []jsonstream.Step) bool {
+		return pathIs(p, "content") || pathIs(p, "content", 0, "text") || pathIs(p, "content", 0, "content") ||
+			pathIs(p, "content", 0, "content", 0, "text")
+	},
+	decode: func(raw json.RawMessage) (any, error) {
+		var in antRequest
+		err := json.Unmarshal(wrapMessage(raw), &in)
+		if err != nil || len(in.Messages) != 1 {
+			return nil, err
+		}
+		return in.Messages[0], nil
+	},
+	convert: func(c *chatRead, m any) ([]wire.ChatMessage, error) {
+		out, marks, err := antMessageInto(m.(antMessage), &c.images)
+		if err != nil {
+			return nil, err
+		}
+		for k := range marks {
+			if len(marks[k]) > 0 {
+				if c.antMarks == nil {
+					c.antMarks = map[int]map[int]json.RawMessage{}
+				}
+				c.antMarks[c.added+k] = marks[k]
+				// The marks the request keeps count for the caller.
+				weight := int64(memberWeight)
+				for _, mark := range marks[k] {
+					weight += inference.RequestWeight(mark) + memberWeight
+				}
+				if !c.count(weight) {
+					return nil, chatlists.ErrCannotTravel
+				}
+			}
+		}
+		return out, nil
+	},
+}
+
+// antTravelMarks puts the cache markers into req's extension by each
+// message's place in travel order: the listed messages first, in list
+// order, then the inline ones. That is the body's
+// own order, the system prompt first.
+func antTravelMarks(req *wire.RequestV4, cache *antCacheControls, marks map[int]map[int]json.RawMessage) error {
+	for i, m := range marks {
+		cache.retainMessage(i, m)
+	}
+	return cache.attach(&req.Content)
+}
+
 func (w *Window) anthropicMessages(rw http.ResponseWriter, r *http.Request, b Bound, grant Grant) {
-	var body json.RawMessage
-	if !w.readBodyWithin(rw, r, b, &body, maxChatBodyBytes) {
+	c, ok := w.readChat(rw, r, b, antDialect)
+	if !ok {
+		return
+	}
+	defer c.release()
+	if c.notObject != nil {
+		writeError(rw, http.StatusBadRequest, "invalid", "the request body is not a JSON object: "+c.notObject.Error())
 		return
 	}
 	var in antRequest
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		writeError(rw, http.StatusBadRequest, "invalid", "the request body is not a JSON object: "+err.Error())
-		return
-	}
-	if err := json.Unmarshal(body, &in); err != nil {
+	if err := c.decode(&in); err != nil {
 		writeError(rw, http.StatusBadRequest, "invalid", "the request body is not a messages request: "+err.Error())
 		return
 	}
-	kept, unknown := topFields(fields, antModeled, antBookkeeping)
+	kept, unknown := topFields(c.fields, antModeled, antBookkeeping)
 	if len(unknown) > 0 {
 		w.badRequest(rw, b, in.Model, unsupported(unknown...))
 		return
 	}
-	req, images, err := fromAnthropic(in)
+	var req wire.RequestV4
+	var images []inlineImage
+	var err error
+	if c.staging() {
+		var cache antCacheControls
+		var system []wire.ChatMessage
+		if system, err = antHead(in, &cache); err != nil {
+			w.badRequest(rw, b, in.Model, err)
+			return
+		}
+		if c.answerStaged(in.Model, antReasonFields) {
+			return
+		}
+		marks := c.antMarks
+		if len(system) > 0 {
+			marks = map[int]map[int]json.RawMessage{}
+			for i, m := range c.antMarks {
+				marks[i+len(system)] = m
+			}
+			if m := cache.Messages[0]; m != nil {
+				marks[0] = m
+			}
+		}
+		cache.Messages = nil
+		req = wire.RequestV4{Target: wire.ChatTarget{Model: in.Model}}
+		if err = antTail(in, &req, &cache); err == nil {
+			if req, err = c.finish(system, req); err != nil {
+				c.fail(nil, err)
+				c.answerStaged(in.Model, antReasonFields)
+				return
+			}
+			err = antTravelMarks(&req, &cache, marks)
+		}
+	} else {
+		req, images, err = fromAnthropic(in)
+	}
 	if err != nil {
 		w.badRequest(rw, b, in.Model, err)
 		return
 	}
 	logBookkeeping("messages", b, in.Model, kept)
-	admission, stored := w.startChat(r, b, grant, req, images)
+	admission, stored := w.startChat(r, b, grant, req, images, nil)
 	if !w.answerAdmission(rw, b, in.Model, admission, stored, antReasonFields) {
 		return
 	}

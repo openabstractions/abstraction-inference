@@ -378,3 +378,25 @@ func TestLiveCompletionWinsLateCancellation(t *testing.T) {
 		t.Fatal(end)
 	}
 }
+
+// A live session's input is passed on as it arrives and never held, so a
+// session is as long as its host keeps it. Before, the provider counted every
+// input byte and answered exhausted past 16 MiB, about six minutes of speech.
+func TestLiveSessionPassesSixteenMiB(t *testing.T) {
+	f := newLiveFixture(t, false)
+	ctx := context.Background()
+	a := f.p.StartLive(ctx, caller, liveRequest())
+	if a.Outcome != wire.StartOutcomeAccepted {
+		t.Fatal(a)
+	}
+	frame := make([]byte, 65536)
+	frames := int64(17<<20) / int64(len(frame))
+	for sequence := int64(0); sequence < frames; sequence++ {
+		if got := f.p.AppendLive(ctx, caller, a.Operation, sequence, frame); got.Outcome != wire.LiveInputOutcomeAccepted {
+			t.Fatalf("frame %d, after %d bytes: %+v", sequence, sequence*int64(len(frame)), got)
+		}
+	}
+	if got := f.appends.Load(); int64(got) != frames {
+		t.Fatalf("the host received %d frames, want %d", got, frames)
+	}
+}

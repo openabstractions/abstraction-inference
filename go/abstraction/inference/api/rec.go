@@ -42,6 +42,18 @@ func escByte(out []byte, c byte) []byte {
 	return append(out, c)
 }
 
+// reserve makes room for n more bytes, at least doubling: append grows a
+// large buffer by a quarter, and a frame of long strings would otherwise
+// leave about four times its size behind.
+func reserve(out []byte, n int) []byte {
+	if cap(out)-len(out) >= n {
+		return out
+	}
+	grown := make([]byte, len(out), 2*cap(out)+n)
+	copy(grown, out)
+	return grown
+}
+
 func num(out []byte, n int64) []byte {
 	if n == 0 {
 		return append(out, '0')
@@ -165,7 +177,7 @@ func rawmap(out []byte, m map[string]Raw, depth int) []byte {
 }
 
 func esc(out []byte, s string) []byte {
-	out = append(out, '"')
+	out = append(reserve(out, len(s)+2), '"')
 	for i := 0; i < len(s); i++ {
 		out = escByte(out, s[i])
 	}
@@ -1802,11 +1814,13 @@ type SealOmission string
 const (
 	SealOmissionEncodedSize        SealOmission = "encoded_size"
 	SealOmissionIncompatibleOrigin SealOmission = "incompatible_origin"
+	SealOmissionReasoningOff       SealOmission = "reasoning_off"
+	SealOmissionIncompleteHistory  SealOmission = "incomplete_history"
 )
 
 // SealOmissionValues returns every member of SealOmission in declaration order, in a new slice.
 func SealOmissionValues() []SealOmission {
-	return []SealOmission{SealOmissionEncodedSize, SealOmissionIncompatibleOrigin}
+	return []SealOmission{SealOmissionEncodedSize, SealOmissionIncompatibleOrigin, SealOmissionReasoningOff, SealOmissionIncompleteHistory}
 }
 
 // IsKnown reports whether v is a declared member of SealOmission.
@@ -1815,7 +1829,7 @@ func (v SealOmission) IsKnown() bool { return v.Known() }
 // Known reports whether v is a member of SealOmission.
 func (v SealOmission) Known() bool {
 	switch v {
-	case SealOmissionEncodedSize, SealOmissionIncompatibleOrigin:
+	case SealOmissionEncodedSize, SealOmissionIncompatibleOrigin, SealOmissionReasoningOff, SealOmissionIncompleteHistory:
 		return true
 	}
 	return false
@@ -5586,7 +5600,8 @@ type Delta struct {
 // retained_deltas deltas stay readable. Every refusal carries the same reason
 // words as Reply, an empty operation, host and model, and zero bounds.
 // exhausted means the caller's concurrent operations are at the provider's
-// bound.
+// bound. unavailable may carry integration_update:<app>: an installed
+// integration that brings this capability waits for its update.
 type Admission struct {
 	Outcome        StartOutcome
 	Reason         string
@@ -5724,6 +5739,35 @@ type ChatOptions struct {
 	Reasoning     *ChatReasoning
 }
 
+// The caller's reasoning choice. budget is a token cap on reasoning: where the
+// model takes a budget it wins over level, and elsewhere it is ignored and
+// reported in ChatResult reasoning_applied. An unsupported choice never refuses
+// the call; the answer proceeds and reasoning_applied says what happened.
+type ChatReasoningV4 struct {
+	Level  ChatReasoningLevel
+	Budget *int64
+}
+
+// chat@4 controls, as ChatOptions, with reasoning in ChatReasoningV4.
+// max_output is the total generated-output token cap, including reasoning where
+// the provider counts it; zero keeps the provider default. reasoning is the
+// caller's reasoning level and optional reasoning budget; absent sends no
+// reasoning parameter, and the model reasons as it does by itself. stop retains
+// the existing eight-sequence bound. JSON Schema and stop payload ceilings
+// derive from IPC-F1; the whole request must fit one frame. Required
+// tool/schema semantics are checked against router-owned capabilities before
+// upstream bytes. No option promises an answer or increases a declared
+// cost/resource/operation bound.
+type ChatOptionsV4 struct {
+	MaxOutput     int64
+	Temperature   *Temperature
+	Stop          []string
+	JSONSchema    string
+	ToolChoice    *ChatToolChoice
+	ParallelTools *bool
+	Reasoning     *ChatReasoningV4
+}
+
 // One append to a uint32-indexed output block. text belongs to text, reasoning,
 // reasoning_summary or model_refusal; arguments belongs to tool_call.
 // call_id/name are set on that tool block's first event. The event owner splits
@@ -5746,12 +5790,16 @@ type ChatBlockEnd struct {
 	SealOmitted *SealOmission
 }
 
-// Byte-preserved replay material for its originating wire family, never display
-// text. The 512 KiB raw byte bound is the largest power of two whose base64
-// leaves at least one quarter of IPC-F1's 1 MiB frame for envelope/block
-// fields. Whole events also enforce their encoded ceiling. Oversized or
-// incompatible material is omitted whole, audited and named by SealOmission;
-// the answer still completes. OA never truncates or reconstructs a seal.
+// Replay material for its originating wire family, never display text. The 512
+// KiB raw byte bound is the largest power of two whose base64 leaves at least
+// one quarter of IPC-F1's 1 MiB frame for envelope/block fields. Whole events
+// also enforce their encoded ceiling. Oversized or incompatible material is
+// omitted whole, audited and named by SealOmission; the answer still completes.
+// On a wire that takes earlier turns' seals all or none, every earlier seal of
+// a chat is omitted as incomplete_history when an earlier assistant turn of
+// that chat carries none. OA never truncates a seal. A seal of a wire family
+// that carries seals as JSON may be sent re-encoded from its checked fields;
+// any other seal is sent byte for byte.
 type ReasoningSeal struct {
 	Origin string
 	Bytes  []byte
@@ -5780,9 +5828,13 @@ type ServedBy struct {
 // distinct from output reasoning blocks. Images carry a CONV-T3
 // sha256:lowercase-hex or sha512:lowercase-hex reference, never image bytes,
 // and one of image/png, image/jpeg, image/gif or image/webp. Tool name retains
-// its 64-byte grammar; text, call id and argument ceilings are the largest
-// request an endpoint may state. The service checks kind-specific fields before
-// any lookup or spend. Old Part is unchanged.
+// its 64-byte grammar; text, call id and arguments hold at most 1,048,576
+// bytes. The service checks kind-specific fields before any lookup or spend.
+// Old Part is unchanged. In chat@4, a text, tool_call or tool_result part may
+// name its text or arguments by digest instead: sha256: and 64 lowercase hex
+// digits of their UTF-8 bytes, stored as a message list is. Leave media_type
+// empty; a tool_call keeps call_id and name. chat@3 refuses such a part as
+// invalid (part:text).
 type ChatInputPart struct {
 	Kind      PartKind
 	Text      string
@@ -5864,6 +5916,73 @@ type RequestV3 struct {
 	Use          *ChatUse
 }
 
+// chat@4 content, as ChatContent, with options in ChatOptionsV4 and stored
+// message lists. A stored list of earlier chat messages, named sha256: and the
+// 64 lowercase hex digits of the SHA-256 of its bytes. The bytes are [ , each
+// message as a generated OpenAbstractions client writes it in a request, joined
+// by commas, and ], with no spaces and no final newline: at least one message
+// and at most 1,048,576 bytes. OpenAbstractions client libraries cut, store and
+// name the lists inside Start. A client of its own asks the storage content
+// reader which lists it lacks (Missing), then stores those with the content
+// writer (Begin, Append, Commit). Only requests from the program that stored a
+// list can use it, and the store drops it about ten minutes after its last use.
+// message_lists are earlier messages stored ahead of the request, oldest list
+// first, and messages follow them. messages holds at least the newest message,
+// or is empty when the newest message ends the last message list; a request
+// with neither messages nor message_lists is invalid with reason messages:none.
+// tool_lists are tools stored the same way, each list [ , each tool as a
+// generated client writes it, joined by commas, and ]; tools follow the listed
+// tools. A list passes 1,048,576 bytes only when it holds one item that alone
+// passes one frame. A list that is missing, or that another program stored,
+// makes Start answer invalid with reason content:unknown; store it again and
+// send again. Extensions retain <owner>/<name> keys up to 128 bytes; their
+// value and entry-count ceilings derive from the one-frame input limit,
+// independently enforced over the whole request. Guarantees are distinct and
+// required extensions must name present keys. For selection_policy, credential
+// stays empty and guarantees contains only distinct local_only and
+// free_capacity caller restrictions; duplicate, hosted_allowed or any other
+// inline policy guarantee is invalid. Free_capacity is retained through native
+// and remote relays and a model server without enforcement refuses before
+// effects. This restriction intersects the stored candidate and the endpoint
+// placement through the existing caller-guarantee owner. A hosted candidate
+// refuses before survey, credential or admission and never falls back to
+// another candidate. Facade service scope alone never protects model placement.
+// Stored candidates retain authority, subject to live rights and budget checks.
+type ChatContentV4 struct {
+	Messages           []ChatMessage
+	Tools              []ChatTool
+	Options            *ChatOptionsV4
+	Extensions         map[string]string
+	RequiredExtensions []string
+	Guarantees         []ChatGuarantee
+	Credential         string
+	MessageLists       []string
+	ToolLists          []string
+}
+
+// One chat@4 request. Persist the Job-owned identity and canonical body before
+// first send; key is scoped to the attested caller and this contract. Identity
+// carries the owner-issued history epoch and explicit attempt under JOB-A2..A5.
+// Body equality is this record's canonical compact encoding excluding identity.
+// model_ref is an optional CONV-T3 digest; until descriptor resolution exists,
+// setting it refuses unsupported before upstream bytes. conversation is a
+// caller-local label granting no authority. The service derives cache scope as
+// a CONV-T3 digest of the attested account, attested program and label; an
+// absent label retains the account/program partition without chat affinity.
+// Selection is service-owned and never retried after acceptance or a possible
+// send. Every request fits the size its endpoint states (IPC-S6). A request
+// travels as one message of at most 1,048,576 bytes; longer content goes in
+// message_lists and parts by digest. A retry is compared by those digests, so
+// send it with the same lists and digests as the first attempt.
+type RequestV4 struct {
+	Identity     oaImported0
+	Target       ChatTarget
+	Content      ChatContentV4
+	ModelRef     string
+	Conversation string
+	Use          *ChatUse
+}
+
 // Timing is measured by the runtime named in served_by and copied from its
 // inference operation record. At a relaying runtime these values are delegated
 // claims, passed through unchanged. Milliseconds use the serving runtime's
@@ -5883,11 +6002,11 @@ type ChatTiming struct {
 	LoadSource    *ChatLoadSource
 }
 
-// The reasoning a chat@3 answer ran with. level and budget are what the model
-// was given, or the model's own default when the caller named none; effort
-// repeats level when it is none, low, medium or high, and is absent for max and
-// on. support says what became of the effort, and budget_support of a budget
-// the caller named. A display fact; it grants nothing.
+// The reasoning a chat@3 or chat@4 answer ran with. level and budget are what
+// the model was given, or the model's own default when the caller named none;
+// effort repeats level when it is none, low, medium or high, and is absent for
+// max and on. support says what became of the effort, and budget_support of a
+// budget the caller named. A display fact; it grants nothing.
 type ChatReasoningApplied struct {
 	Effort        *ChatReasoningEffort
 	Budget        *int64
@@ -6011,13 +6130,16 @@ type PreloadReply struct {
 	Tokens  int64
 }
 
-// model is a model family or alias as in Request. inputs is 1..64 texts of
-// 1..32768 bytes each. dimensions, when not zero, is 1..4096 and asks the host
-// for vectors of that length; a reply of another length reads unavailable with
-// reason upstream:dimensions. guarantees and credential select hosts and spend
-// exactly as in Request. extensions holds vendor-prefixed keys <owner>/<name>
-// with string values that a host ignores unless it knows them. The encoded
-// request fits one 1 MiB control frame.
+// model is a model family or alias as in Request. inputs is one or more texts,
+// as many and as long as the encoded request's one 1 MiB control frame (IPC-F1)
+// holds; a library splits a larger batch into calls of one frame, and a text
+// longer than the model's context is the host's overflow. dimensions, when not
+// zero, is 1..131072, the float32 count whose base64 still fits one reply frame
+// with its envelope (IPC-F1), and asks the host for vectors of that length; a
+// reply of another length reads unavailable with reason upstream:dimensions.
+// guarantees and credential select hosts and spend exactly as in Request.
+// extensions holds vendor-prefixed keys <owner>/<name> with string values that
+// a host ignores unless it knows them.
 type EmbedRequest struct {
 	Model      string
 	Inputs     []string
@@ -6262,7 +6384,8 @@ type ImageResult struct {
 // The terminal result of one image operation. Completed carries exactly count
 // ordered deliveries equal to the streamed image_result deltas and images is
 // the charged output count. Other outcomes carry no deliveries. host and model
-// name what served the call.
+// name what served the call. unavailable may carry integration_update:<app>: an
+// installed integration that brings this capability waits for its update.
 type ImageReply struct {
 	Outcome    ReplyOutcome
 	Reason     string
@@ -6848,6 +6971,25 @@ type oaChatV3CancelArguments struct {
 	Request string
 }
 
+type oaChatV4GetHistoryWindowArguments struct {
+}
+
+type oaChatV4StartArguments struct {
+	Request RequestV4
+}
+
+type oaChatV4ObserveArguments struct {
+	Request   string
+	Cursor    int64
+	MaxDeltas int64
+	MaxBytes  int64
+	WaitMs    int64
+}
+
+type oaChatV4CancelArguments struct {
+	Request string
+}
+
 type oaPreloaderPreloadArguments struct {
 	Request Request
 }
@@ -7136,6 +7278,22 @@ type oaChatV3ObserveResult struct {
 }
 
 type oaChatV3CancelResult struct {
+	Value ChatCancellation
+}
+
+type oaChatV4GetHistoryWindowResult struct {
+	Value ChatHistoryRead
+}
+
+type oaChatV4StartResult struct {
+	Value ChatAdmission
+}
+
+type oaChatV4ObserveResult struct {
+	Value ChatPage
+}
+
+type oaChatV4CancelResult struct {
 	Value ChatCancellation
 }
 
@@ -8489,6 +8647,143 @@ func encChatOptions(out []byte, v *ChatOptions, depth int) []byte {
 	return out
 }
 
+func encChatReasoningV4(out []byte, v *ChatReasoningV4, depth int) []byte {
+	if v.Budget != nil {
+		if *v.Budget < 1 || *v.Budget > 1048576 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "level")
+	out = append(out, ':', ' ')
+	out = esc(out, string(v.Level))
+	if v.Budget != nil {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "budget")
+		out = append(out, ':', ' ')
+		out = num(out, *v.Budget)
+	}
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encChatOptionsV4(out []byte, v *ChatOptionsV4, depth int) []byte {
+	encodedCounter := compactEncodedCounter{start: len(out), pos: len(out)}
+	if v.MaxOutput < 0 || v.MaxOutput > 9223372036854775807 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.Stop); n > 8 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, oaElement := range v.Stop {
+		if n := len(oaElement); n > 1048576 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if n := len(v.JSONSchema); n != 0 && (n < 1 || n > 1048576) {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	out = append(out, '{')
+	first := true
+	if v.MaxOutput != 0 {
+		first = false
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "max_output")
+		out = append(out, ':', ' ')
+		out = num(out, v.MaxOutput)
+	}
+	encodedCounter.check(out, 1048576)
+	if v.Temperature != nil {
+		if !first {
+			out = append(out, ',')
+		}
+		first = false
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "temperature")
+		out = append(out, ':', ' ')
+		out = encTemperature(out, v.Temperature, depth+1)
+	}
+	encodedCounter.check(out, 1048576)
+	if len(v.Stop) != 0 {
+		if !first {
+			out = append(out, ',')
+		}
+		first = false
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "stop")
+		out = append(out, ':', ' ')
+		out = strs(out, v.Stop, depth+1)
+	}
+	encodedCounter.check(out, 1048576)
+	if v.JSONSchema != "" {
+		if !first {
+			out = append(out, ',')
+		}
+		first = false
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "json_schema")
+		out = append(out, ':', ' ')
+		out = esc(out, v.JSONSchema)
+	}
+	encodedCounter.check(out, 1048576)
+	if v.ToolChoice != nil {
+		if !first {
+			out = append(out, ',')
+		}
+		first = false
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "tool_choice")
+		out = append(out, ':', ' ')
+		out = encChatToolChoice(out, v.ToolChoice, depth+1)
+	}
+	encodedCounter.check(out, 1048576)
+	if v.ParallelTools != nil {
+		if !first {
+			out = append(out, ',')
+		}
+		first = false
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "parallel_tools")
+		out = append(out, ':', ' ')
+		if *v.ParallelTools {
+			out = append(out, 't', 'r', 'u', 'e')
+		} else {
+			out = append(out, 'f', 'a', 'l', 's', 'e')
+		}
+	}
+	encodedCounter.check(out, 1048576)
+	if v.Reasoning != nil {
+		if !first {
+			out = append(out, ',')
+		}
+		first = false
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "reasoning")
+		out = append(out, ':', ' ')
+		out = encChatReasoningV4(out, v.Reasoning, depth+1)
+	}
+	encodedCounter.check(out, 1048576)
+	if !first {
+		out = append(out, '\n')
+		out = pad(out, depth)
+	}
+	out = append(out, '}')
+	encodedCounter.check(out, 1048576)
+	return out
+}
+
 func encChatPart(out []byte, v *ChatPart, depth int) []byte {
 	encodedCounter := compactEncodedCounter{start: len(out), pos: len(out)}
 	if v.Block < 0 || v.Block > 4294967295 {
@@ -9090,6 +9385,219 @@ func encRequestV3(out []byte, v *RequestV3, depth int) []byte {
 	out = esc(out, "content")
 	out = append(out, ':', ' ')
 	out = encChatContent(out, &v.Content, depth+1)
+	encodedCounter.check(out, 67108864)
+	if v.ModelRef != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "model_ref")
+		out = append(out, ':', ' ')
+		out = esc(out, v.ModelRef)
+	}
+	encodedCounter.check(out, 67108864)
+	if v.Conversation != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "conversation")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Conversation)
+	}
+	encodedCounter.check(out, 67108864)
+	if v.Use != nil {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "use")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Use.String())
+	}
+	encodedCounter.check(out, 67108864)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	out = append(out, '}')
+	encodedCounter.check(out, 67108864)
+	return out
+}
+
+func encChatContentV4(out []byte, v *ChatContentV4, depth int) []byte {
+	encodedCounter := compactEncodedCounter{start: len(out), pos: len(out)}
+	if n := len(v.Messages); n > 65536 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.Tools); n > 4096 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.Extensions); n > 1048576 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for oaElement := range v.Extensions {
+		if n := len(oaElement); n < 1 || n > 128 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	for _, oaElement := range v.Extensions {
+		if n := len(oaElement); n > 67108864 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if n := len(v.RequiredExtensions); n > 1048576 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, oaElement := range v.RequiredExtensions {
+		if n := len(oaElement); n < 1 || n > 128 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if n := len(v.Guarantees); n > 4 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.Credential); n != 0 && (n < 1 || n > 64) {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for i := 0; i < len(v.Credential); i++ {
+		if c := v.Credential[i]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-') {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if n := len(v.MessageLists); n > 8192 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, oaElement := range v.MessageLists {
+		if n := len(oaElement); n < 71 || n > 71 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if n := len(v.ToolLists); n > 8192 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, oaElement := range v.ToolLists {
+		if n := len(oaElement); n < 71 || n > 71 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "messages")
+	out = append(out, ':', ' ')
+	out = encList(out, v.Messages, depth+1, encChatMessage)
+	encodedCounter.check(out, 67108864)
+	if len(v.Tools) != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "tools")
+		out = append(out, ':', ' ')
+		out = encList(out, v.Tools, depth+1, encChatTool)
+	}
+	encodedCounter.check(out, 67108864)
+	if v.Options != nil {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "options")
+		out = append(out, ':', ' ')
+		out = encChatOptionsV4(out, v.Options, depth+1)
+	}
+	encodedCounter.check(out, 67108864)
+	if len(v.Extensions) != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "extensions")
+		out = append(out, ':', ' ')
+		out = strmap(out, v.Extensions, depth+1)
+	}
+	encodedCounter.check(out, 67108864)
+	if len(v.RequiredExtensions) != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "required_extensions")
+		out = append(out, ':', ' ')
+		out = strs(out, v.RequiredExtensions, depth+1)
+	}
+	encodedCounter.check(out, 67108864)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "guarantees")
+	out = append(out, ':', ' ')
+	out = enumStrs(out, v.Guarantees, depth+1, func(v ChatGuarantee) string { return string(v) })
+	encodedCounter.check(out, 67108864)
+	if v.Credential != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "credential")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Credential)
+	}
+	encodedCounter.check(out, 67108864)
+	if len(v.MessageLists) != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "message_lists")
+		out = append(out, ':', ' ')
+		out = strs(out, v.MessageLists, depth+1)
+	}
+	encodedCounter.check(out, 67108864)
+	if len(v.ToolLists) != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "tool_lists")
+		out = append(out, ':', ' ')
+		out = strs(out, v.ToolLists, depth+1)
+	}
+	encodedCounter.check(out, 67108864)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	out = append(out, '}')
+	encodedCounter.check(out, 67108864)
+	return out
+}
+
+func encRequestV4(out []byte, v *RequestV4, depth int) []byte {
+	encodedCounter := compactEncodedCounter{start: len(out), pos: len(out)}
+	if n := len(v.ModelRef); n != 0 && (n < 71 || n > 135) {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.Conversation); n != 0 && (n < 1 || n > 128) {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.Conversation {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if v.Use != nil {
+		if !(*v.Use).Known() {
+			panic(&Refusal{Word: "bad_enum", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "identity")
+	out = append(out, ':', ' ')
+	out = encOAImported0(out, &v.Identity, depth+1)
+	encodedCounter.check(out, 67108864)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "target")
+	out = append(out, ':', ' ')
+	out = encChatTarget(out, &v.Target, depth+1)
+	encodedCounter.check(out, 67108864)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "content")
+	out = append(out, ':', ' ')
+	out = encChatContentV4(out, &v.Content, depth+1)
 	encodedCounter.check(out, 67108864)
 	if v.ModelRef != "" {
 		out = append(out, ',')
@@ -12813,6 +13321,99 @@ func encOAChatV3CancelArguments(out []byte, v *oaChatV3CancelArguments, depth in
 	return append(out, '}')
 }
 
+func encOAChatV4GetHistoryWindowArguments(out []byte, v *oaChatV4GetHistoryWindowArguments, depth int) []byte {
+	out = append(out, '{')
+	return append(out, '}')
+}
+
+func encOAChatV4StartArguments(out []byte, v *oaChatV4StartArguments, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "request")
+	out = append(out, ':', ' ')
+	out = encRequestV4(out, &v.Request, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOAChatV4ObserveArguments(out []byte, v *oaChatV4ObserveArguments, depth int) []byte {
+	if n := len(v.Request); n < 1 || n > 128 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.Request {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if v.Cursor < 0 || v.Cursor > 9223372036854775807 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if v.MaxDeltas < 1 || v.MaxDeltas > 256 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if v.MaxBytes < 1 || v.MaxBytes > 65536 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if v.WaitMs < 0 || v.WaitMs > 30000 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "request")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Request)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "cursor")
+	out = append(out, ':', ' ')
+	out = num(out, v.Cursor)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "max_deltas")
+	out = append(out, ':', ' ')
+	out = num(out, v.MaxDeltas)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "max_bytes")
+	out = append(out, ':', ' ')
+	out = num(out, v.MaxBytes)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "wait_ms")
+	out = append(out, ':', ' ')
+	out = num(out, v.WaitMs)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOAChatV4CancelArguments(out []byte, v *oaChatV4CancelArguments, depth int) []byte {
+	if n := len(v.Request); n < 1 || n > 128 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.Request {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "request")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Request)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
 func encOAPreloaderPreloadArguments(out []byte, v *oaPreloaderPreloadArguments, depth int) []byte {
 	out = append(out, '{')
 	out = append(out, '\n')
@@ -13896,6 +14497,54 @@ func encOAChatV3CancelResult(out []byte, v *oaChatV3CancelResult, depth int) []b
 	return append(out, '}')
 }
 
+func encOAChatV4GetHistoryWindowResult(out []byte, v *oaChatV4GetHistoryWindowResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encChatHistoryRead(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOAChatV4StartResult(out []byte, v *oaChatV4StartResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encChatAdmission(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOAChatV4ObserveResult(out []byte, v *oaChatV4ObserveResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encChatPage(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOAChatV4CancelResult(out []byte, v *oaChatV4CancelResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encChatCancellation(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
 func encOAPreloaderPreloadResult(out []byte, v *oaPreloaderPreloadResult, depth int) []byte {
 	out = append(out, '{')
 	out = append(out, '\n')
@@ -14481,6 +15130,10 @@ type reader struct {
 	depth   int
 	limit   int
 	ceiling int
+	// proven is the max_encoded a check proved for the value that ends
+	// before provenEnd; a nested value with a limit at least as large is
+	// no larger and is not scanned again.
+	proven, provenEnd int
 }
 
 func (r *reader) depthLimit() int {
@@ -14522,33 +15175,65 @@ func (r *reader) enter() error {
 	return nil
 }
 
+// str reads a string in one copy: a string without escapes is its own
+// spelling, and one with escapes decodes into a buffer of its spelled length,
+// which no decoding exceeds.
 func (r *reader) str() (string, error) {
 	if r.at() != '"' {
 		return "", r.refuse("wrong_type")
 	}
 	r.pos++
-	var out []byte
+	start := r.pos
+	escaped, err := r.scanString()
+	if err != nil {
+		return "", err
+	}
+	end := r.pos
+	if !escaped {
+		return string(r.buf[start : end-1]), nil
+	}
+	out := make([]byte, 0, end-1-start)
+	for r.pos = start; r.pos < end-1; {
+		if r.buf[r.pos] != '\\' {
+			out = append(out, r.buf[r.pos])
+			r.pos++
+			continue
+		}
+		if out, err = r.escape(out); err != nil {
+			return "", err
+		}
+	}
+	r.pos = end
+	return string(out), nil
+}
+
+// scanString checks a string's spelling after its opening quote and moves
+// past its closing quote, allocating nothing. Escapes decode to valid UTF-8
+// and are ASCII as spelled, so the spelled bytes are valid UTF-8 exactly when
+// the decoded ones are.
+func (r *reader) scanString() (escaped bool, err error) {
+	start := r.pos
 	for {
 		if r.pos >= len(r.buf) {
-			return "", r.refuse("malformed")
+			return false, r.refuse("malformed")
 		}
 		c := r.buf[r.pos]
 		switch {
 		case c == '"':
 			r.pos++
-			if !validUTF8(out) {
-				return "", r.refuse("bad_string")
+			if !validUTF8(r.buf[start : r.pos-1]) {
+				return false, r.refuse("bad_string")
 			}
-			return string(out), nil
+			return escaped, nil
 		case c < 0x20:
-			return "", r.refuse("bad_string")
+			return false, r.refuse("bad_string")
 		case c == '\\':
-			var err error
-			if out, err = r.escape(out); err != nil {
-				return "", err
+			escaped = true
+			var scratch [4]byte
+			if _, err := r.escape(scratch[:0]); err != nil {
+				return false, err
 			}
 		default:
-			out = append(out, c)
 			r.pos++
 		}
 	}
@@ -14854,7 +15539,11 @@ func (r *reader) skipValue() error {
 // re-emits. A number is walked, never converted, so a value no host type holds
 // survives the reader that carried it.
 func (r *reader) skipString() error {
-	_, err := r.str()
+	if r.at() != '"' {
+		return r.refuse("wrong_type")
+	}
+	r.pos++
+	_, err := r.scanString()
 	return err
 }
 
@@ -15244,6 +15933,9 @@ func (c *compactEncodedCounter) check(out []byte, limit int) {
 }
 
 func (r *reader) checkEncodedSize(limit int) error {
+	if r.proven > 0 && limit >= r.proven && r.pos < r.provenEnd {
+		return nil
+	}
 	depth, quoted, escaped, count := r.depth, false, false, 0
 	for i := r.pos; i < len(r.buf); i++ {
 		if i-r.pos >= max(limit, 1048576) {
@@ -15277,6 +15969,7 @@ func (r *reader) checkEncodedSize(limit int) error {
 			case '}', ']':
 				depth--
 				if depth <= r.depth {
+					r.proven, r.provenEnd = limit, i
 					return nil
 				}
 			}
@@ -17754,6 +18447,213 @@ func (r *reader) decodeChatOptions() (*ChatOptions, error) {
 	return v, nil
 }
 
+func (r *reader) decodeChatReasoningV4() (*ChatReasoningV4, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &ChatReasoningV4{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "level":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Level = ChatReasoningLevel(x)
+			case "budget":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.Budget = &x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	if v.Budget != nil {
+		if *v.Budget < 1 || *v.Budget > 1048576 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	return v, nil
+}
+
+func (r *reader) decodeChatOptionsV4() (*ChatOptionsV4, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.checkEncodedSize(1048576); err != nil {
+		return nil, err
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &ChatOptionsV4{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "max_output":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.MaxOutput = x
+			case "temperature":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.decodeTemperature()
+				if err != nil {
+					return nil, err
+				}
+				v.Temperature = x
+			case "stop":
+				if seen&4 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4
+				x, err := r.strList()
+				if err != nil {
+					return nil, err
+				}
+				v.Stop = x
+			case "json_schema":
+				if seen&8 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 8
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.JSONSchema = x
+			case "tool_choice":
+				if seen&16 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 16
+				x, err := r.decodeChatToolChoice()
+				if err != nil {
+					return nil, err
+				}
+				v.ToolChoice = x
+			case "parallel_tools":
+				if seen&32 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 32
+				x, err := r.boolean()
+				if err != nil {
+					return nil, err
+				}
+				v.ParallelTools = &x
+			case "reasoning":
+				if seen&64 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 64
+				x, err := r.decodeChatReasoningV4()
+				if err != nil {
+					return nil, err
+				}
+				v.Reasoning = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if v.MaxOutput < 0 || v.MaxOutput > 9223372036854775807 {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.Stop); n > 8 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, oaElement := range v.Stop {
+		if n := len(oaElement); n > 1048576 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.JSONSchema); n != 0 && (n < 1 || n > 1048576) {
+		return nil, r.refuse("bad_value")
+	}
+	return v, nil
+}
+
 func (r *reader) decodeChatPart() (*ChatPart, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
@@ -18868,6 +19768,338 @@ func (r *reader) decodeRequestV3() (*RequestV3, error) {
 				}
 				seen |= 4
 				x, err := r.decodeChatContent()
+				if err != nil {
+					return nil, err
+				}
+				v.Content = *x
+			case "model_ref":
+				if seen&8 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 8
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.ModelRef = x
+			case "conversation":
+				if seen&16 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 16
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Conversation = x
+			case "use":
+				if seen&32 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 32
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				word, ok := ParseChatUse(x)
+				if !ok {
+					return nil, r.refuse("bad_enum")
+				}
+				v.Use = &word
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&7 != 7 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.ModelRef); n != 0 && (n < 71 || n > 135) {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.Conversation); n != 0 && (n < 1 || n > 128) {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.Conversation {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if v.Use != nil {
+		if !(*v.Use).Known() {
+			return nil, r.refuse("bad_enum")
+		}
+	}
+	return v, nil
+}
+
+func (r *reader) decodeChatContentV4() (*ChatContentV4, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.checkEncodedSize(67108864); err != nil {
+		return nil, err
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &ChatContentV4{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "messages":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := decodeList(r, (*reader).decodeChatMessage)
+				if err != nil {
+					return nil, err
+				}
+				v.Messages = x
+			case "tools":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := decodeList(r, (*reader).decodeChatTool)
+				if err != nil {
+					return nil, err
+				}
+				v.Tools = x
+			case "options":
+				if seen&4 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4
+				x, err := r.decodeChatOptionsV4()
+				if err != nil {
+					return nil, err
+				}
+				v.Options = x
+			case "extensions":
+				if seen&8 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 8
+				x, err := r.strMap()
+				if err != nil {
+					return nil, err
+				}
+				v.Extensions = x
+			case "required_extensions":
+				if seen&16 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 16
+				x, err := r.strList()
+				if err != nil {
+					return nil, err
+				}
+				v.RequiredExtensions = x
+			case "guarantees":
+				if seen&32 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 32
+				x, err := r.strList()
+				if err != nil {
+					return nil, err
+				}
+				words := make([]ChatGuarantee, len(x))
+				for i, raw := range x {
+					words[i] = ChatGuarantee(raw)
+				}
+				v.Guarantees = words
+			case "credential":
+				if seen&64 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 64
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Credential = x
+			case "message_lists":
+				if seen&128 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 128
+				x, err := r.strList()
+				if err != nil {
+					return nil, err
+				}
+				v.MessageLists = x
+			case "tool_lists":
+				if seen&256 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 256
+				x, err := r.strList()
+				if err != nil {
+					return nil, err
+				}
+				v.ToolLists = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&33 != 33 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.Messages); n > 65536 {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.Tools); n > 4096 {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.Extensions); n > 1048576 {
+		return nil, r.refuse("bad_value")
+	}
+	for oaElement := range v.Extensions {
+		if n := len(oaElement); n < 1 || n > 128 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	for _, oaElement := range v.Extensions {
+		if n := len(oaElement); n > 67108864 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.RequiredExtensions); n > 1048576 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, oaElement := range v.RequiredExtensions {
+		if n := len(oaElement); n < 1 || n > 128 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.Guarantees); n > 4 {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.Credential); n != 0 && (n < 1 || n > 64) {
+		return nil, r.refuse("bad_value")
+	}
+	for i := 0; i < len(v.Credential); i++ {
+		if c := v.Credential[i]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-') {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.MessageLists); n > 8192 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, oaElement := range v.MessageLists {
+		if n := len(oaElement); n < 71 || n > 71 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.ToolLists); n > 8192 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, oaElement := range v.ToolLists {
+		if n := len(oaElement); n < 71 || n > 71 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	return v, nil
+}
+
+func (r *reader) decodeRequestV4() (*RequestV4, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.checkEncodedSize(67108864); err != nil {
+		return nil, err
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &RequestV4{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "identity":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeOAImported0()
+				if err != nil {
+					return nil, err
+				}
+				v.Identity = *x
+			case "target":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.decodeChatTarget()
+				if err != nil {
+					return nil, err
+				}
+				v.Target = *x
+			case "content":
+				if seen&4 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4
+				x, err := r.decodeChatContentV4()
 				if err != nil {
 					return nil, err
 				}
@@ -27276,6 +28508,287 @@ func (r *reader) decodeOAChatV3CancelArguments() (*oaChatV3CancelArguments, erro
 	return v, nil
 }
 
+func (r *reader) decodeOAChatV4GetHistoryWindowArguments() (*oaChatV4GetHistoryWindowArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaChatV4GetHistoryWindowArguments{}
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			_ = key
+			return nil, r.refuse("unknown_field")
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	return v, nil
+}
+
+func (r *reader) decodeOAChatV4StartArguments() (*oaChatV4StartArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaChatV4StartArguments{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "request":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeRequestV4()
+				if err != nil {
+					return nil, err
+				}
+				v.Request = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOAChatV4ObserveArguments() (*oaChatV4ObserveArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaChatV4ObserveArguments{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "request":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Request = x
+			case "cursor":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.Cursor = x
+			case "max_deltas":
+				if seen&4 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.MaxDeltas = x
+			case "max_bytes":
+				if seen&8 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 8
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.MaxBytes = x
+			case "wait_ms":
+				if seen&16 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 16
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.WaitMs = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&31 != 31 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.Request); n < 1 || n > 128 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.Request {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if v.Cursor < 0 || v.Cursor > 9223372036854775807 {
+		return nil, r.refuse("bad_value")
+	}
+	if v.MaxDeltas < 1 || v.MaxDeltas > 256 {
+		return nil, r.refuse("bad_value")
+	}
+	if v.MaxBytes < 1 || v.MaxBytes > 65536 {
+		return nil, r.refuse("bad_value")
+	}
+	if v.WaitMs < 0 || v.WaitMs > 30000 {
+		return nil, r.refuse("bad_value")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOAChatV4CancelArguments() (*oaChatV4CancelArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaChatV4CancelArguments{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "request":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Request = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.Request); n < 1 || n > 128 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.Request {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	return v, nil
+}
+
 func (r *reader) decodeOAPreloaderPreloadArguments() (*oaPreloaderPreloadArguments, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
@@ -31356,6 +32869,242 @@ func (r *reader) decodeOAChatV3CancelResult() (*oaChatV3CancelResult, error) {
 	return v, nil
 }
 
+func (r *reader) decodeOAChatV4GetHistoryWindowResult() (*oaChatV4GetHistoryWindowResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaChatV4GetHistoryWindowResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeChatHistoryRead()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOAChatV4StartResult() (*oaChatV4StartResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaChatV4StartResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeChatAdmission()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOAChatV4ObserveResult() (*oaChatV4ObserveResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaChatV4ObserveResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeChatPage()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOAChatV4CancelResult() (*oaChatV4CancelResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaChatV4CancelResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeChatCancellation()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
 func (r *reader) decodeOAPreloaderPreloadResult() (*oaPreloaderPreloadResult, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
@@ -34318,6 +36067,20 @@ func ToJSON(v any) (out []byte, err error) {
 			return nil, &Refusal{Word: "wrong_type"}
 		}
 		return encChatOptions(nil, v, 0), nil
+	case ChatReasoningV4:
+		return encChatReasoningV4(nil, &v, 0), nil
+	case *ChatReasoningV4:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encChatReasoningV4(nil, v, 0), nil
+	case ChatOptionsV4:
+		return encChatOptionsV4(nil, &v, 0), nil
+	case *ChatOptionsV4:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encChatOptionsV4(nil, v, 0), nil
 	case ChatPart:
 		return encChatPart(nil, &v, 0), nil
 	case *ChatPart:
@@ -34388,6 +36151,20 @@ func ToJSON(v any) (out []byte, err error) {
 			return nil, &Refusal{Word: "wrong_type"}
 		}
 		return encRequestV3(nil, v, 0), nil
+	case ChatContentV4:
+		return encChatContentV4(nil, &v, 0), nil
+	case *ChatContentV4:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encChatContentV4(nil, v, 0), nil
+	case RequestV4:
+		return encRequestV4(nil, &v, 0), nil
+	case *RequestV4:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encRequestV4(nil, v, 0), nil
 	case ChatTiming:
 		return encChatTiming(nil, &v, 0), nil
 	case *ChatTiming:
@@ -35168,6 +36945,34 @@ func FromJSON(data []byte, v any) error {
 		}
 		*p = *x
 		return nil
+	case *ChatReasoningV4:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeChatReasoningV4()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
+	case *ChatOptionsV4:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeChatOptionsV4()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
 	case *ChatPart:
 		if p == nil {
 			return &Refusal{Word: "wrong_type"}
@@ -35299,6 +37104,34 @@ func FromJSON(data []byte, v any) error {
 			return &Refusal{Word: "wrong_type"}
 		}
 		x, err := r.decodeRequestV3()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
+	case *ChatContentV4:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeChatContentV4()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
+	case *RequestV4:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeRequestV4()
 		if err != nil {
 			return err
 		}
@@ -36252,7 +38085,6 @@ func (r *reader) binary() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 	if len(text)%4 != 0 {
 		return nil, r.refuse("bad_binary")
 	}
@@ -36263,27 +38095,33 @@ func (r *reader) binary() ([]byte, error) {
 		for j := 0; j < 4; j++ {
 			c := text[i+j]
 			digit := -1
-			if c == '=' {
+			switch {
+			case c == '=':
 				if j < 2 || i+4 != len(text) {
 					return nil, r.refuse("bad_binary")
 				}
 				pad++
 				digit = 0
-			} else {
-				if pad != 0 {
-					return nil, r.refuse("bad_binary")
-				}
-				for k := 0; k < len(alphabet); k++ {
-					if alphabet[k] == c {
-						digit = k
-						break
-					}
-				}
+			case pad != 0:
+				return nil, r.refuse("bad_binary")
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= 'a' && c <= 'z':
+				digit = int(c-'a') + 26
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 52
+			case c == '+':
+				digit = 62
+			case c == '/':
+				digit = 63
 			}
 			if digit < 0 {
 				return nil, r.refuse("bad_binary")
 			}
 			v = (v << 6) | uint32(digit)
+		}
+		if pad == 1 && v&0xff != 0 || pad == 2 && v&0xffff != 0 {
+			return nil, r.refuse("bad_binary")
 		}
 		out = append(out, byte(v>>16))
 		if pad < 2 {
@@ -36292,9 +38130,6 @@ func (r *reader) binary() ([]byte, error) {
 		if pad == 0 {
 			out = append(out, byte(v))
 		}
-	}
-	if encodeBinary(out) != text {
-		return nil, r.refuse("bad_binary")
 	}
 	return out, nil
 }
@@ -37174,6 +39009,22 @@ func (d *ChatDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte)
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserve(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
+		}
 		h, done := d.handler(ctx, v)
 		defer done()
 		payload, err := d.invokeObserve(h, args)
@@ -37637,6 +39488,22 @@ func (d *ChatV2Dispatcher) ExchangeFrameContext(ctx context.Context, frame []byt
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserve(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
+		}
 		h, done := d.handler(ctx, v)
 		defer done()
 		payload, err := d.invokeObserve(h, args)
@@ -38049,7 +39916,7 @@ func (d *ChatV3Dispatcher) ServiceContract() string { return "abstraction.infere
 
 // DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
 func (d *ChatV3Dispatcher) DescribeServiceDefinitionHash() string {
-	return "sha256:11c2b2a03d3aaf6c0eb7fe3004fb8c1ee708147298bc371bd84bc6bb5e1f9d7a"
+	return "sha256:36e673e1c72282be0683378dee28491cf43637a8c3af79acaf346ab766648b49"
 }
 func (d *ChatV3Dispatcher) WriteFrame(frame []byte) error {
 	v, err := servicePayload(frame)
@@ -38136,6 +40003,22 @@ func (d *ChatV3Dispatcher) ExchangeFrameContext(ctx context.Context, frame []byt
 		r.ws()
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserve(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
 		}
 		h, done := d.handler(ctx, v)
 		defer done()
@@ -38285,6 +40168,526 @@ func (d *ChatV3Dispatcher) invokeCancel(h ChatV3, args *oaChatV3CancelArguments)
 	r := &reader{buf: []byte(payload), depth: 1}
 	r.ws()
 	if _, e := r.decodeOAChatV3CancelResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
+
+type ChatV4 interface {
+	GetHistoryWindow() (ChatHistoryRead, error)
+	Start(request RequestV4) (ChatAdmission, error)
+	Observe(request string, cursor, maxDeltas, maxBytes, waitMs int64) (ChatPage, error)
+	Cancel(request string) (ChatCancellation, error)
+}
+type ChatV4Transport interface {
+	FrameExchanger
+}
+type ChatV4Client struct{ transport ChatV4Transport }
+
+func NewChatV4Client(t ChatV4Transport) *ChatV4Client { return &ChatV4Client{transport: t} }
+
+type ChatV4Dispatcher struct {
+	Handler ChatV4
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) ChatV4
+}
+
+func (d *ChatV4Dispatcher) handler(ctx context.Context, v *oaServiceFrame) (ChatV4, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *ChatV4Client) WithContext(ctx context.Context) *ChatV4Client {
+	return &ChatV4Client{transport: withContext(c.transport, ctx)}
+}
+func (d *ChatV4Dispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
+	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
+		return "see", true
+	}
+	if contract == "abstraction.facade/endpoint@2" && method == "Describe" {
+		return "see", true
+	}
+	if contract != d.ServiceContract() {
+		return "local", false
+	}
+	switch method {
+	case "GetHistoryWindow":
+		return "call", true
+	case "Start":
+		return "call", true
+	case "Observe":
+		return "call", true
+	case "Cancel":
+		return "call", true
+	}
+	return "local", false
+}
+func (c *ChatV4Client) GetHistoryWindow() (result ChatHistoryRead, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaChatV4GetHistoryWindowArguments{}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.inference/chat@4", Method: "GetHistoryWindow", Arguments: Raw(encOAChatV4GetHistoryWindowArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaChatV4GetHistoryWindowResult
+	decoded, err = r.decodeOAChatV4GetHistoryWindowResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	if (decoded.Value.Outcome.String() == "available") != (decoded.Value.Window != nil) {
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	result = decoded.Value
+	return
+}
+func (c *ChatV4Client) Start(request RequestV4) (result ChatAdmission, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaChatV4StartArguments{Request: request}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.inference/chat@4", Method: "Start", Arguments: Raw(encOAChatV4StartArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaChatV4StartResult
+	decoded, err = r.decodeOAChatV4StartResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	result = decoded.Value
+	return
+}
+func (c *ChatV4Client) Observe(request string, cursor, maxDeltas, maxBytes, waitMs int64) (result ChatPage, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaChatV4ObserveArguments{Request: request, Cursor: cursor, MaxDeltas: maxDeltas, MaxBytes: maxBytes, WaitMs: waitMs}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.inference/chat@4", Method: "Observe", Arguments: Raw(encOAChatV4ObserveArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaChatV4ObserveResult
+	decoded, err = r.decodeOAChatV4ObserveResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	result = decoded.Value
+	return
+}
+func (c *ChatV4Client) Cancel(request string) (result ChatCancellation, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaChatV4CancelArguments{Request: request}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.inference/chat@4", Method: "Cancel", Arguments: Raw(encOAChatV4CancelArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaChatV4CancelResult
+	decoded, err = r.decodeOAChatV4CancelResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	result = decoded.Value
+	return
+}
+
+// DescribeService is this dispatcher's service as abstraction.facade/endpoint@1 Describe lists it:
+// ready unless its handler implements Ready() (bool, string) and reports otherwise.
+func (d *ChatV4Dispatcher) DescribeService() (contract string, ready bool, why string) {
+	if h, ok := d.Handler.(interface{ Ready() (bool, string) }); ok {
+		if ready, why = h.Ready(); ready {
+			why = ""
+		}
+		return "abstraction.inference/chat@4", ready, why
+	}
+	return "abstraction.inference/chat@4", true, ""
+}
+
+// DescribeServiceMetadata returns optional handler display facts for Describe.
+// They grant no authority and do not change service admission.
+func (d *ChatV4Dispatcher) DescribeServiceMetadata() (guarantees []string, capabilities map[string]string) {
+	if h, ok := d.Handler.(interface {
+		DescribeMetadata() ([]string, map[string]string)
+	}); ok {
+		return h.DescribeMetadata()
+	}
+	return nil, nil
+}
+
+// ServiceContract is the wire name ServeEndpoint routes this dispatcher's frames by.
+func (d *ChatV4Dispatcher) ServiceContract() string { return "abstraction.inference/chat@4" }
+
+// DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
+func (d *ChatV4Dispatcher) DescribeServiceDefinitionHash() string {
+	return "sha256:dc92cf6553526d0e366c319306a58a5a8375815f8f83922fd9983903397ca268"
+}
+func (d *ChatV4Dispatcher) WriteFrame(frame []byte) error {
+	v, err := servicePayload(frame)
+	if err != nil {
+		return err
+	}
+	if v.Service != "abstraction.inference/chat@4" {
+		return DispatchError("unknown_service")
+	}
+	switch v.Method {
+	case "GetHistoryWindow":
+		return DispatchError("wrong_mode")
+	case "Start":
+		return DispatchError("wrong_mode")
+	case "Observe":
+		return DispatchError("wrong_mode")
+	case "Cancel":
+		return DispatchError("wrong_mode")
+	default:
+		return DispatchError("unknown_method")
+	}
+}
+
+// ExchangeFrame answers one request frame outside any transport call.
+func (d *ChatV4Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *ChatV4Dispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
+	v, err := servicePayload(frame)
+	if err != nil {
+		return nil, err
+	}
+	if v.Service == EndpointContract {
+		return DescribeEndpoint(frame, "", "", d)
+	}
+	if v.Service == EndpointV2Contract {
+		return DescribeEndpoint(frame, "", "", d)
+	}
+	if v.Service != "abstraction.inference/chat@4" {
+		return serviceReply(v, "", DispatchError("unknown_service"))
+	}
+	switch v.Method {
+	case "GetHistoryWindow":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOAChatV4GetHistoryWindowArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeGetHistoryWindow(h, args)
+		return serviceReply(v, payload, err)
+	case "Start":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOAChatV4StartArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStart(h, args)
+		return serviceReply(v, payload, err)
+	case "Observe":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOAChatV4ObserveArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserve(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserve(h, args)
+		return serviceReply(v, payload, err)
+	case "Cancel":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOAChatV4CancelArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCancel(h, args)
+		return serviceReply(v, payload, err)
+	default:
+		return serviceReply(v, "", DispatchError("unknown_method"))
+	}
+}
+func (d *ChatV4Dispatcher) invokeGetHistoryWindow(h ChatV4, args *oaChatV4GetHistoryWindowArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.inference/chat@4", "GetHistoryWindow", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result ChatHistoryRead
+	result, err = h.GetHistoryWindow()
+	if err != nil {
+		return
+	}
+	if (result.Outcome.String() == "available") != (result.Window != nil) {
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	value := oaChatV4GetHistoryWindowResult{Value: result}
+	payload = Raw(encOAChatV4GetHistoryWindowResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOAChatV4GetHistoryWindowResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
+func (d *ChatV4Dispatcher) invokeStart(h ChatV4, args *oaChatV4StartArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.inference/chat@4", "Start", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result ChatAdmission
+	result, err = h.Start(args.Request)
+	if err != nil {
+		return
+	}
+	value := oaChatV4StartResult{Value: result}
+	payload = Raw(encOAChatV4StartResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOAChatV4StartResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
+func (d *ChatV4Dispatcher) invokeObserve(h ChatV4, args *oaChatV4ObserveArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.inference/chat@4", "Observe", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result ChatPage
+	result, err = h.Observe(args.Request, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
+	if err != nil {
+		return
+	}
+	value := oaChatV4ObserveResult{Value: result}
+	payload = Raw(encOAChatV4ObserveResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOAChatV4ObserveResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
+func (d *ChatV4Dispatcher) invokeCancel(h ChatV4, args *oaChatV4CancelArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.inference/chat@4", "Cancel", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result ChatCancellation
+	result, err = h.Cancel(args.Request)
+	if err != nil {
+		return
+	}
+	value := oaChatV4CancelResult{Value: result}
+	payload = Raw(encOAChatV4CancelResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOAChatV4CancelResult(); e != nil {
 		payload = ""
 		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 		return
@@ -39063,6 +41466,22 @@ func (d *TranscriptionDispatcher) ExchangeFrameContext(ctx context.Context, fram
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserve(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
+		}
 		h, done := d.handler(ctx, v)
 		defer done()
 		payload, err := d.invokeObserve(h, args)
@@ -39558,6 +41977,22 @@ func (d *SpeechDispatcher) ExchangeFrameContext(ctx context.Context, frame []byt
 		r.ws()
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserve(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
 		}
 		h, done := d.handler(ctx, v)
 		defer done()
@@ -40102,6 +42537,22 @@ func (d *LiveDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte)
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserve(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
+		}
 		h, done := d.handler(ctx, v)
 		defer done()
 		payload, err := d.invokeObserve(h, args)
@@ -40584,6 +43035,22 @@ func (d *ImageDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserve(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
+		}
 		h, done := d.handler(ctx, v)
 		defer done()
 		payload, err := d.invokeObserve(h, args)
@@ -41046,6 +43513,22 @@ func (d *ImageV2Dispatcher) ExchangeFrameContext(ctx context.Context, frame []by
 		r.ws()
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserve(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
 		}
 		h, done := d.handler(ctx, v)
 		defer done()
@@ -42617,6 +45100,22 @@ func (d *OperatorDispatcher) ExchangeFrameContext(ctx context.Context, frame []b
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
+		if w, ok := ctx.Value("openabstractions.declared-wait").(interface {
+			DeclaredWait(time.Duration, func(bool) error) error
+		}); ok {
+			var payload Raw
+			err = w.DeclaredWait(time.Duration(args.WaitMs)*time.Millisecond, func(expired bool) error {
+				if expired {
+					args.WaitMs = 0
+				}
+				h, done := d.handler(ctx, v)
+				defer done()
+				var e error
+				payload, e = d.invokeObserveOperator(h, args)
+				return e
+			})
+			return serviceReply(v, payload, err)
+		}
 		h, done := d.handler(ctx, v)
 		defer done()
 		payload, err := d.invokeObserveOperator(h, args)
@@ -43951,7 +46450,7 @@ func (d *SelectionOperatorV2Dispatcher) invokeDeleteAccountDefault(h SelectionOp
 	return
 }
 
-// NewIdempotencyKey returns a fresh key for the keyed methods of abstraction.inference/chat@3: 32 base64url characters from 24 random bytes.
+// NewIdempotencyKey returns a fresh key for the keyed methods of abstraction.inference/chat@3, abstraction.inference/chat@4: 32 base64url characters from 24 random bytes.
 // Keep the key to retry the same request; a new operation needs a new key.
 func NewIdempotencyKey() (string, error) {
 	var nonce [24]byte
@@ -44085,6 +46584,16 @@ func EncodeChatOptionsAt(v *ChatOptions,depth int)[]byte{if depth<0||depth>=64{p
 func EncodeChatOptions(v *ChatOptions)[]byte{return append(EncodeChatOptionsAt(v,0),"\n"...)}
 func DecodeChatOptions(in []byte)(*ChatOptions,error){v,n,e:=DecodeChatOptionsAt(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
 
+func DecodeChatReasoningV4At(in []byte,depth,limit int)(*ChatReasoningV4,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeChatReasoningV4();return v,r.pos,e}
+func EncodeChatReasoningV4At(v *ChatReasoningV4,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encChatReasoningV4(nil,v,depth);if _,_,e:=DecodeChatReasoningV4At(out,depth,64);e!=nil{panic(e)};return out}
+func EncodeChatReasoningV4(v *ChatReasoningV4)[]byte{return append(EncodeChatReasoningV4At(v,0),"\n"...)}
+func DecodeChatReasoningV4(in []byte)(*ChatReasoningV4,error){v,n,e:=DecodeChatReasoningV4At(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
+
+func DecodeChatOptionsV4At(in []byte,depth,limit int)(*ChatOptionsV4,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeChatOptionsV4();return v,r.pos,e}
+func EncodeChatOptionsV4At(v *ChatOptionsV4,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encChatOptionsV4(nil,v,depth);if _,_,e:=DecodeChatOptionsV4At(out,depth,64);e!=nil{panic(e)};return out}
+func EncodeChatOptionsV4(v *ChatOptionsV4)[]byte{return append(EncodeChatOptionsV4At(v,0),"\n"...)}
+func DecodeChatOptionsV4(in []byte)(*ChatOptionsV4,error){v,n,e:=DecodeChatOptionsV4At(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
+
 func DecodeChatPartAt(in []byte,depth,limit int)(*ChatPart,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeChatPart();return v,r.pos,e}
 func EncodeChatPartAt(v *ChatPart,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encChatPart(nil,v,depth);if _,_,e:=DecodeChatPartAt(out,depth,64);e!=nil{panic(e)};return out}
 func EncodeChatPart(v *ChatPart)[]byte{return append(EncodeChatPartAt(v,0),"\n"...)}
@@ -44134,6 +46643,16 @@ func DecodeRequestV3At(in []byte,depth,limit int)(*RequestV3,int,error){r:=&read
 func EncodeRequestV3At(v *RequestV3,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encRequestV3(nil,v,depth);if _,_,e:=DecodeRequestV3At(out,depth,64);e!=nil{panic(e)};return out}
 func EncodeRequestV3(v *RequestV3)[]byte{return append(EncodeRequestV3At(v,0),"\n"...)}
 func DecodeRequestV3(in []byte)(*RequestV3,error){v,n,e:=DecodeRequestV3At(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
+
+func DecodeChatContentV4At(in []byte,depth,limit int)(*ChatContentV4,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeChatContentV4();return v,r.pos,e}
+func EncodeChatContentV4At(v *ChatContentV4,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encChatContentV4(nil,v,depth);if _,_,e:=DecodeChatContentV4At(out,depth,64);e!=nil{panic(e)};return out}
+func EncodeChatContentV4(v *ChatContentV4)[]byte{return append(EncodeChatContentV4At(v,0),"\n"...)}
+func DecodeChatContentV4(in []byte)(*ChatContentV4,error){v,n,e:=DecodeChatContentV4At(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
+
+func DecodeRequestV4At(in []byte,depth,limit int)(*RequestV4,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeRequestV4();return v,r.pos,e}
+func EncodeRequestV4At(v *RequestV4,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encRequestV4(nil,v,depth);if _,_,e:=DecodeRequestV4At(out,depth,64);e!=nil{panic(e)};return out}
+func EncodeRequestV4(v *RequestV4)[]byte{return append(EncodeRequestV4At(v,0),"\n"...)}
+func DecodeRequestV4(in []byte)(*RequestV4,error){v,n,e:=DecodeRequestV4At(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
 
 func DecodeChatTimingAt(in []byte,depth,limit int)(*ChatTiming,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeChatTiming();return v,r.pos,e}
 func EncodeChatTimingAt(v *ChatTiming,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encChatTiming(nil,v,depth);if _,_,e:=DecodeChatTimingAt(out,depth,64);e!=nil{panic(e)};return out}

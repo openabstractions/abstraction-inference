@@ -61,15 +61,29 @@ func newUpstream(t *testing.T) *upstream {
 		raw, _ := io.ReadAll(r.Body)
 		body := string(raw)
 		u.last.Store(body)
+		if strings.Contains(body, "too long for the model") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error","n_prompt_tokens":90000,"n_ctx":4096}}`))
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher := w.(http.Flusher)
 		send := func(data string) { fmt.Fprintf(w, "data: %s\n\n", data); flusher.Flush() }
 		switch {
+		case strings.Contains(body, "answer until stopped"):
+			send(`{"choices":[{"delta":{"content":"Started"}}]}`)
+			<-r.Context().Done()
+			return
 		case strings.Contains(body, "answer at length"):
 			for range 64 {
 				send(`{"choices":[{"delta":{"content":"` + strings.Repeat("x", 64<<10) + `"}}]}`)
 			}
 			send(`{"choices":[{"delta":{},"finish_reason":"stop"}]}`)
+		case strings.Contains(body, "think and call") && !strings.Contains(body, `"role":"tool"`):
+			send(`{"choices":[{"delta":{"reasoning_content":"Planning the call."}}]}`)
+			send(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_think","type":"function","function":{"name":"look","arguments":"{}"}}]}}]}`)
+			send(`{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9,"completion_tokens":4}}`)
 		case strings.Contains(body, "think first"):
 			send(`{"choices":[{"delta":{"reasoning_content":"Weighing "}}]}`)
 			send(`{"choices":[{"delta":{"reasoning_content":"it."}}]}`)
@@ -192,6 +206,8 @@ type fixtureOptions struct {
 	wait    func(context.Context, *router.Host, string) inference.ExecutionPreparation
 	caps    *router.ModelCapabilities
 	content *memContent
+	// stage, with content, stores a chat's inputs as its body arrives.
+	stage bool
 	// ps is the fake host's /api/ps answer, empty for nothing loaded.
 	ps string
 	// origins are the extension origins the window admits; apiOnly opens
@@ -223,10 +239,11 @@ func setupWith(t *testing.T, o fixtureOptions) *fixture {
 		}
 	}
 	var resolve inference.ContentResolver
+	var storedText inference.StoredTextReader
 	if o.content != nil {
-		resolve = o.content.read
+		resolve, storedText = o.content.read, o.content.openText
 	}
-	provider, err := inference.New(inference.Config{Router: r, SurveyAge: time.Hour, Record: record, WaitExecution: wait, ResolveContent: resolve,
+	provider, err := inference.New(inference.Config{Router: r, SurveyAge: time.Hour, Record: record, WaitExecution: wait, ResolveContent: resolve, StoredText: storedText,
 		LocalHTTP: func(_ context.Context, selected *router.Host) (*http.Client, error) {
 			// This fixture owns the model server and its client.
 			if selected.Name != host.Name || selected.Base != f.up.server.URL {
@@ -281,6 +298,9 @@ func setupWith(t *testing.T, o fixtureOptions) *fixture {
 		OnError: func(err error) { t.Log(err) }, ExtensionOrigins: o.origins, APIOnly: o.apiOnly}
 	if o.content != nil {
 		cfg.StoreContent, cfg.ReadContent = o.content.write, o.content.read
+		if o.stage {
+			cfg.StageInput = o.content.stage
+		}
 	}
 	f.window, err = Listen("127.0.0.1:0", cfg)
 	if err != nil {
@@ -566,7 +586,7 @@ type movedBound struct {
 
 func (m *movedBound) Subject() inference.Subject { return m.subject }
 func (m *movedBound) Rung() string               { return "tcp-loopback/fixture user=bound process=bound path=bound" }
-func (m *movedBound) Peer() *identity.Peer       { return nil }
+func (m *movedBound) Peer() *identity.Peer       { return fixturePeer }
 func (m *movedBound) Close() error               { return nil }
 func (m *movedBound) Recheck() error {
 	if m.checks.Add(1) > 1 {
@@ -604,7 +624,7 @@ type nopChat struct{}
 func (nopChat) GetChatHistoryWindow(inference.Subject) wire.ChatHistoryRead {
 	return wire.ChatHistoryRead{Outcome: wire.ChatHistoryOutcomeAvailable, Window: &client.HistoryWindow{LogicalOwner: "test", HistoryEpoch: "epoch"}}
 }
-func (nopChat) StartV3(context.Context, inference.Subject, wire.RequestV3) wire.ChatAdmission {
+func (nopChat) StartV4(context.Context, inference.Subject, wire.RequestV4) wire.ChatAdmission {
 	return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable}
 }
 func (nopChat) ObserveV3(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.ChatPage {
@@ -731,9 +751,9 @@ type countingChat struct {
 	starts atomic.Int64
 }
 
-func (c *countingChat) StartV3(ctx context.Context, s inference.Subject, r wire.RequestV3) wire.ChatAdmission {
+func (c *countingChat) StartV4(ctx context.Context, s inference.Subject, r wire.RequestV4) wire.ChatAdmission {
 	c.starts.Add(1)
-	return c.nopChat.StartV3(ctx, s, r)
+	return c.nopChat.StartV4(ctx, s, r)
 }
 
 // A keep-alive connection whose code verdict has outlived its five minutes

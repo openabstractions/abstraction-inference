@@ -22,7 +22,7 @@ func (p *Provider) runNativeImage(ctx context.Context, op *operation, req wire.I
 	}
 	for digest, input := range inputs {
 		requestID := op.id + "-" + digest[7:19]
-		if err := mediationcontent.Upload(ctx, transport, requestID, digest, input.mediaType, input.data, p.cfg.MaxImageBytes); err != nil {
+		if err := mediationcontent.Upload(ctx, transport, requestID, digest, input.mediaType, input.data, int64(len(input.data))); err != nil {
 			if ctx.Err() != nil {
 				return imageFailure(wire.ReplyOutcomeCancelled, "caller")
 			}

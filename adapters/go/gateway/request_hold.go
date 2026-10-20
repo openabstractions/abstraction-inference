@@ -97,20 +97,7 @@ func (w *Window) readWeighed(rw http.ResponseWriter, r *http.Request, b Bound, l
 	if r.ContentLength > limit {
 		return nil, &http.MaxBytesError{Limit: limit}
 	}
-	held := requestHoldOf(r)
-	var caller listen.RequestCaller
-	if peer := b.Peer(); peer != nil {
-		caller = listen.CallerOf(peer)
-	}
-	// take counts n bytes in place of what the request counted before.
-	take := func(n int64) error {
-		held.keep()()
-		release, err := w.cfg.Requests.Take(caller, n)
-		if err == nil {
-			held.release = release
-		}
-		return err
-	}
+	take := w.requestTaker(r, b)
 	body := &countedBody{from: http.MaxBytesReader(rw, r.Body, limit), stated: r.ContentLength, limit: limit,
 		count: take, pace: func() { w.paceBody(rw) }, held: limit <= MaxBodyBytes}
 	data, err := io.ReadAll(body)

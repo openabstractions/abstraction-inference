@@ -86,7 +86,7 @@ func TestChat3RetryAfterActualResponseOnlyUnavailableNoRetry(t *testing.T) {
 				req := wire.Request{}
 				if origin == "anthropic-opaque" {
 					req.Messages = []wire.Message{{Role: wire.RoleAssistant, Parts: []wire.Part{{Kind: wire.PartKindText, Text: "prior answer"}}}}
-					ctx = withChat3Replay(ctx, []wire.ChatMessage{{Role: wire.RoleAssistant, Reasoning: []wire.ChatReplay{{Seal: wire.ReasoningSeal{Origin: router.WireAnthropicMessages, Bytes: []byte(`{"type":"redacted_thinking","data":"opaque"}`)}}}}}, nil)
+					ctx = withChat3Replay(ctx, []wire.ChatMessage{{Role: wire.RoleAssistant, Reasoning: []wire.ChatReplay{{Seal: wire.ReasoningSeal{Origin: router.WireAnthropicMessages, Bytes: []byte(`{"type":"redacted_thinking","data":"opaque"}`)}}}}}, false, nil)
 				}
 				sink := chat3Sink{Now: func() time.Time { return now }}
 				host := &router.Host{Base: server.URL, Chat: "/chat"}
@@ -120,7 +120,7 @@ func TestChat3RetryObserverLeavesLegacyPostReplyUnchanged(t *testing.T) {
 		w.WriteHeader(503)
 	}))
 	defer server.Close()
-	response, reply := post(context.Background(), server.Client(), server.URL, map[string]any{"model": "m"}, nil)
+	response, reply := post(context.Background(), server.Client(), server.URL, map[string]any{"model": "m"}, nil, true)
 	if response != nil || reply == nil || reply.Outcome != wire.ReplyOutcomeUnavailable || reply.Reason != "upstream:503" || calls.Load() != 1 {
 		t.Fatalf("legacy result %+v calls %d", reply, calls.Load())
 	}

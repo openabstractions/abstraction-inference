@@ -1,0 +1,419 @@
+{
+ "about": "What a chat client makes of each content-store failure while it stores chat lists. how: answer is the call's outcome word, status is a transport status the native connector threw (2 Disconnected, 3 IoError, 10 OpenIoError, 8 Untrusted), thrown is another error with that code, stalled is an append answered accepted with the offset it was sent, a store that took the bytes without moving past them. kind: unavailable is retried by the caller; refused ends the request with the store's word and is not retried; cannot_travel is a request no store takes; full and forbidden are their own answers. A commit that mismatched stores the piece once more; the row describes every try answering the same.",
+ "rows": [
+  {
+   "call": "append",
+   "how": "stalled",
+   "answer": "accepted",
+   "kind": "unavailable"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "unavailable",
+   "kind": "unavailable"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "unavailable",
+   "kind": "unavailable"
+  },
+  {
+   "call": "append",
+   "how": "answer",
+   "answer": "unavailable",
+   "kind": "unavailable"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "unavailable",
+   "kind": "unavailable"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "busy",
+   "kind": "unavailable"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "busy",
+   "kind": "unavailable"
+  },
+  {
+   "call": "append",
+   "how": "answer",
+   "answer": "busy",
+   "kind": "unavailable"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "busy",
+   "kind": "unavailable"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "gap",
+   "kind": "unavailable"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "gap",
+   "kind": "unavailable"
+  },
+  {
+   "call": "append",
+   "how": "answer",
+   "answer": "gap",
+   "kind": "unavailable"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "gap",
+   "kind": "unavailable"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "out_of_order",
+   "kind": "unavailable"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "out_of_order",
+   "kind": "unavailable"
+  },
+  {
+   "call": "append",
+   "how": "answer",
+   "answer": "out_of_order",
+   "kind": "unavailable"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "out_of_order",
+   "kind": "unavailable"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "incomplete",
+   "kind": "unavailable"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "incomplete",
+   "kind": "unavailable"
+  },
+  {
+   "call": "append",
+   "how": "answer",
+   "answer": "incomplete",
+   "kind": "unavailable"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "incomplete",
+   "kind": "unavailable"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "unsupported",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "unsupported",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "append",
+   "how": "answer",
+   "answer": "unsupported",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "unsupported",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "too_large",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "too_large",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "append",
+   "how": "answer",
+   "answer": "too_large",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "too_large",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "invalid",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "invalid",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "append",
+   "how": "answer",
+   "answer": "invalid",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "invalid",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "conflict",
+   "kind": "refused"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "failed",
+   "kind": "refused"
+  },
+  {
+   "call": "missing",
+   "how": "status",
+   "answer": "2",
+   "kind": "unavailable"
+  },
+  {
+   "call": "missing",
+   "how": "status",
+   "answer": "3",
+   "kind": "unavailable"
+  },
+  {
+   "call": "missing",
+   "how": "status",
+   "answer": "10",
+   "kind": "unavailable"
+  },
+  {
+   "call": "missing",
+   "how": "status",
+   "answer": "8",
+   "kind": "refused"
+  },
+  {
+   "call": "missing",
+   "how": "thrown",
+   "answer": "timeout",
+   "kind": "refused"
+  },
+  {
+   "call": "missing",
+   "how": "thrown",
+   "answer": "unknown_method",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "conflict",
+   "kind": "refused"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "failed",
+   "kind": "refused"
+  },
+  {
+   "call": "begin",
+   "how": "status",
+   "answer": "2",
+   "kind": "unavailable"
+  },
+  {
+   "call": "begin",
+   "how": "status",
+   "answer": "3",
+   "kind": "unavailable"
+  },
+  {
+   "call": "begin",
+   "how": "status",
+   "answer": "10",
+   "kind": "unavailable"
+  },
+  {
+   "call": "begin",
+   "how": "status",
+   "answer": "8",
+   "kind": "refused"
+  },
+  {
+   "call": "begin",
+   "how": "thrown",
+   "answer": "timeout",
+   "kind": "refused"
+  },
+  {
+   "call": "begin",
+   "how": "thrown",
+   "answer": "unknown_method",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "append",
+   "how": "answer",
+   "answer": "conflict",
+   "kind": "refused"
+  },
+  {
+   "call": "append",
+   "how": "answer",
+   "answer": "failed",
+   "kind": "refused"
+  },
+  {
+   "call": "append",
+   "how": "status",
+   "answer": "2",
+   "kind": "unavailable"
+  },
+  {
+   "call": "append",
+   "how": "status",
+   "answer": "3",
+   "kind": "unavailable"
+  },
+  {
+   "call": "append",
+   "how": "status",
+   "answer": "10",
+   "kind": "unavailable"
+  },
+  {
+   "call": "append",
+   "how": "status",
+   "answer": "8",
+   "kind": "refused"
+  },
+  {
+   "call": "append",
+   "how": "thrown",
+   "answer": "timeout",
+   "kind": "refused"
+  },
+  {
+   "call": "append",
+   "how": "thrown",
+   "answer": "unknown_method",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "conflict",
+   "kind": "refused"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "failed",
+   "kind": "refused"
+  },
+  {
+   "call": "commit",
+   "how": "status",
+   "answer": "2",
+   "kind": "unavailable"
+  },
+  {
+   "call": "commit",
+   "how": "status",
+   "answer": "3",
+   "kind": "unavailable"
+  },
+  {
+   "call": "commit",
+   "how": "status",
+   "answer": "10",
+   "kind": "unavailable"
+  },
+  {
+   "call": "commit",
+   "how": "status",
+   "answer": "8",
+   "kind": "refused"
+  },
+  {
+   "call": "commit",
+   "how": "thrown",
+   "answer": "timeout",
+   "kind": "refused"
+  },
+  {
+   "call": "commit",
+   "how": "thrown",
+   "answer": "unknown_method",
+   "kind": "cannot_travel"
+  },
+  {
+   "call": "commit",
+   "how": "answer",
+   "answer": "mismatch",
+   "kind": "refused"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "exhausted",
+   "kind": "full"
+  },
+  {
+   "call": "begin",
+   "how": "answer",
+   "answer": "forbidden",
+   "kind": "forbidden"
+  },
+  {
+   "call": "missing",
+   "how": "answer",
+   "answer": "forbidden",
+   "kind": "forbidden"
+  }
+ ]
+}

@@ -75,7 +75,7 @@ func (p *Provider) StartV2(ctx context.Context, subject Subject, request wire.Re
 			req.Guarantees = []wire.RequestGuarantee{wire.RequestGuaranteeLocalOnly}
 			req.Credential = ""
 		}
-		if reason := validate(req); reason != "" {
+		if reason := validateWith(req, ctx.Value(chat3RunKey{}) != nil, chat3HasLists(ctx)); reason != "" {
 			return refuse(wire.StartOutcomeInvalid, reason)
 		}
 		host, model, routeReason, unavailable := p.pickCandidate(selectionCtx, candidate, router.ProfileChat, i == 0)
@@ -137,7 +137,7 @@ func (p *Provider) recordSelectionRefusal(ctx context.Context, subject Subject, 
 		Model: model, Family: familyOf(model), Outcome: outcome.String(), Reason: reason,
 		Domain: via.domain, Claim: via.claim}
 	if state, _ := ctx.Value(chat3RunKey{}).(*chat3Run); state != nil {
-		r.ChatVersion = 3
+		r.ChatVersion = state.version
 	}
 	note.apply(&r)
 	p.record(r)

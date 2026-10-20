@@ -19,7 +19,8 @@ interface FrameTransport {
 // retained_deltas deltas stay readable. Every refusal carries the same reason
 // words as Reply, an empty operation, host and model, and zero bounds.
 // exhausted means the caller's concurrent operations are at the provider's
-// bound.
+// bound. unavailable may carry integration_update:<app>: an installed
+// integration that brings this capability waits for its update.
 export interface Admission {
   outcome: StartOutcome;
   reason: string;
@@ -215,6 +216,50 @@ export interface ChatContent {
   credential: string;
 }
 
+// chat@4 content, as ChatContent, with options in ChatOptionsV4 and stored
+// message lists. A stored list of earlier chat messages, named sha256: and the
+// 64 lowercase hex digits of the SHA-256 of its bytes. The bytes are [ , each
+// message as a generated OpenAbstractions client writes it in a request, joined
+// by commas, and ], with no spaces and no final newline: at least one message
+// and at most 1,048,576 bytes. OpenAbstractions client libraries cut, store and
+// name the lists inside Start. A client of its own asks the storage content
+// reader which lists it lacks (Missing), then stores those with the content
+// writer (Begin, Append, Commit). Only requests from the program that stored a
+// list can use it, and the store drops it about ten minutes after its last use.
+// message_lists are earlier messages stored ahead of the request, oldest list
+// first, and messages follow them. messages holds at least the newest message,
+// or is empty when the newest message ends the last message list; a request
+// with neither messages nor message_lists is invalid with reason messages:none.
+// tool_lists are tools stored the same way, each list [ , each tool as a
+// generated client writes it, joined by commas, and ]; tools follow the listed
+// tools. A list passes 1,048,576 bytes only when it holds one item that alone
+// passes one frame. A list that is missing, or that another program stored,
+// makes Start answer invalid with reason content:unknown; store it again and
+// send again. Extensions retain <owner>/<name> keys up to 128 bytes; their
+// value and entry-count ceilings derive from the one-frame input limit,
+// independently enforced over the whole request. Guarantees are distinct and
+// required extensions must name present keys. For selection_policy, credential
+// stays empty and guarantees contains only distinct local_only and
+// free_capacity caller restrictions; duplicate, hosted_allowed or any other
+// inline policy guarantee is invalid. Free_capacity is retained through native
+// and remote relays and a model server without enforcement refuses before
+// effects. This restriction intersects the stored candidate and the endpoint
+// placement through the existing caller-guarantee owner. A hosted candidate
+// refuses before survey, credential or admission and never falls back to
+// another candidate. Facade service scope alone never protects model placement.
+// Stored candidates retain authority, subject to live rights and budget checks.
+export interface ChatContentV4 {
+  messages: ChatMessage[];
+  tools: ChatTool[];
+  options: ChatOptionsV4 | null;
+  extensions: { [key: string]: string };
+  requiredExtensions: string[];
+  guarantees: Array<ChatGuarantee | (string & {})>;
+  credential: string;
+  messageLists: string[];
+  toolLists: string[];
+}
+
 // A chat@3 tagged event union: exactly the payload named by kind is present.
 // Operation sequence starts at zero without gaps and reuses the operation
 // cursor. Progress is separate from content blocks. Every event fits IPC-F1;
@@ -252,9 +297,13 @@ export interface ChatHistoryRead {
 // distinct from output reasoning blocks. Images carry a CONV-T3
 // sha256:lowercase-hex or sha512:lowercase-hex reference, never image bytes,
 // and one of image/png, image/jpeg, image/gif or image/webp. Tool name retains
-// its 64-byte grammar; text, call id and argument ceilings are the largest
-// request an endpoint may state. The service checks kind-specific fields before
-// any lookup or spend. Old Part is unchanged.
+// its 64-byte grammar; text, call id and arguments hold at most 1,048,576
+// bytes. The service checks kind-specific fields before any lookup or spend.
+// Old Part is unchanged. In chat@4, a text, tool_call or tool_result part may
+// name its text or arguments by digest instead: sha256: and 64 lowercase hex
+// digits of their UTF-8 bytes, stored as a message list is. Leave media_type
+// empty; a tool_call keeps call_id and name. chat@3 refuses such a part as
+// invalid (part:text).
 export interface ChatInputPart {
   kind: PartKind;
   text: string;
@@ -298,6 +347,26 @@ export interface ChatOptions {
   toolChoice: ChatToolChoice | null;
   parallelTools: boolean | undefined;
   reasoning: ChatReasoning | null;
+}
+
+// chat@4 controls, as ChatOptions, with reasoning in ChatReasoningV4.
+// max_output is the total generated-output token cap, including reasoning where
+// the provider counts it; zero keeps the provider default. reasoning is the
+// caller's reasoning level and optional reasoning budget; absent sends no
+// reasoning parameter, and the model reasons as it does by itself. stop retains
+// the existing eight-sequence bound. JSON Schema and stop payload ceilings
+// derive from IPC-F1; the whole request must fit one frame. Required
+// tool/schema semantics are checked against router-owned capabilities before
+// upstream bytes. No option promises an answer or increases a declared
+// cost/resource/operation bound.
+export interface ChatOptionsV4 {
+  maxOutput: bigint;
+  temperature: Temperature | null;
+  stop: string[];
+  jsonSchema: string;
+  toolChoice: ChatToolChoice | null;
+  parallelTools: boolean | undefined;
+  reasoning: ChatReasoningV4 | null;
 }
 
 // A bounded page of chat@3 events. Reuses existing caller-bound
@@ -363,11 +432,11 @@ export interface ChatReasoning {
   budget: bigint | undefined;
 }
 
-// The reasoning a chat@3 answer ran with. level and budget are what the model
-// was given, or the model's own default when the caller named none; effort
-// repeats level when it is none, low, medium or high, and is absent for max and
-// on. support says what became of the effort, and budget_support of a budget
-// the caller named. A display fact; it grants nothing.
+// The reasoning a chat@3 or chat@4 answer ran with. level and budget are what
+// the model was given, or the model's own default when the caller named none;
+// effort repeats level when it is none, low, medium or high, and is absent for
+// max and on. support says what became of the effort, and budget_support of a
+// budget the caller named. A display fact; it grants nothing.
 export interface ChatReasoningApplied {
   effort: ChatReasoningEffort | null;
   budget: bigint | undefined;
@@ -384,6 +453,15 @@ export declare const ChatReasoningLevel: Readonly<{ None: "none"; Low: "low"; Me
 
 export type ChatReasoningSupport = (typeof ChatReasoningSupport)[keyof typeof ChatReasoningSupport];
 export declare const ChatReasoningSupport: Readonly<{ Applied: "applied"; Approximated: "approximated"; NotSupported: "not_supported"; Overridden: "overridden" }>;
+
+// The caller's reasoning choice. budget is a token cap on reasoning: where the
+// model takes a budget it wins over level, and elsewhere it is ignored and
+// reported in ChatResult reasoning_applied. An unsupported choice never refuses
+// the call; the answer proceeds and reasoning_applied says what happened.
+export interface ChatReasoningV4 {
+  level: ChatReasoningLevel | (string & {});
+  budget: bigint | undefined;
+}
 
 // Opaque reasoning-block replay for a previous assistant turn. Origin is
 // checked against the selected wire; incompatible material is omitted whole and
@@ -523,6 +601,21 @@ export declare class ChatV3Client {
 
 export declare const ChatV3Service: Readonly<{ wireName: "abstraction.inference/chat@3"; Client: typeof ChatV3Client }>;
 
+/** The chat service, version 4: reasoning levels max and on, stored message lists and text parts by digest. Use chat@4; chat@3 serves runtimes before 0.9.1. Native or paired through the same capability API. Discovery/select/fallback happens before dispatch; an accepted operation, possible send or partial stream never authorizes retry or weaker fallback. New events and types are reachable only through this version; native chat@1/@2 receiving is unchanged. The receiving native subject or certificate-mapped remote runtime owns authority; claimed-program is audit data and never a decision subject. */
+export declare class ChatV4Client {
+  constructor(transport: FrameTransport);
+  /** Read the existing Job-owned epoch/retention record before first send; creates no work. Every runtime start issues a never-reused 128-bit epoch. Rotation of the bounded key table closes its old epoch before dropping evidence. An old or foreign epoch never admits unseen work. No durable Job or downstream recovery guarantee is added. */
+  getHistoryWindow(): Promise<ChatHistoryRead>;
+  /** Admit one request after shape, required support, router selection, rights, content, credentials, budget and capacity checks. Same current epoch/key/equal canonical body replays admission; another body is conflict. Closed/restarted/foreign epochs are unknown and never resubmitted automatically. An explicit attempt is eligible only after its predecessor failed terminally. The relay derives a T3 key from local subject, caller key and caller epoch, retains the remote epoch and never resubmits on remote unknown. `accepted` names an operation and grants nothing. A valid request whose provider is activating, or whose Rights decision is unavailable, is accepted. The request waits inside the operation (`activating`, `authorizing`), and nothing runs before the final decision. */
+  start(request: RequestV4): Promise<ChatAdmission>;
+  /** Observe the attested caller's accepted chat@4 request without selection or resubmission. A wait deadline or disconnect ends only this wait. Cursor/gap/retention and 10-second unobserved cancellation retain their existing operation owner. The remote relay passes progress, reasoning, seals, usage and terminal events through unchanged. */
+  observe(request: string, cursor: bigint, maxDeltas: bigint, maxBytes: bigint, waitMs: bigint): Promise<ChatPage>;
+  /** Explicitly cancel this caller's accepted chat@4 request and propagate upstream. An acknowledgement timeout does not prove closure. Never invoked implicitly because an Observe wait expired, a cursor has a gap, or a page was refused. */
+  cancel(request: string): Promise<ChatCancellation>;
+}
+
+export declare const ChatV4Service: Readonly<{ wireName: "abstraction.inference/chat@4"; Client: typeof ChatV4Client }>;
+
 // Spend the host reported for this reply, counted in millionths of currency,
 // rounded up per reported cost, an ISO 4217 code or the host's own credit unit.
 // Absent when the host reports no cost.
@@ -599,13 +692,16 @@ export declare const EditOutcome: Readonly<{ Applied: "applied"; Conflict: "conf
 export type EmbedOutcome = (typeof EmbedOutcome)[keyof typeof EmbedOutcome];
 export declare const EmbedOutcome: Readonly<{ Completed: "completed"; Refused: "refused"; NotPermitted: "not_permitted"; BudgetExceeded: "budget_exceeded"; UnsupportedFeature: "unsupported_feature"; NoHost: "no_host"; Unavailable: "unavailable"; Invalid: "invalid"; Forbidden: "forbidden" }>;
 
-// model is a model family or alias as in Request. inputs is 1..64 texts of
-// 1..32768 bytes each. dimensions, when not zero, is 1..4096 and asks the host
-// for vectors of that length; a reply of another length reads unavailable with
-// reason upstream:dimensions. guarantees and credential select hosts and spend
-// exactly as in Request. extensions holds vendor-prefixed keys <owner>/<name>
-// with string values that a host ignores unless it knows them. The encoded
-// request fits one 1 MiB control frame.
+// model is a model family or alias as in Request. inputs is one or more texts,
+// as many and as long as the encoded request's one 1 MiB control frame (IPC-F1)
+// holds; a library splits a larger batch into calls of one frame, and a text
+// longer than the model's context is the host's overflow. dimensions, when not
+// zero, is 1..131072, the float32 count whose base64 still fits one reply frame
+// with its envelope (IPC-F1), and asks the host for vectors of that length; a
+// reply of another length reads unavailable with reason upstream:dimensions.
+// guarantees and credential select hosts and spend exactly as in Request.
+// extensions holds vendor-prefixed keys <owner>/<name> with string values that
+// a host ignores unless it knows them.
 export interface EmbedRequest {
   model: string;
   inputs: string[];
@@ -757,7 +853,8 @@ export interface ImageProgress {
 // The terminal result of one image operation. Completed carries exactly count
 // ordered deliveries equal to the streamed image_result deltas and images is
 // the charged output count. Other outcomes carry no deliveries. host and model
-// name what served the call.
+// name what served the call. unavailable may carry integration_update:<app>: an
+// installed integration that brings this capability waits for its update.
 export interface ImageReply {
   outcome: ReplyOutcome;
   reason: string;
@@ -871,6 +968,8 @@ export interface JsonRecords {
   ChatTool: ChatTool;
   ChatReasoning: ChatReasoning;
   ChatOptions: ChatOptions;
+  ChatReasoningV4: ChatReasoningV4;
+  ChatOptionsV4: ChatOptionsV4;
   ChatPart: ChatPart;
   ChatBlockEnd: ChatBlockEnd;
   ReasoningSeal: ReasoningSeal;
@@ -881,6 +980,8 @@ export interface JsonRecords {
   ChatTarget: ChatTarget;
   ChatContent: ChatContent;
   RequestV3: RequestV3;
+  ChatContentV4: ChatContentV4;
+  RequestV4: RequestV4;
   ChatTiming: ChatTiming;
   ChatReasoningApplied: ChatReasoningApplied;
   ChatResult: ChatResult;
@@ -1295,12 +1396,16 @@ export interface ProgramBudgetResult {
   reason: string;
 }
 
-// Byte-preserved replay material for its originating wire family, never display
-// text. The 512 KiB raw byte bound is the largest power of two whose base64
-// leaves at least one quarter of IPC-F1's 1 MiB frame for envelope/block
-// fields. Whole events also enforce their encoded ceiling. Oversized or
-// incompatible material is omitted whole, audited and named by SealOmission;
-// the answer still completes. OA never truncates or reconstructs a seal.
+// Replay material for its originating wire family, never display text. The 512
+// KiB raw byte bound is the largest power of two whose base64 leaves at least
+// one quarter of IPC-F1's 1 MiB frame for envelope/block fields. Whole events
+// also enforce their encoded ceiling. Oversized or incompatible material is
+// omitted whole, audited and named by SealOmission; the answer still completes.
+// On a wire that takes earlier turns' seals all or none, every earlier seal of
+// a chat is omitted as incomplete_history when an earlier assistant turn of
+// that chat carries none. OA never truncates a seal. A seal of a wire family
+// that carries seals as JSON may be sent re-encoded from its checked fields;
+// any other seal is sent byte for byte.
 export interface ReasoningSeal {
   origin: string;
   bytes: Uint8Array;
@@ -1430,11 +1535,34 @@ export interface RequestV3 {
   use: ChatUse | null;
 }
 
+// One chat@4 request. Persist the Job-owned identity and canonical body before
+// first send; key is scoped to the attested caller and this contract. Identity
+// carries the owner-issued history epoch and explicit attempt under JOB-A2..A5.
+// Body equality is this record's canonical compact encoding excluding identity.
+// model_ref is an optional CONV-T3 digest; until descriptor resolution exists,
+// setting it refuses unsupported before upstream bytes. conversation is a
+// caller-local label granting no authority. The service derives cache scope as
+// a CONV-T3 digest of the attested account, attested program and label; an
+// absent label retains the account/program partition without chat affinity.
+// Selection is service-owned and never retried after acceptance or a possible
+// send. Every request fits the size its endpoint states (IPC-S6). A request
+// travels as one message of at most 1,048,576 bytes; longer content goes in
+// message_lists and parts by digest. A retry is compared by those digests, so
+// send it with the same lists and digests as the first attempt.
+export interface RequestV4 {
+  identity: dependencyAcceptance.RequestIdentity;
+  target: ChatTarget;
+  content: ChatContentV4;
+  modelRef: string;
+  conversation: string;
+  use: ChatUse | null;
+}
+
 export type Role = (typeof Role)[keyof typeof Role];
 export declare const Role: Readonly<{ System: "system"; User: "user"; Assistant: "assistant"; Tool: "tool" }>;
 
 export type SealOmission = (typeof SealOmission)[keyof typeof SealOmission];
-export declare const SealOmission: Readonly<{ EncodedSize: "encoded_size"; IncompatibleOrigin: "incompatible_origin" }>;
+export declare const SealOmission: Readonly<{ EncodedSize: "encoded_size"; IncompatibleOrigin: "incompatible_origin"; ReasoningOff: "reasoning_off"; IncompleteHistory: "incomplete_history" }>;
 
 // One ordered candidate for chat@2 or image@2. provider optionally pins the
 // logical current registry declaration ID within this candidate. The service
@@ -1806,6 +1934,8 @@ export declare function decodeChatCancellation(data: Uint8Array): ChatCancellati
 
 export declare function decodeChatContent(data: Uint8Array): ChatContent;
 
+export declare function decodeChatContentV4(data: Uint8Array): ChatContentV4;
+
 export declare function decodeChatEvent(data: Uint8Array): ChatEvent;
 
 export declare function decodeChatHistoryRead(data: Uint8Array): ChatHistoryRead;
@@ -1816,6 +1946,8 @@ export declare function decodeChatMessage(data: Uint8Array): ChatMessage;
 
 export declare function decodeChatOptions(data: Uint8Array): ChatOptions;
 
+export declare function decodeChatOptionsV4(data: Uint8Array): ChatOptionsV4;
+
 export declare function decodeChatPage(data: Uint8Array): ChatPage;
 
 export declare function decodeChatPart(data: Uint8Array): ChatPart;
@@ -1825,6 +1957,8 @@ export declare function decodeChatProgress(data: Uint8Array): ChatProgress;
 export declare function decodeChatReasoning(data: Uint8Array): ChatReasoning;
 
 export declare function decodeChatReasoningApplied(data: Uint8Array): ChatReasoningApplied;
+
+export declare function decodeChatReasoningV4(data: Uint8Array): ChatReasoningV4;
 
 export declare function decodeChatReplay(data: Uint8Array): ChatReplay;
 
@@ -1932,6 +2066,8 @@ export declare function decodeRequestV2(data: Uint8Array): RequestV2;
 
 export declare function decodeRequestV3(data: Uint8Array): RequestV3;
 
+export declare function decodeRequestV4(data: Uint8Array): RequestV4;
+
 export declare function decodeSelectionCandidateV2(data: Uint8Array): SelectionCandidateV2;
 
 export declare function decodeSelectionChange(data: Uint8Array): SelectionChange;
@@ -1992,6 +2128,8 @@ export declare function encodeChatCancellation(v: ChatCancellation): Uint8Array;
 
 export declare function encodeChatContent(v: ChatContent): Uint8Array;
 
+export declare function encodeChatContentV4(v: ChatContentV4): Uint8Array;
+
 export declare function encodeChatEvent(v: ChatEvent): Uint8Array;
 
 export declare function encodeChatHistoryRead(v: ChatHistoryRead): Uint8Array;
@@ -2002,6 +2140,8 @@ export declare function encodeChatMessage(v: ChatMessage): Uint8Array;
 
 export declare function encodeChatOptions(v: ChatOptions): Uint8Array;
 
+export declare function encodeChatOptionsV4(v: ChatOptionsV4): Uint8Array;
+
 export declare function encodeChatPage(v: ChatPage): Uint8Array;
 
 export declare function encodeChatPart(v: ChatPart): Uint8Array;
@@ -2011,6 +2151,8 @@ export declare function encodeChatProgress(v: ChatProgress): Uint8Array;
 export declare function encodeChatReasoning(v: ChatReasoning): Uint8Array;
 
 export declare function encodeChatReasoningApplied(v: ChatReasoningApplied): Uint8Array;
+
+export declare function encodeChatReasoningV4(v: ChatReasoningV4): Uint8Array;
 
 export declare function encodeChatReplay(v: ChatReplay): Uint8Array;
 
@@ -2118,6 +2260,8 @@ export declare function encodeRequestV2(v: RequestV2): Uint8Array;
 
 export declare function encodeRequestV3(v: RequestV3): Uint8Array;
 
+export declare function encodeRequestV4(v: RequestV4): Uint8Array;
+
 export declare function encodeSelectionCandidateV2(v: SelectionCandidateV2): Uint8Array;
 
 export declare function encodeSelectionChange(v: SelectionChange): Uint8Array;
@@ -2168,6 +2312,8 @@ export declare const inferenceChatV2Contract: "abstraction.inference/chat@2";
 
 export declare const inferenceChatV3Contract: "abstraction.inference/chat@3";
 
+export declare const inferenceChatV4Contract: "abstraction.inference/chat@4";
+
 export declare const inferenceEmbedContract: "abstraction.inference/embed@1";
 
 export declare const inferenceImageContract: "abstraction.inference/image@1";
@@ -2214,6 +2360,8 @@ export declare function newChatCancellation(): ChatCancellation;
 
 export declare function newChatContent(): ChatContent;
 
+export declare function newChatContentV4(): ChatContentV4;
+
 export declare function newChatEvent(): ChatEvent;
 
 export declare function newChatHistoryRead(): ChatHistoryRead;
@@ -2224,6 +2372,8 @@ export declare function newChatMessage(): ChatMessage;
 
 export declare function newChatOptions(): ChatOptions;
 
+export declare function newChatOptionsV4(): ChatOptionsV4;
+
 export declare function newChatPage(): ChatPage;
 
 export declare function newChatPart(): ChatPart;
@@ -2233,6 +2383,8 @@ export declare function newChatProgress(): ChatProgress;
 export declare function newChatReasoning(): ChatReasoning;
 
 export declare function newChatReasoningApplied(): ChatReasoningApplied;
+
+export declare function newChatReasoningV4(): ChatReasoningV4;
 
 export declare function newChatReplay(): ChatReplay;
 
@@ -2342,6 +2494,8 @@ export declare function newRequestV2(): RequestV2;
 
 export declare function newRequestV3(): RequestV3;
 
+export declare function newRequestV4(): RequestV4;
+
 export declare function newSelectionCandidateV2(): SelectionCandidateV2;
 
 export declare function newSelectionChange(): SelectionChange;
@@ -2383,6 +2537,8 @@ export declare function resolveInferenceChat(machine: { resolveService(contract:
 export declare function resolveInferenceChatV2(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<unknown>;
 
 export declare function resolveInferenceChatV3(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<unknown>;
+
+export declare function resolveInferenceChatV4(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<unknown>;
 
 export declare function resolveInferenceEmbed(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<EmbedderClient>;
 

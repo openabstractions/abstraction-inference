@@ -17,6 +17,8 @@
   "types": "./js/abstraction/inference/api/index.d.mts",
   "exports": {".": {"default": "./index.js"}, "./protocol": {"types": "./js/abstraction/inference/api/index.d.mts", "default": "./js/abstraction/inference/api/index.mjs"}, "./job": {"types": "./js/abstraction/inference/job/index.d.mts", "default": "./js/abstraction/inference/job/index.mjs"}},
   "files": [
+    "embed-batches.js",
+    "message-lists.js",
     "index.js",
     "js"
   ],

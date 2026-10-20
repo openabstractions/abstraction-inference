@@ -24,9 +24,7 @@ func ollamaWindow(t *testing.T, bind Binder) *fixture {
 	f := setupWith(t, fixtureOptions{bind: bind,
 		caps: &router.ModelCapabilities{Input: []string{"text", "image"}, Output: []string{"text"}, Tools: &tools},
 		ps:   `{"models":[{"name":"` + model + `","model":"` + model + `","size":2048,"expires_at":"` + expires + `"}]}`})
-	f.up.server.Config.Handler.(*http.ServeMux).HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"data":[{"index":0,"embedding":[0.5,-1]},{"index":1,"embedding":[2,0.25]}],"usage":{"prompt_tokens":3}}`))
-	})
+	f.up.server.Config.Handler.(*http.ServeMux).HandleFunc("/v1/embeddings", embedByText)
 	return f
 }
 

@@ -28,6 +28,22 @@ type memContent struct {
 	// most, when set, is the largest blob the store takes.
 	most   int
 	writes []string
+	// refuseProfile is an input profile the stage refuses; profiles are
+	// those it was asked for, holds each stored input's request holds, and
+	// staged the bytes written to stages.
+	refuseProfile string
+	refuseReason  string
+	// open counts stages neither committed nor discarded.
+	open     int
+	profiles []string
+	holds    map[string]int
+	staged   int64
+	// dir, when set, keeps staged objects in files there; files names them.
+	dir   string
+	files map[string]string
+	// failWrites, when set, is the error every stage write fails with, as
+	// a store that stops taking bytes does.
+	failWrites error
 }
 
 func (m *memContent) write(_ context.Context, s inference.Subject, digest string, data []byte) inference.ContentOutcome {
@@ -53,7 +69,7 @@ func (m *memContent) write(_ context.Context, s inference.Subject, digest string
 func (m *memContent) read(_ context.Context, s inference.Subject, digest string, limit int64) ([]byte, inference.ContentOutcome) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	data, ok := m.blobs[s.Program+" "+digest]
+	data, ok := m.blob(s.Program + " " + digest)
 	switch {
 	case !ok:
 		return nil, inference.ContentUnknown
@@ -208,7 +224,7 @@ func TestAPictureOverItsBoundIsNamed(t *testing.T) {
 		map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + onePixelPNG}}}}}})
 	code, out := postChat(t, f, string(body))
 	problem, _ := out["error"].(map[string]any)
-	if code != http.StatusBadRequest || problem["code"] != "invalid" || problem["message"] != "One picture in this chat is larger than 20 MiB. Send a smaller picture." {
+	if code != http.StatusBadRequest || problem["code"] != "invalid" || problem["message"] != "A message or picture in this chat is too large to send." {
 		t.Fatalf("status %d body %v", code, out)
 	}
 }

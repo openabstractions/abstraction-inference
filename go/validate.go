@@ -42,38 +42,21 @@ func jsonObject(text string) bool {
 }
 
 // validate returns the reason an argument is invalid, or "".
-func validate(req wire.Request) string {
+func validate(req wire.Request) string { return validateWith(req, false, false) }
+
+// validateWith is validate, where stored lets a text, tool_call or
+// tool_result part name its text or arguments by digest (chat@3), and listed
+// lets the inline messages be none when stored lists carry the chat.
+func validateWith(req wire.Request, stored, listed bool) string {
 	if req.Model == "" || len(req.Model) > 256 {
 		return "model"
 	}
-	if len(req.Messages) < 1 || len(req.Messages) > MaxMessages {
+	if len(req.Messages) < 1 && !listed || len(req.Messages) > MaxMessages {
 		return "messages"
 	}
 	for _, m := range req.Messages {
-		if !m.Role.Known() || len(m.Parts) < 1 || len(m.Parts) > MaxMessageParts {
-			return "messages"
-		}
-		for _, part := range m.Parts {
-			switch part.Kind {
-			case wire.PartKindText:
-				if part.Digest != "" || part.MediaType != "" || part.CallID != "" || part.Name != "" || part.Arguments != "" {
-					return "part:text"
-				}
-			case wire.PartKindImage:
-				if m.Role != wire.RoleUser || !contentdigest.Valid(part.Digest) || !imageMediaType(part.MediaType) || part.Text != "" || part.CallID != "" || part.Name != "" || part.Arguments != "" {
-					return "part:image"
-				}
-			case wire.PartKindToolCall:
-				if part.CallID == "" || part.Name == "" || part.Text != "" || part.Digest != "" || part.Arguments != "" && !jsonObject(part.Arguments) {
-					return "part:tool_call"
-				}
-			case wire.PartKindToolResult:
-				if part.CallID == "" || part.Name != "" || part.Digest != "" || part.Arguments != "" {
-					return "part:tool_result"
-				}
-			default:
-				return "part"
-			}
+		if reason := validateMessage(m, stored); reason != "" {
+			return reason
 		}
 	}
 	if len(req.Tools) > MaxTools {
@@ -84,6 +67,47 @@ func validate(req wire.Request) string {
 			return "tools"
 		}
 	}
+	return validateRequestRest(req)
+}
+
+// validateMessage returns the reason one message is invalid, or "". With
+// stored, a text, tool_call or tool_result part may carry a sha256 digest in
+// place of its text or arguments, with no media type.
+func validateMessage(m wire.Message, stored bool) string {
+	if !m.Role.Known() || len(m.Parts) < 1 || len(m.Parts) > MaxMessageParts {
+		return "messages"
+	}
+	for _, part := range m.Parts {
+		switch part.Kind {
+		case wire.PartKindText:
+			if part.Digest != "" && (!stored || !contentdigest.Valid(part.Digest) || part.Text != "") ||
+				part.MediaType != "" || part.CallID != "" || part.Name != "" || part.Arguments != "" {
+				return "part:text"
+			}
+		case wire.PartKindImage:
+			if m.Role != wire.RoleUser || !contentdigest.Valid(part.Digest) || !imageMediaType(part.MediaType) || part.Text != "" || part.CallID != "" || part.Name != "" || part.Arguments != "" {
+				return "part:image"
+			}
+		case wire.PartKindToolCall:
+			if part.CallID == "" || part.Name == "" || part.Text != "" || part.MediaType != "" || part.Arguments != "" && !jsonObject(part.Arguments) ||
+				part.Digest != "" && (!stored || !contentdigest.Valid(part.Digest) || part.Arguments != "") {
+				return "part:tool_call"
+			}
+		case wire.PartKindToolResult:
+			if part.CallID == "" || part.Name != "" || part.MediaType != "" || part.Arguments != "" ||
+				part.Digest != "" && (!stored || !contentdigest.Valid(part.Digest) || part.Text != "") {
+				return "part:tool_result"
+			}
+		default:
+			return "part"
+		}
+	}
+	return ""
+}
+
+// validateRequestRest checks a request's options, extensions, guarantees
+// and credential.
+func validateRequestRest(req wire.Request) string {
 	if o := req.Options; o != nil {
 		if o.MaxOutput < 0 || len(o.Stop) > 8 || o.Temperature != nil && (o.Temperature.Milli < 0 || o.Temperature.Milli > 2000) {
 			return "options"

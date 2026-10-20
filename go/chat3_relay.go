@@ -5,12 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/chatversion"
 	acceptance "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	router "github.com/openabstractions/abstraction-router/go"
 )
@@ -20,7 +23,7 @@ import (
 // remote transport or a caller-supplied authority claim.
 type chat3RelayClient interface {
 	GetHistoryWindow() (wire.ChatHistoryRead, error)
-	Start(wire.RequestV3) (wire.ChatAdmission, error)
+	Start(wire.RequestV4) (wire.ChatAdmission, error)
 	Observe(string, int64, int64, int64, int64) (wire.ChatPage, error)
 	Cancel(string) (wire.ChatCancellation, error)
 }
@@ -61,14 +64,121 @@ func (p *Provider) relayChat3(ctx context.Context, op *operation, legacy wire.Re
 			return failed(wire.ReplyOutcomeUnavailable, "native:input")
 		}
 	}
-	return p.runChat3Relay(ctx, op, legacy, func(ctx context.Context) chat3RelayClient { return wire.NewChatV3Client(transport.WithContext(ctx)) })
+	versions := &relayVersions{}
+	var stored *relayStore
+	if op.host.Wire == router.WireRemote {
+		stored = &relayStore{open: p.cfg.StoredText, pictures: p.cfg.OpenContent, subject: op.subject, computer: op.host.Name}
+	}
+	return p.runChat3Relay(ctx, op, legacy, func(ctx context.Context) chat3RelayClient {
+		t := transport.WithContext(ctx)
+		var scoped *relayStore
+		if stored != nil {
+			call := *stored
+			call.transport = t
+			scoped = &call
+		}
+		return relayClient{ChatV3Client: wire.NewChatV3Client(t), v4: wire.NewChatV4Client(t), versions: versions, stored: scoped, ctx: ctx}
+	})
+}
+
+// relayVersions remembers, for one relayed request, whether the serving
+// side lacked chat@4.
+type relayVersions struct{ v3 atomic.Bool }
+
+// relayClient starts a relayed request on chat@4 and, on a peer before
+// 0.9.1 that lacks it, on chat@3. Observe and Cancel follow the version
+// Start used.
+type relayClient struct {
+	*wire.ChatV3Client
+	v4       *wire.ChatV4Client
+	versions *relayVersions
+	// stored writes a paired runtime's missing chat text before Start; nil
+	// for a native provider, which reads this runtime's store.
+	stored *relayStore
+	ctx    context.Context
+}
+
+func (c relayClient) Start(request wire.RequestV4) (wire.ChatAdmission, error) {
+	if c.stored == nil {
+		return c.startVersioned(request)
+	}
+	a, err, sent := c.startStored(request)
+	if err != nil || !sent || a.Outcome != wire.ChatStartOutcomeInvalid || !strings.HasPrefix(a.Reason, "content:unknown") {
+		return a, err
+	}
+	// The paired runtime let an object go between Missing and Start: ask
+	// again and send what it lacks, once.
+	a, err, _ = c.startStored(request)
+	return a, err
+}
+
+// startStored writes what the paired runtime lacks and starts request; sent
+// reports that the paired runtime holds the stored input Start names.
+func (c relayClient) startStored(request wire.RequestV4) (_ wire.ChatAdmission, _ error, sent bool) {
+	if digests, pictures := relayStoredDigests(request); len(digests) > 0 {
+		store := *c.stored
+		store.key = request.Identity.Key
+		store.isPicture = pictures
+		switch err := store.send(c.ctx, digests); {
+		case errors.Is(err, errPeerLacksStore):
+			if len(pictures) > 0 {
+				return store.relayPicturesUnsupported(), nil, false
+			}
+			inline, ok := store.inline(c.ctx, request)
+			if !ok {
+				return relayOverflow(), nil, false
+			}
+			a, err := c.startVersioned(inline)
+			return a, err, false
+		case errors.Is(err, errPairedRefused):
+			return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeNotPermitted, Reason: pairedRefusedReason}, nil, false
+		case err != nil:
+			return wire.ChatAdmission{}, err, false
+		}
+		a, err := c.startVersioned(request)
+		return a, err, true
+	}
+	a, err := c.startVersioned(request)
+	return a, err, false
+}
+
+// startVersioned starts request on chat@4, or on chat@3 for a peer that lacks it.
+func (c relayClient) startVersioned(request wire.RequestV4) (wire.ChatAdmission, error) {
+	if !c.versions.v3.Load() {
+		a, err := c.v4.Start(request)
+		if !chatversion.UnknownVersion(err) {
+			return a, err
+		}
+		c.versions.v3.Store(true)
+	}
+	older, _, ok := chatversion.Down(request)
+	if !ok {
+		// A chat@3 peer reads only inline content; the app compacts.
+		return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeInvalid, Reason: overflowReasonPrefix + "0:0"}, nil
+	}
+	return c.ChatV3Client.Start(older)
+}
+
+func (c relayClient) Observe(request string, cursor, maxEvents, maxBytes, waitMs int64) (wire.ChatPage, error) {
+	if !c.versions.v3.Load() {
+		return c.v4.Observe(request, cursor, maxEvents, maxBytes, waitMs)
+	}
+	return c.ChatV3Client.Observe(request, cursor, maxEvents, maxBytes, waitMs)
+}
+
+func (c relayClient) Cancel(request string) (wire.ChatCancellation, error) {
+	if !c.versions.v3.Load() {
+		return c.v4.Cancel(request)
+	}
+	return c.ChatV3Client.Cancel(request)
 }
 
 // sizeReason reports a serving host's reason that names what is too large: the
 // whole chat, one tool call or one image. The caller acts on it, so it reaches
 // the caller unchanged.
 func sizeReason(reason string) bool {
-	return reason == imageTooLarge || strings.HasPrefix(reason, overflowReasonPrefix) || strings.HasPrefix(reason, "tool_call:too_large:")
+	return reason == imageTooLarge || strings.HasPrefix(reason, overflowReasonPrefix) || strings.HasPrefix(reason, "tool_call:too_large:") ||
+		strings.HasPrefix(reason, pairedPicturesReason) || reason == pairedRefusedReason
 }
 
 func (p *Provider) runChat3Relay(ctx context.Context, op *operation, legacy wire.Request, client func(context.Context) chat3RelayClient) wire.Reply {

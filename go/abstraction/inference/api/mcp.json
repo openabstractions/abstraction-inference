@@ -78,6 +78,34 @@
       "trait": "idempotent"
     },
     {
+      "class": "read",
+      "contract": "abstraction.inference/chat@4",
+      "idempotency_key": "",
+      "method": "GetHistoryWindow",
+      "trait": "readonly"
+    },
+    {
+      "class": "submit",
+      "contract": "abstraction.inference/chat@4",
+      "idempotency_key": "request.identity.key",
+      "method": "Start",
+      "trait": "keyed"
+    },
+    {
+      "class": "read",
+      "contract": "abstraction.inference/chat@4",
+      "idempotency_key": "",
+      "method": "Observe",
+      "trait": "readonly"
+    },
+    {
+      "class": "effect",
+      "contract": "abstraction.inference/chat@4",
+      "idempotency_key": "",
+      "method": "Cancel",
+      "trait": "idempotent"
+    },
+    {
       "class": "effect",
       "contract": "abstraction.inference/preload@1",
       "idempotency_key": "",

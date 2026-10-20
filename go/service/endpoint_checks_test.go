@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -13,7 +14,7 @@ func TestHostEndpointProducerChecksAreIndependentAndOptional(t *testing.T) {
 	h := &Host{}
 	read := func() wire.EndpointDescription {
 		t.Helper()
-		reply, err := h.serveEndpoint(frame)
+		reply, err := h.serveEndpoint(context.Background(), frame)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -39,7 +40,7 @@ func TestHostEndpointProducerChecksAreIndependentAndOptional(t *testing.T) {
 		t.Fatal(description)
 	}
 	legacy := bytes.Replace(frame, []byte("endpoint@2"), []byte("endpoint@1"), 1)
-	if _, err := h.serveEndpoint(legacy); err != nil {
+	if _, err := h.serveEndpoint(context.Background(), legacy); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {

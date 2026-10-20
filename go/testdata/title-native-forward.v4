@@ -1,0 +1,29 @@
+{
+  "identity": {
+    "key": "sha256:2aa0ea24f9d7aa41b71c2f1186971cfed0be2bc8bce08906e74eddc21e433043",
+    "history_epoch": "remote-epoch"
+  },
+  "target": {
+    "model": "tiny:1b"
+  },
+  "content": {
+    "messages": [
+      {
+        "role": "user",
+        "parts": [
+          {
+            "kind": "text",
+            "text": "title"
+          }
+        ]
+      }
+    ],
+    "extensions": {
+      "openabstractions/claimed-program": "C:\\apps\\chat.exe"
+    },
+    "guarantees": [
+      "abstraction.inference/local-only@1",
+      "abstraction.inference/free-capacity@1"
+    ]
+  }
+}

@@ -262,6 +262,18 @@ func maskWithinBound(kind string, width, height int) bool {
 	return mediationcontent.CheckSize(max(width, mediationcontent.MinDimension), max(height, mediationcontent.MinDimension)) == nil
 }
 
+// maskDecodedBytes is the memory decoding and converting a width × height
+// PNG mask holds at once: the decoded pixels, eight bytes each at 16 bits a
+// sample (the IHDR bit depth) and four otherwise, and the converted copy's
+// four.
+func maskDecodedBytes(data []byte, width, height int) int64 {
+	decoded := int64(4)
+	if len(data) > 24 && data[24] == 16 {
+		decoded = 8
+	}
+	return (decoded + 4) * int64(width) * int64(height)
+}
+
 // maskForms are the mask forms of the adapters that send a mask themselves
 // (INF-I1): an OpenAI-compatible edit reads alpha, Stability's inpaint route
 // reads brightness. The native and remote relays pass the contract mask by
@@ -272,7 +284,7 @@ var maskForms = map[string]imagemask.Form{"openai": imagemask.Alpha, "stability"
 // editMask holds INF-I1 for every route once both inputs are read: the mask
 // names the input image's pixel size, and a route that sends it receives it
 // converted to its form, under the mask's digest.
-func editMask(kind string, req wire.ImageRequest, inputs map[string]resolvedImageInput) (wire.StartOutcome, string) {
+func editMask(kind string, req wire.ImageRequest, inputs map[string]resolvedImageInput, charge *inputCharge) (wire.StartOutcome, string) {
 	if req.MaskDigest == req.ImageDigest {
 		return wire.StartOutcomeInvalid, "mask"
 	}
@@ -294,6 +306,13 @@ func editMask(kind string, req wire.ImageRequest, inputs map[string]resolvedImag
 	if !maskWithinBound(kind, maskWidth, maskHeight) {
 		return wire.StartOutcomeUnsupportedFeature, mediationcontent.ReasonImageSize
 	}
+	// The decoded pixels count in the caller's share while the mask is
+	// decoded and converted. The share has counted only the stored bytes.
+	release, err := charge.take(maskDecodedBytes(mask.data, maskWidth, maskHeight))
+	if err != nil {
+		return charge.refusal(imageTooLarge)
+	}
+	defer release()
 	if _, _, changed, err := imagemask.Inspect(mask.data); err != nil || changed == 0 {
 		return wire.StartOutcomeInvalid, "mask"
 	}
@@ -310,18 +329,26 @@ func editMask(kind string, req wire.ImageRequest, inputs map[string]resolvedImag
 	return 0, ""
 }
 
-func (p *Provider) resolveImageInput(ctx context.Context, subject Subject, digest, media string) (resolvedImageInput, wire.StartOutcome, string) {
+// resolveImageInput reads one picture an edit names, charged to the
+// caller's share before it is read. The resolver's buffer is the request's
+// own.
+func (p *Provider) resolveImageInput(ctx context.Context, subject Subject, digest, media string, charge *inputCharge) (resolvedImageInput, wire.StartOutcome, string) {
 	if p.cfg.ResolveContent == nil {
 		return resolvedImageInput{}, wire.StartOutcomeUnavailable, "content:unavailable"
 	}
-	data, outcome := p.cfg.ResolveContent(WithInputProfile(ctx, InputImage), subject, digest, p.cfg.MaxImageBytes)
+	data, outcome := charge.resolve(ctx, p.cfg.ResolveContent, subject, InputImage, digest, p.inputBound())
 	if ctx.Err() != nil {
 		return resolvedImageInput{}, wire.StartOutcomeUnavailable, "content:unavailable"
+	}
+	if outcome, reason := charge.refusal(imageTooLarge); reason != "" {
+		return resolvedImageInput{}, outcome, reason
 	}
 	switch outcome {
 	case ContentResolved:
 	case ContentUnknown:
 		return resolvedImageInput{}, wire.StartOutcomeInvalid, "content:unknown"
+	case ContentIsText:
+		return resolvedImageInput{}, wire.StartOutcomeInvalid, "part:image"
 	case ContentForbidden:
 		p.askInput(ctx, subject, InputImage)
 		return resolvedImageInput{}, wire.StartOutcomeForbidden, "content:read:forbidden"
@@ -330,9 +357,6 @@ func (p *Provider) resolveImageInput(ctx context.Context, subject Subject, diges
 	default:
 		return resolvedImageInput{}, wire.StartOutcomeUnavailable, "content:unavailable"
 	}
-	if int64(len(data)) > p.cfg.MaxImageBytes {
-		return resolvedImageInput{}, wire.StartOutcomeInvalid, "content:too-large"
-	}
 	sum := sha256.Sum256(data)
 	if digest != contentdigest.Hex(sum[:]) {
 		return resolvedImageInput{}, wire.StartOutcomeInvalid, "content:digest"
@@ -340,7 +364,7 @@ func (p *Provider) resolveImageInput(ctx context.Context, subject Subject, diges
 	if http.DetectContentType(data) != media {
 		return resolvedImageInput{}, wire.StartOutcomeInvalid, "content:media-type"
 	}
-	return resolvedImageInput{data: append([]byte(nil), data...), mediaType: media}, 0, ""
+	return resolvedImageInput{data: data, mediaType: media}, 0, ""
 }
 
 func (p *Provider) StartImage(ctx context.Context, subject Subject, req wire.ImageRequest) wire.Admission {
@@ -451,13 +475,21 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 	}
 	remote := host.Wire == router.WireRemote
 	inputs := map[string]resolvedImageInput{}
+	var charge *inputCharge
+	accepted := false
+	defer func() {
+		if !accepted {
+			charge.release()
+		}
+	}()
 	if !remote && req.Mode == wire.ImageModeEdit {
+		charge = p.chargeInputs(ctx)
 		readable := true
 		for _, in := range []struct{ digest, media string }{{req.ImageDigest, req.ImageMediaType}, {req.MaskDigest, req.MaskMediaType}} {
 			if in.digest == "" {
 				continue
 			}
-			input, outcome, why := p.resolveImageInput(ctx, subject, in.digest, in.media)
+			input, outcome, why := p.resolveImageInput(ctx, subject, in.digest, in.media, charge)
 			switch {
 			case why == "":
 				inputs[in.digest] = input
@@ -476,7 +508,7 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 			}
 		}
 		if readable && req.MaskDigest != "" {
-			if outcome, why := editMask(kind, req, inputs); why != "" {
+			if outcome, why := editMask(kind, req, inputs, charge); why != "" {
 				return stop(outcome, why)
 			}
 		}
@@ -535,6 +567,8 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 		return refuse(outcome, admitReason, host, model)
 	}
 	start.accepted = true
+	op.holdRequest(charge.release)
+	accepted = true
 	go p.runImage(runCtx, op, kind, req, inputs, fields, commits, start.headers)
 	admission := wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: id, Host: host.Name, Model: model}
 	p.bounds(&admission)
@@ -601,6 +635,7 @@ func (p *Provider) imageFields(kind string, host *router.Host, req wire.ImageReq
 func (p *Provider) runImage(ctx context.Context, op *operation, kind string, req wire.ImageRequest, inputs map[string]resolvedImageInput, fields map[string]any, commits []ContentCommitter, headers map[string]string) {
 	defer p.runs.Done()
 	defer close(op.finished)
+	defer op.dropRequest()
 	defer op.cancel()
 	emitProgress := func(percent int64, message string) {
 		if percent < 0 || percent > 100 || len(message) > 4096 || !utf8.ValidString(message) {

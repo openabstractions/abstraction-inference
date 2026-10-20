@@ -545,13 +545,15 @@ class Refusal(ValueError):
 
 
 class _Reader:
-    __slots__ = ("buf", "pos", "depth", "limit")
+    __slots__ = ("buf", "pos", "depth", "proven", "proven_end", "limit")
 
     def __init__(self, buf):
         self.buf = buf
         self.pos = 0
         self.depth = 0
         self.limit = _DEPTH_LIMIT
+        self.proven = 0
+        self.proven_end = 0
 
     def refuse(self, word):
         return Refusal(word, self.pos)
@@ -2028,7 +2030,6 @@ def _encode_served_model_at(v, depth):
     _check_served_model(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_served_model(out, v, depth)
-    _decode_served_model_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -2063,7 +2064,6 @@ def _encode_model_list_at(v, depth):
     _check_model_list(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_model_list(out, v, depth)
-    _decode_model_list_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -2098,7 +2098,6 @@ def _encode_model_list_observation_at(v, depth):
     _check_model_list_observation(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_model_list_observation(out, v, depth)
-    _decode_model_list_observation_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 

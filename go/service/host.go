@@ -116,9 +116,11 @@ type Host struct {
 	// operatorEpoch names this host instance in ObserveOperator cursors; a
 	// cursor of another instance reads gap (INF-P6).
 	operatorEpoch string
-	// ApplicationChatV3, assigned before Serve, exposes chat@3 on an ordinary
-	// local application endpoint. Trusted composition binds its logical owner
-	// before advertising it. Leaf, designated, bound and other placements refuse.
+	// ApplicationChatV3, assigned before Serve, exposes chat@3 and chat@4 on
+	// an unbound application endpoint: the ordinary endpoint or the hosted
+	// one, each under its own placement. Trusted
+	// composition binds its logical owner before advertising it. Leaf,
+	// designated and bound hosts, and a host of no placement, refuse.
 	ApplicationChatV3 bool
 	// AwaitQuestions, assigned before Serve, may wait for questions gathered
 	// by a refused synchronous native preflight. A true result retries only
@@ -185,6 +187,11 @@ type Host struct {
 	// the models the provider can serve now, under each call's context. Nil
 	// serves no list.
 	Models func(context.Context) models.Models
+	// ParkedModels, assigned before Serve with Models, serves a parked
+	// models@1 Observe on the leaf's kept session: one with no wait end of
+	// its own, which answers on a change or when ctx ends. Nil serves the
+	// parked Observe through Models.
+	ParkedModels func(context.Context) models.Models
 	// SpeedsAdmit, assigned before Serve, serves speeds@1 from the
 	// provider's speed book. It answers "" for a caller it admits, and
 	// otherwise forbidden, or unavailable while rights cannot decide. Nil
@@ -320,7 +327,13 @@ func newHost(l listen.Listener, provider *inference.Provider, placement inferenc
 	if provider != nil {
 		sessions.Requests = provider.Requests()
 	}
-	return &Host{listener: listen.Sessions(l, sessions), owner: owner.Uid, provider: provider, placement: placement, binding: binding, leaf: leaf, ctx: ctx, cancel: cancel, slots: listen.NewCallAdmission(64), operatorEpoch: hex.EncodeToString(epoch[:])}, nil
+	kept := listen.Sessions
+	if leaf {
+		// The leaf's only parked wait is models@1 Observe, which its
+		// dispatcher validates before it parks.
+		kept = listen.SessionsWithParkedWait
+	}
+	return &Host{listener: kept(l, sessions), owner: owner.Uid, provider: provider, placement: placement, binding: binding, leaf: leaf, ctx: ctx, cancel: cancel, slots: listen.NewCallAdmission(64), operatorEpoch: hex.EncodeToString(epoch[:])}, nil
 }
 
 func (h *Host) Close() error {
@@ -352,9 +365,9 @@ func (h *Host) Serve(ctx context.Context) error {
 		h.lifecycle.Unlock()
 		return errors.New("inference service: host already served")
 	}
-	if h.ApplicationChatV3 && (h.leaf || len(h.designated) != 0 || h.binding != (inference.ExecutionBinding{}) || h.placement != inference.ExecutionLocal) {
+	if h.ApplicationChatV3 && (h.leaf || len(h.designated) != 0 || h.binding != (inference.ExecutionBinding{}) || h.placement != inference.ExecutionLocal && h.placement != inference.ExecutionRemote) {
 		h.lifecycle.Unlock()
-		return errors.New("inference service: application chat@3 requires an unbound ordinary local host")
+		return errors.New("inference service: application chat@3 requires an unbound ordinary or hosted host")
 	}
 	h.serving = true
 	h.lifecycle.Unlock()
@@ -415,7 +428,8 @@ func (h *Host) Serve(ctx context.Context) error {
 				base := &receiver{host: h, call: call, ctx: handlerCtx, replyBy: replyBy}
 				services := []wire.ServedService{&wire.ChatDispatcher{Handler: chatReceiver{base}}, &wire.ChatV2Dispatcher{Handler: &chatV2Receiver{base}}, &wire.EmbedderDispatcher{Handler: base}, &wire.PreloaderDispatcher{Handler: base}, &wire.TranscriptionDispatcher{Handler: &transcriptionReceiver{base}}, &wire.SpeechDispatcher{Handler: &speechReceiver{base}}, &wire.ImageDispatcher{Handler: &imageReceiver{base}}, &wire.ImageV2Dispatcher{Handler: &imageV2Receiver{base}}}
 				if h.leaf || h.ApplicationChatV3 {
-					services = append(services, &wire.ChatV3Dispatcher{Handler: &chatV3Receiver{base}})
+					v3 := &chatV3Receiver{base}
+					services = append(services, &wire.ChatV3Dispatcher{Handler: v3}, &wire.ChatV4Dispatcher{Handler: &chatV4Receiver{v3}})
 				}
 				services = append(services, &wire.LiveDispatcher{Handler: &liveReceiver{base}})
 				if h.Content != nil {
@@ -426,8 +440,10 @@ func (h *Host) Serve(ctx context.Context) error {
 				if h.Video != nil {
 					services = append(services, &wire.VideoDispatcher{Handler: &videoReceiver{base}})
 				}
+				var modelsService *models.ModelsDispatcher
 				if h.Models != nil && len(h.designated) > 0 {
-					services = append(services, &models.ModelsDispatcher{HandlerFor: base.modelsFor})
+					modelsService = &models.ModelsDispatcher{HandlerFor: base.modelsFor, ParkedObserve: base.parkedModelsFor}
+					services = append(services, modelsService)
 				}
 				if h.SpeedsAdmit != nil {
 					services = append(services, &speeds.SpeedsDispatcher{HandlerFor: base.speedsFor})
@@ -444,7 +460,11 @@ func (h *Host) Serve(ctx context.Context) error {
 					services = []wire.ServedService{&wire.ChatDispatcher{Handler: base}, &wire.EmbedderDispatcher{Handler: base}}
 				}
 				var reply []byte
-				reply, err = h.serveEndpoint(call.Frame, services...)
+				if contract, _ := wire.ServiceName(call.Frame); modelsService != nil && contract == modelsService.ServiceContract() {
+					reply, err = modelsService.ExchangeFrameContext(listen.DispatchContext(handlerCtx, call), call.Frame)
+				} else {
+					reply, err = h.serveEndpoint(listen.CallContext(call), call.Frame, services...)
+				}
 				if err == nil {
 					// A caller past its timeout_ms reads no reply.
 					if err = handlerCtx.Err(); err == nil {
@@ -478,16 +498,16 @@ func (h *Host) reportCall(err error) {
 	h.OnError(err)
 }
 
-func (h *Host) serveEndpoint(frame []byte, services ...wire.ServedService) ([]byte, error) {
+// serveEndpoint answers frame; ctx carries the call for declared waits.
+func (h *Host) serveEndpoint(ctx context.Context, frame []byte, services ...wire.ServedService) ([]byte, error) {
 	contract, err := wire.ServiceName(frame)
 	if err != nil {
 		return nil, err
 	}
-	var checks []wire.EndpointProducerCheck
 	if contract == wire.EndpointV2Contract && h.ProducerChecks != nil {
-		checks = h.ProducerChecks()
+		return wire.ServeEndpointWithChecks(frame, "openabstractions", "", h.ProducerChecks(), services...)
 	}
-	return wire.ServeEndpointWithChecks(frame, "openabstractions", "", checks, services...)
+	return wire.ServeEndpointContext(ctx, frame, "openabstractions", "", services...)
 }
 
 // SubjectFromPeer is identity.SubjectOf at listen.Program, in the inference
@@ -979,6 +999,22 @@ func (r *receiver) modelsFor(ctx context.Context) models.Models {
 		return forbiddenModels{}
 	}
 	return r.host.Models(ctx)
+}
+
+// parkedModelsFor admits a parked models@1 Observe on the designated
+// runtime's kept session, which waits with no end of its own until a change,
+// the caller's hang-up or the host's stop.
+func (r *receiver) parkedModelsFor(ctx context.Context, timeoutMs *int64) (models.Models, error) {
+	if subject, _, _ := r.bound(); subject.Program == "" {
+		return forbiddenModels{}, nil
+	}
+	if _, err := r.call.AdmitParkedWait(ctx, timeoutMs, 0); err != nil {
+		return nil, err
+	}
+	if r.host.ParkedModels != nil {
+		return r.host.ParkedModels(ctx), nil
+	}
+	return r.host.Models(ctx), nil
 }
 
 // speedsFor serves speeds@1 to the callers SpeedsAdmit admits.

@@ -32,7 +32,7 @@ type endingChat struct {
 	end wire.ChatResult
 }
 
-func (*endingChat) StartV3(context.Context, inference.Subject, wire.RequestV3) wire.ChatAdmission {
+func (*endingChat) StartV4(context.Context, inference.Subject, wire.RequestV4) wire.ChatAdmission {
 	return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeAccepted, Request: "op", Model: model}
 }
 func (c *endingChat) ObserveV3(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.ChatPage {
@@ -362,7 +362,7 @@ func TestRefusalAnswersAnOverflowOnEveryRoute(t *testing.T) {
 func TestRefusalNamesAToolCallOrPictureOverItsBound(t *testing.T) {
 	for reason, words := range map[string]string{
 		"tool_call:too_large:32768": "This local model's engine takes tool calls of up to 32 KiB. Ask for the file in smaller parts, or choose another model.",
-		"content:too-large":         "One picture in this chat is larger than 20 MiB. Send a smaller picture.",
+		"content:too-large":         "A message or picture in this chat is too large to send.",
 	} {
 		for _, end := range []refusal{
 			admissionRefusal(wire.ChatAdmission{Outcome: wire.ChatStartOutcomeInvalid, Reason: reason}, "m", nil),
@@ -371,6 +371,20 @@ func TestRefusalNamesAToolCallOrPictureOverItsBound(t *testing.T) {
 			if end.status != http.StatusBadRequest || end.code != "invalid" || end.message != words {
 				t.Errorf("%s: %+v", reason, end)
 			}
+		}
+	}
+}
+
+// A chat with a picture for a paired computer before 0.9.1 reads as a
+// sentence that names that computer.
+func TestRefusalNamesAPairedComputerWithoutPictures(t *testing.T) {
+	const words = "Studio can't receive pictures from this computer yet. Update OpenAbstractions there."
+	for _, end := range []refusal{
+		admissionRefusal(wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnsupported, Reason: pairedPicturesReason + "Studio"}, "m", nil),
+		resultRefusal(&wire.ChatResult{Outcome: wire.ChatResultOutcomeFailed, Cause: pairedPicturesReason + "Studio"}),
+	} {
+		if end.status != http.StatusBadRequest || end.message != words {
+			t.Errorf("%+v", end)
 		}
 	}
 }

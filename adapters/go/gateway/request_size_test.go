@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-
-	"github.com/openabstractions/abstraction-identity/listen"
 )
 
 func postSized(t *testing.T, f *fixture, path string, body io.Reader) (int, http.Header, map[string]any) {
@@ -64,7 +62,7 @@ func TestAWindowChatOfAnySize(t *testing.T) {
 		// The answer's last byte leaves before the handler returns; the next
 		// call on the window's one table waits for it.
 		for {
-			release, err := table.Take(listen.RequestCaller{}, share)
+			release, err := table.Take(fixtureCaller, share)
 			if err == nil {
 				release()
 				break
@@ -75,7 +73,7 @@ func TestAWindowChatOfAnySize(t *testing.T) {
 		}
 	}
 	chats := f.up.chats.Load()
-	release, err := table.Take(listen.RequestCaller{}, share)
+	release, err := table.Take(fixtureCaller, share)
 	if err != nil {
 		t.Fatal(err)
 	}

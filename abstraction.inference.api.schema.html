@@ -13,7 +13,7 @@
 <h1>Schema</h1>
 <p class="lead">Use this reference to inspect fields, methods, accepted values and failure outcomes. For setup and working examples, start with the <a href="reference.html">API guide</a>.</p>
 <p>Definition: <code>abstraction.inference.api</code></p>
-<nav aria-label="Schema sections" class="meta"><a href="#service-Chat">Chat</a> · <a href="#service-ChatV2">ChatV2</a> · <a href="#service-ChatV3">ChatV3</a> · <a href="#service-Preloader">Preloader</a> · <a href="#service-Embedder">Embedder</a> · <a href="#service-Transcription">Transcription</a> · <a href="#service-Speech">Speech</a> · <a href="#service-Live">Live</a> · <a href="#service-Image">Image</a> · <a href="#service-ImageV2">ImageV2</a> · <a href="#service-Video">Video</a> · <a href="#service-Operator">Operator</a> · <a href="#service-SelectionOperatorV2">SelectionOperatorV2</a> · <a href="#types">Types</a> · <a href="#structs">Fields</a> · <a href="#enums">Enumerations</a> · <a href="#constants">Constants</a> · <a href="#encoding">Encoding</a> · <a href="#refusals">Refusals</a></nav>
+<nav aria-label="Schema sections" class="meta"><a href="#service-Chat">Chat</a> · <a href="#service-ChatV2">ChatV2</a> · <a href="#service-ChatV3">ChatV3</a> · <a href="#service-ChatV4">ChatV4</a> · <a href="#service-Preloader">Preloader</a> · <a href="#service-Embedder">Embedder</a> · <a href="#service-Transcription">Transcription</a> · <a href="#service-Speech">Speech</a> · <a href="#service-Live">Live</a> · <a href="#service-Image">Image</a> · <a href="#service-ImageV2">ImageV2</a> · <a href="#service-Video">Video</a> · <a href="#service-Operator">Operator</a> · <a href="#service-SelectionOperatorV2">SelectionOperatorV2</a> · <a href="#types">Types</a> · <a href="#structs">Fields</a> · <a href="#enums">Enumerations</a> · <a href="#constants">Constants</a> · <a href="#encoding">Encoding</a> · <a href="#refusals">Refusals</a></nav>
 <h2 id="service-Chat">Service <a href="https://openabstractions.github.io/reference.html#concept-inference.chat-service"><code>Chat</code></a> <span class="tag">[DEF-S1]</span></h2>
 <p><a href="https://openabstractions.github.io/reference.html#concept-inference.chat-service">Chat</a>. Model calls performed by the receiving runtime for the bound caller. Operations are visible only to the account and program that started them. Every request to a hosted server carries headers from abstraction.credentials applier@1 applied for the bound caller, sent once and kept out of every reply, delta, record and log. Caller exit cancels: an operation nobody observes for idle_ms is closed, because a stream nobody reads is spend. A decision point that cannot answer reads unavailable, never permission.</p>
 <p>Wire identity: <code>abstraction.inference/chat@1</code></p>
@@ -86,6 +86,32 @@
 <li>Argument 5: <code>i64</code> <code>wait_ms</code> (required; range 0..30000; refusal <code>bad_value</code>, including zero/false/empty)</li>
 </ul>
 <p>Explicitly cancel this caller&#39;s accepted chat@3 request and propagate upstream. An acknowledgement timeout does not prove closure. Never invoked implicitly because an Observe wait expired, a cursor has a gap, or a page was refused.</p>
+<h3><code>Cancel</code></h3><p><code>request-response</code> <code>ChatCancellation</code> · idempotent</p><ul>
+<li>Argument 1: <code>string</code> <code>request</code> (required; length 1..128 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
+</ul>
+<h2 id="service-ChatV4">Service <code>ChatV4</code> <span class="tag">[DEF-S1]</span></h2>
+<p>The chat service, version 4: reasoning levels max and on, stored message lists and text parts by digest. Use chat@4; chat@3 serves runtimes before 0.9.1. Native or paired through the same capability API. Discovery/select/fallback happens before dispatch; an accepted operation, possible send or partial stream never authorizes retry or weaker fallback. New events and types are reachable only through this version; native chat@1/@2 receiving is unchanged. The receiving native subject or certificate-mapped remote runtime owns authority; claimed-program is audit data and never a decision subject.</p>
+<p>Wire identity: <code>abstraction.inference/chat@4</code></p>
+<p>Multiple services share this namespace. Generated ServiceName (Go) and service_name (C++/Python) validate the request envelope and version before returning its service identity for routing. Go ServiceMethod returns the service and method routing pair through the same strict decoder, exposing no arguments. The selected generated dispatcher validates the method and typed arguments; these selectors do not authorize callers or establish a handler outcome.</p>
+<p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
+<p>Request-response methods use ExchangeFrame. Replies carry version, service, method, ok and payload; success payload contains typed value (or an empty object for void). Error payload contains nonempty code and message, which may be empty. ServiceError preserves unknown codes. Unexpected handler failures become internal without private details; invalid results become invalid_result. Clients validate reply identity and result before exposing it. A malformed frame or transport failure remains a local error; the transport must associate each response with its exchange. C++ dispatchers are pure protocol bindings, not listening servers.</p>
+<p>Read the existing Job-owned epoch/retention record before first send; creates no work. Every runtime start issues a never-reused 128-bit epoch. Rotation of the bounded key table closes its old epoch before dropping evidence. An old or foreign epoch never admits unseen work. No durable Job or downstream recovery guarantee is added.</p>
+<h3><code>GetHistoryWindow</code></h3><p><code>request-response</code> <code>ChatHistoryRead</code> · readonly <span class="tag">[DEF-S3]</span></p><ul>
+</ul>
+<p>Service result postcondition: <code>window</code> is present exactly when <code>outcome</code> is <code>available</code>. Clients validate before return; dispatchers validate before reply. Standalone record codecs remain structural.</p>
+<p>Admit one request after shape, required support, router selection, rights, content, credentials, budget and capacity checks. Same current epoch/key/equal canonical body replays admission; another body is conflict. Closed/restarted/foreign epochs are unknown and never resubmitted automatically. An explicit attempt is eligible only after its predecessor failed terminally. The relay derives a T3 key from local subject, caller key and caller epoch, retains the remote epoch and never resubmits on remote unknown. `accepted` names an operation and grants nothing. A valid request whose provider is activating, or whose Rights decision is unavailable, is accepted. The request waits inside the operation (`activating`, `authorizing`), and nothing runs before the final decision.</p>
+<h3><code>Start</code></h3><p><code>request-response</code> <code>ChatAdmission</code> · idempotency key request.identity.key</p><ul>
+<li>Argument 1: <code>RequestV4</code> <code>request</code> (required, including zero/false/empty)</li>
+</ul>
+<p>Observe the attested caller&#39;s accepted chat@4 request without selection or resubmission. A wait deadline or disconnect ends only this wait. Cursor/gap/retention and 10-second unobserved cancellation retain their existing operation owner. The remote relay passes progress, reasoning, seals, usage and terminal events through unchanged.</p>
+<h3><code>Observe</code></h3><p><code>request-response</code> <code>ChatPage</code> · readonly</p><ul>
+<li>Argument 1: <code>string</code> <code>request</code> (required; length 1..128 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
+<li>Argument 2: <code>i64</code> <code>cursor</code> (required; range 0..9223372036854775807; refusal <code>bad_value</code>, including zero/false/empty)</li>
+<li>Argument 3: <code>i64</code> <code>max_deltas</code> (required; range 1..256; refusal <code>bad_value</code>, including zero/false/empty)</li>
+<li>Argument 4: <code>i64</code> <code>max_bytes</code> (required; range 1..65536; refusal <code>bad_value</code>, including zero/false/empty)</li>
+<li>Argument 5: <code>i64</code> <code>wait_ms</code> (required; range 0..30000; refusal <code>bad_value</code>, including zero/false/empty)</li>
+</ul>
+<p>Explicitly cancel this caller&#39;s accepted chat@4 request and propagate upstream. An acknowledgement timeout does not prove closure. Never invoked implicitly because an Observe wait expired, a cursor has a gap, or a page was refused.</p>
 <h3><code>Cancel</code></h3><p><code>request-response</code> <code>ChatCancellation</code> · idempotent</p><ul>
 <li>Argument 1: <code>string</code> <code>request</code> (required; length 1..128 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
 </ul>
@@ -393,7 +419,7 @@
 <thead><tr><th>kind</th><th>types</th></tr></thead>
 <tbody>
 <tr><td>built in</td><td><code>AuditOutcome</code> <code>AuditRoute</code> <code>CancelOutcome</code> <code>CandidatePlacement</code> <code>ChatEventKind</code> <code>ChatHistoryOutcome</code> <code>ChatLoad</code> <code>ChatLoadSource</code> <code>ChatPartKind</code> <code>ChatProgressPhase</code> <code>ChatReasoningEffort</code> <code>ChatReasoningLevel</code> <code>ChatReasoningSupport</code> <code>ChatResultOutcome</code> <code>ChatStartOutcome</code> <code>ChatToolChoiceKind</code> <code>ChatUse</code> <code>DeltaKind</code> <code>EditOutcome</code> <code>EmbedOutcome</code> <code>FinishReason</code> <code>ImageMode</code> <code>KeyState</code> <code>ListOutcome</code> <code>LiveFormat</code> <code>LiveInputOutcome</code> <code>OperatorObservationOutcome</code> <code>PageOutcome</code> <code>PartKind</code> <code>PreloadOutcome</code> <code>ProgramBudgetEditOutcome</code> <code>ProgramBudgetReadOutcome</code> <code>ReplyOutcome</code> <code>Role</code> <code>SealOmission</code> <code>SelectionReadOutcome</code> <code>SelectionReason</code> <code>ServedPlace</code> <code>SpeechFormat</code> <code>StartOutcome</code> <code>StopReason</code> <code>TimestampMode</code> <code>TranscriptUnitKind</code> <code>VideoState</code> <code>binary</code> <code>bool</code> <code>i64</code> <code>string</code></td></tr>
-<tr><td>declared below</td><td><code>AudioChunk</code> <code>AuditEntry</code> <code>CeilingLimit</code> <code>ChatBlockEnd</code> <code>ChatContent</code> <code>ChatOptions</code> <code>ChatPart</code> <code>ChatProgress</code> <code>ChatReasoning</code> <code>ChatReasoningApplied</code> <code>ChatResult</code> <code>ChatTarget</code> <code>ChatTiming</code> <code>ChatToolChoice</code> <code>ChatUsage</code> <code>Cost</code> <code>Delivery</code> <code>HostEntry</code> <code>ImageProgress</code> <code>ImageReply</code> <code>ImageRequestContent</code> <code>ImageResult</code> <code>LiveReply</code> <code>LiveTranscript</code> <code>LocalKey</code> <code>Message</code> <code>Options</code> <code>Part</code> <code>ProgramBudget</code> <code>ReasoningSeal</code> <code>Reply</code> <code>RequestContent</code> <code>SelectionPolicyV2</code> <code>ServedBy</code> <code>SpeechReply</code> <code>Spend</code> <code>Target</code> <code>Temperature</code> <code>TranscriptSegment</code> <code>TranscriptionReply</code> <code>Usage</code> <code>acceptance.HistoryWindow</code> <code>acceptance.RequestIdentity</code> <code>rights.RefusalDetail</code></td></tr>
+<tr><td>declared below</td><td><code>AudioChunk</code> <code>AuditEntry</code> <code>CeilingLimit</code> <code>ChatBlockEnd</code> <code>ChatContent</code> <code>ChatContentV4</code> <code>ChatOptions</code> <code>ChatOptionsV4</code> <code>ChatPart</code> <code>ChatProgress</code> <code>ChatReasoning</code> <code>ChatReasoningApplied</code> <code>ChatReasoningV4</code> <code>ChatResult</code> <code>ChatTarget</code> <code>ChatTiming</code> <code>ChatToolChoice</code> <code>ChatUsage</code> <code>Cost</code> <code>Delivery</code> <code>HostEntry</code> <code>ImageProgress</code> <code>ImageReply</code> <code>ImageRequestContent</code> <code>ImageResult</code> <code>LiveReply</code> <code>LiveTranscript</code> <code>LocalKey</code> <code>Message</code> <code>Options</code> <code>Part</code> <code>ProgramBudget</code> <code>ReasoningSeal</code> <code>Reply</code> <code>RequestContent</code> <code>SelectionPolicyV2</code> <code>ServedBy</code> <code>SpeechReply</code> <code>Spend</code> <code>Target</code> <code>Temperature</code> <code>TranscriptSegment</code> <code>TranscriptionReply</code> <code>Usage</code> <code>acceptance.HistoryWindow</code> <code>acceptance.RequestIdentity</code> <code>rights.RefusalDetail</code></td></tr>
 <tr><td>container <span class="tag">[DEF-T3]</span></td><td><code>list&lt;ChatGuarantee&gt;</code> <code>list&lt;RequestGuarantee&gt;</code> <code>list&lt;string&gt;</code></td></tr>
 <tr><td>repeated record <span class="tag">[DEF-A9]</span></td><td><code>list&lt;AuditEntry&gt;</code> <code>list&lt;ChatEvent&gt;</code> <code>list&lt;ChatInputPart&gt;</code> <code>list&lt;ChatMessage&gt;</code> <code>list&lt;ChatReplay&gt;</code> <code>list&lt;ChatTool&gt;</code> <code>list&lt;Delivery&gt;</code> <code>list&lt;Delta&gt;</code> <code>list&lt;HostState&gt;</code> <code>list&lt;LocalKey&gt;</code> <code>list&lt;Message&gt;</code> <code>list&lt;Part&gt;</code> <code>list&lt;ProgramBudgetEntry&gt;</code> <code>list&lt;RequestEntry&gt;</code> <code>list&lt;SelectionCandidateV2&gt;</code> <code>list&lt;Tool&gt;</code></td></tr>
 <tr><td>string map <span class="tag">[DEF-A10]</span></td><td><code>map&lt;string,string&gt;</code></td></tr>
@@ -407,6 +433,7 @@
 <tr><td><code>ResourceName</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..128 UTF-8 bytes; pattern no_control</code></td></tr>
 <tr><td><code>ChatExtensionName</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..128 UTF-8 bytes</code></td></tr>
 <tr><td><code>ChatExtensionValue</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 0..67108864 UTF-8 bytes</code></td></tr>
+<tr><td><code>ListDigest</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 71..71 UTF-8 bytes</code></td></tr>
 <tr><td><code>RequestHostName</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..4096 UTF-8 bytes</code></td></tr>
 <tr><td><code>ExtensionOrigin</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..128 UTF-8 bytes</code></td></tr>
 <tr><td><code>ProfileIdentifier</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..256 UTF-8 bytes</code></td></tr>
@@ -664,6 +691,27 @@
 <tr><td>6</td><td><code>parallel_tools</code></td><td><code>bool</code></td><td>optional · omitted when absent</td><td>—</td></tr>
 <tr><td>7</td><td><code>reasoning</code></td><td><code>ChatReasoning</code></td><td>optional · omitted when absent</td><td>—</td></tr>
 </tbody></table></div>
+<h3 id="struct-ChatReasoningV4"><code>ChatReasoningV4</code></h3>
+<p class="meta">unknown fields <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>level</code></td><td><code>ChatReasoningLevel</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>budget</code></td><td><code>i64</code></td><td>optional · omitted when absent; range 1..1048576; refusal <code>bad_value</code></td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-ChatOptionsV4"><code>ChatOptionsV4</code></h3>
+<p class="meta">unknown fields <code>refuse</code> · compact value span at most 1048576 bytes; raw value span at most 1048576 bytes</p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>max_output</code></td><td><code>i64</code></td><td>optional · omitted when zero; range 0..9223372036854775807; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>2</td><td><code>temperature</code></td><td><code>Temperature</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>3</td><td><code>stop</code></td><td><code>list&lt;string&gt;</code></td><td>optional · omitted when zero; length ..8 entries; element [] length ..1048576 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>4</td><td><code>json_schema</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..1048576 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>5</td><td><code>tool_choice</code></td><td><code>ChatToolChoice</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>6</td><td><code>parallel_tools</code></td><td><code>bool</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>7</td><td><code>reasoning</code></td><td><code>ChatReasoningV4</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+</tbody></table></div>
 <h3 id="struct-ChatPart"><code>ChatPart</code></h3>
 <p class="meta">unknown fields <code>grant</code> · compact value span at most 1048576 bytes; raw value span at most 1048576 bytes</p>
 <div class="wrap"><table>
@@ -764,6 +812,33 @@
 <tr><td>1</td><td><code>identity</code></td><td><code>acceptance.RequestIdentity</code></td><td>required</td><td>—</td></tr>
 <tr><td>2</td><td><code>target</code></td><td><code>ChatTarget</code></td><td>required</td><td>—</td></tr>
 <tr><td>3</td><td><code>content</code></td><td><code>ChatContent</code></td><td>required</td><td>—</td></tr>
+<tr><td>4</td><td><code>model_ref</code></td><td><code>string</code></td><td>optional · omitted when absent; length 71..135 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>5</td><td><code>conversation</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..128 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>6</td><td><code>use</code></td><td><code>ChatUse</code></td><td>optional · omitted when absent</td><td><code>rust</code> <code>chat_use</code></td></tr>
+</tbody></table></div>
+<h3 id="struct-ChatContentV4"><code>ChatContentV4</code></h3>
+<p class="meta">unknown fields <code>refuse</code> · compact value span at most 67108864 bytes; raw value span at most 67108864 bytes</p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>messages</code></td><td><code>list&lt;ChatMessage&gt;</code></td><td>required; length ..65536 entries; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>2</td><td><code>tools</code></td><td><code>list&lt;ChatTool&gt;</code></td><td>optional · omitted when zero; length ..4096 entries; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>3</td><td><code>options</code></td><td><code>ChatOptionsV4</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>4</td><td><code>extensions</code></td><td><code>map&lt;string,string&gt;</code></td><td>optional · omitted when zero; length ..1048576 entries; element [key] length 1..128 UTF-8 bytes; element [value] length ..67108864 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>5</td><td><code>required_extensions</code></td><td><code>list&lt;string&gt;</code></td><td>optional · omitted when zero; length ..1048576 entries; element [] length 1..128 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>6</td><td><code>guarantees</code></td><td><code>list&lt;ChatGuarantee&gt;</code></td><td>required; length ..4 entries; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>7</td><td><code>credential</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..64 UTF-8 bytes; pattern ascii_name; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>8</td><td><code>message_lists</code></td><td><code>list&lt;string&gt;</code></td><td>optional · omitted when zero; length ..8192 entries; element [] length 71..71 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>9</td><td><code>tool_lists</code></td><td><code>list&lt;string&gt;</code></td><td>optional · omitted when zero; length ..8192 entries; element [] length 71..71 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-RequestV4"><code>RequestV4</code></h3>
+<p class="meta">unknown fields <code>refuse</code> · compact value span at most 67108864 bytes; raw value span at most 67108864 bytes</p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>identity</code></td><td><code>acceptance.RequestIdentity</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>target</code></td><td><code>ChatTarget</code></td><td>required</td><td>—</td></tr>
+<tr><td>3</td><td><code>content</code></td><td><code>ChatContentV4</code></td><td>required</td><td>—</td></tr>
 <tr><td>4</td><td><code>model_ref</code></td><td><code>string</code></td><td>optional · omitted when absent; length 71..135 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>5</td><td><code>conversation</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..128 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>6</td><td><code>use</code></td><td><code>ChatUse</code></td><td>optional · omitted when absent</td><td><code>rust</code> <code>chat_use</code></td></tr>
@@ -1649,6 +1724,8 @@
 <tbody>
 <tr><td>1</td><td><code>encoded_size</code></td><td><code>encoded_size</code></td></tr>
 <tr><td>2</td><td><code>incompatible_origin</code></td><td><code>incompatible_origin</code></td></tr>
+<tr><td>3</td><td><code>reasoning_off</code></td><td><code>reasoning_off</code></td></tr>
+<tr><td>4</td><td><code>incomplete_history</code></td><td><code>incomplete_history</code></td></tr>
 </tbody></table></div>
 <h3 id="enum-ServedPlace"><code>ServedPlace</code></h3>
 <p class="meta">a member this reader does not know is <code>grant</code></p>

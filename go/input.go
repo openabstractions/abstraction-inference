@@ -8,6 +8,7 @@ import (
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	"github.com/openabstractions/abstraction-inference/go/inputprofile"
+	router "github.com/openabstractions/abstraction-router/go"
 )
 
 // Request input profiles (INF-V4). Content an application uploads for a
@@ -127,11 +128,13 @@ func (p *Provider) NamedInputs() map[string]bool {
 	p.mu.Unlock()
 	named := map[string]bool{}
 	for _, op := range ops {
-		if len(op.inputs) > 0 && !op.isEnded() {
+		op.mu.Lock()
+		if !op.ended {
 			for _, digest := range op.inputs {
 				named[digest] = true
 			}
 		}
+		op.mu.Unlock()
 	}
 	return named
 }
@@ -150,4 +153,30 @@ func WithInputProfile(ctx context.Context, profile string) context.Context {
 func InputProfileFrom(ctx context.Context) string {
 	profile, _ := ctx.Value(inputProfileKey{}).(string)
 	return profile
+}
+
+// RelayedInput is the subject of a running request that names digest as
+// input and was relayed to a host relayedTo accepts. A model host reads
+// stored chat content only for such a request.
+func (p *Provider) RelayedInput(digest string, relayedTo func(*router.Host) bool) (Subject, bool) {
+	p.mu.Lock()
+	ops := make([]*operation, 0, len(p.ops))
+	for _, op := range p.ops {
+		ops = append(ops, op)
+	}
+	p.mu.Unlock()
+	for _, op := range ops {
+		if op.host == nil || !relayedTo(op.host) {
+			continue
+		}
+		op.mu.Lock()
+		// An operation still waiting for its check may name content its
+		// subject never stored.
+		named := !op.ended && op.checked && slices.Contains(op.inputs, digest)
+		op.mu.Unlock()
+		if named {
+			return op.subject, true
+		}
+	}
+	return Subject{}, false
 }

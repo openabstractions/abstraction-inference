@@ -15,6 +15,10 @@ import (
 	"github.com/openabstractions/abstraction-identity/listen"
 )
 
+// fixtureCaller is the caller whose share a fixture binding's requests
+// count in.
+var fixtureCaller = listen.CallerOf(fixturePeer)
+
 // peakDuring is the most heap in use while run runs, above what was in use
 // before it, in MiB.
 func peakDuring(run func()) uint64 {
@@ -44,7 +48,7 @@ func peakDuring(run func()) uint64 {
 
 // A body of tiny values takes far more memory decoded than spelled. The window
 // weighs each body before it decodes it, on every route, and a body over the
-// caller's whole share is refused for its size.
+// caller's whole share is a context overflow.
 func TestABodyIsWeighedBeforeItIsDecoded(t *testing.T) {
 	f := visionWindow(t, nil, nil)
 	tiny := func(field string, n int) string {
@@ -58,7 +62,7 @@ func TestABodyIsWeighedBeforeItIsDecoded(t *testing.T) {
 		{"/v1/chat/completions", tiny("messages", 31<<20), "context_length_exceeded"},
 		{"/v1/messages", tiny("messages", 31<<20), "context_length_exceeded"},
 		{"/api/chat", tiny("messages", 31<<20), nil},
-		{"/v1/embeddings", tiny("input", 1<<20-100), "invalid"},
+		{"/v1/embeddings", tiny("input", 1<<20-100), "context_length_exceeded"},
 	} {
 		var code int
 		var out map[string]any
@@ -73,7 +77,7 @@ func TestABodyIsWeighedBeforeItIsDecoded(t *testing.T) {
 		}
 	}
 	// A small body counts by its weight too: with the share taken it is busy.
-	release, err := f.window.cfg.Requests.Take(listen.RequestCaller{}, 127<<20)
+	release, err := f.window.cfg.Requests.Take(fixtureCaller, 127<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +93,12 @@ func TestABodyIsWeighedBeforeItIsDecoded(t *testing.T) {
 // openBody starts a chat whose headers state n body bytes.
 func openBody(t *testing.T, f *fixture, n int) net.Conn {
 	t.Helper()
+	return openBodyAt(t, f, "/v1/chat/completions", n)
+}
+
+// openBodyAt is openBody on path.
+func openBodyAt(t *testing.T, f *fixture, path string, n int) net.Conn {
+	t.Helper()
 	c, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", strings.TrimPrefix(f.base, "http://"))
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +109,7 @@ func openBody(t *testing.T, f *fixture, n int) net.Conn {
 			t.Fatal(err)
 		}
 	}
-	fmt.Fprintf(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer oalk-fields\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", n)
+	fmt.Fprintf(c, "POST "+path+" HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer oalk-fields\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", n)
 	return c
 }
 
@@ -125,7 +135,7 @@ func TestASilentBodyGivesItsShareBack(t *testing.T) {
 		}
 	}
 	for {
-		release, err := f.window.cfg.Requests.Take(listen.RequestCaller{}, 128<<20)
+		release, err := f.window.cfg.Requests.Take(fixtureCaller, 128<<20)
 		if err == nil {
 			release()
 			return

@@ -55,14 +55,28 @@ func embeddingsInputs(raw json.RawMessage) ([]string, error) {
 	return nil, errors.New("input must be a string or a list of strings")
 }
 
-// embedBatch is the number of inputs the next embed@1 call carries: at most
-// MaxEmbedInputs, and few enough that dims-wide vectors stay within
-// MaxEmbedValues. An unknown width counts as the widest the contract allows.
-func embedBatch(dims int64) int {
+// embedCallBytes is what the texts of one embed@1 call hold together, so the
+// call fits one frame with its envelope.
+const embedCallBytes = chatFrame / 2
+
+// embedBatch is the number of inputs, from the start of inputs, the next
+// embed@1 call carries: few enough that dims-wide vectors fit one reply
+// frame (MaxEmbedValues) and that their texts fit one request frame, and
+// always one. An unknown width counts as the widest a frame takes: the
+// first call carries one input, and its reply names the width.
+func embedBatch(inputs []string, dims int64) int {
 	if dims <= 0 || dims > inference.MaxEmbedDimensions {
 		dims = inference.MaxEmbedDimensions
 	}
-	return int(max(1, min(int64(inference.MaxEmbedInputs), inference.MaxEmbedValues/dims)))
+	most := int(max(1, inference.MaxEmbedValues/dims))
+	n, held := 0, 0
+	for n < len(inputs) && n < most {
+		if held += len(inputs[n]); n > 0 && held > embedCallBytes {
+			break
+		}
+		n++
+	}
+	return max(n, 1)
 }
 
 // embedInBatches sends inputs as consecutive embed@1 calls sized by
@@ -73,7 +87,7 @@ func embedInBatches(ctx context.Context, embedder Embedder, subject inference.Su
 	var joined wire.Embeddings
 	dims := req.Dimensions
 	for start := 0; start < len(inputs); {
-		end := min(len(inputs), start+embedBatch(dims))
+		end := start + embedBatch(inputs[start:], dims)
 		part := req
 		part.Inputs = inputs[start:end]
 		reply := embedder.Embed(ctx, subject, part)

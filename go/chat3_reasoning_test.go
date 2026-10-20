@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/chatversion"
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
@@ -105,7 +106,7 @@ func TestChat3ReasoningMapsOntoDeepSeeksReasoningEffort(t *testing.T) {
 		{wire.ChatReasoningEffortMedium, "high", wire.ChatReasoningSupportApproximated},
 		{wire.ChatReasoningEffortHigh, "high", wire.ChatReasoningSupportApplied},
 	} {
-		options := &wire.ChatOptions{MaxOutput: 512, Reasoning: &wire.ChatReasoning{Effort: tc.effort, Budget: &budget}}
+		options := &wire.ChatOptionsV4{MaxOutput: 512, Reasoning: &wire.ChatReasoningV4{Level: chatversion.Level(tc.effort), Budget: &budget}}
 		plan := planChat3Reasoning(host, "deepseek-flash", caps, options, nil)
 		body := chat3OpenAIBody("deepseek-flash", wire.Request{Messages: []wire.Message{{Role: wire.RoleUser, Parts: []wire.Part{{Kind: wire.PartKindText, Text: "hi"}}}}}, options, nil, nil)
 		chat3ApplyReasoning(withChat3Reasoning(context.Background(), plan), body)
@@ -119,12 +120,12 @@ func TestChat3ReasoningMapsOntoDeepSeeksReasoningEffort(t *testing.T) {
 	}
 	// Nothing named: no parameter sent; the answer reports DeepSeek's own
 	// default.
-	plan := planChat3Reasoning(host, "deepseek-flash", caps, &wire.ChatOptions{}, nil)
+	plan := planChat3Reasoning(host, "deepseek-flash", caps, &wire.ChatOptionsV4{}, nil)
 	if a := plan.applied; a == nil || a.Effort == nil || *a.Effort != wire.ChatReasoningEffortHigh || len(plan.fields) != 0 {
 		t.Fatalf("default plan %+v", plan)
 	}
 	// DeepSeek's own words travel as the native extension, which wins.
-	plan = planChat3Reasoning(host, "deepseek-flash", caps, &wire.ChatOptions{Reasoning: &wire.ChatReasoning{Effort: wire.ChatReasoningEffortLow}},
+	plan = planChat3Reasoning(host, "deepseek-flash", caps, &wire.ChatOptionsV4{Reasoning: &wire.ChatReasoningV4{Level: wire.ChatReasoningLevelLow}},
 		map[string]string{reasoningEffortExtension: "max"})
 	body := chat3OpenAIBody("deepseek-flash", wire.Request{Extensions: map[string]string{reasoningEffortExtension: "max"}}, nil, nil, nil)
 	chat3ApplyReasoning(withChat3Reasoning(context.Background(), plan), body)
@@ -139,15 +140,15 @@ func TestChat3ReasoningMapsOntoDeepSeeksReasoningEffort(t *testing.T) {
 func TestChat3ReasoningMapsOntoAnthropicThinkingBudgets(t *testing.T) {
 	host := router.NewHosted("anthropic", "https://api.anthropic.com", router.WireAnthropicMessages, "anthropic")
 	host.DeclareModel("claude", nil, &router.ReasoningControl{Kind: router.ReasoningThinkingBudget, Budgets: map[string]int64{"low": 2048, "medium": 8192, "high": 16384}})
-	plan := planChat3Reasoning(host, "claude", nil, &wire.ChatOptions{MaxOutput: 32000, Reasoning: &wire.ChatReasoning{Effort: wire.ChatReasoningEffortMedium}}, nil)
+	plan := planChat3Reasoning(host, "claude", nil, &wire.ChatOptionsV4{MaxOutput: 32000, Reasoning: &wire.ChatReasoningV4{Level: wire.ChatReasoningLevelMedium}}, nil)
 	if thinking, _ := plan.fields["thinking"].(map[string]any); thinking["budget_tokens"] != int64(8192) || plan.applied.Support != wire.ChatReasoningSupportApplied {
 		t.Fatalf("medium %+v", plan)
 	}
-	plan = planChat3Reasoning(host, "claude", nil, &wire.ChatOptions{Reasoning: &wire.ChatReasoning{Effort: wire.ChatReasoningEffortNone}}, nil)
+	plan = planChat3Reasoning(host, "claude", nil, &wire.ChatOptionsV4{Reasoning: &wire.ChatReasoningV4{Level: wire.ChatReasoningLevelNone}}, nil)
 	if thinking, _ := plan.fields["thinking"].(map[string]any); thinking["type"] != "disabled" {
 		t.Fatalf("none %+v", plan)
 	}
-	plan = planChat3Reasoning(host, "claude", nil, &wire.ChatOptions{MaxOutput: 600, Reasoning: &wire.ChatReasoning{Effort: wire.ChatReasoningEffortHigh}}, nil)
+	plan = planChat3Reasoning(host, "claude", nil, &wire.ChatOptionsV4{MaxOutput: 600, Reasoning: &wire.ChatReasoningV4{Level: wire.ChatReasoningLevelHigh}}, nil)
 	if thinking, _ := plan.fields["thinking"].(map[string]any); thinking["type"] != "disabled" || plan.applied.Support != wire.ChatReasoningSupportApproximated {
 		t.Fatalf("small limit %+v", plan)
 	}

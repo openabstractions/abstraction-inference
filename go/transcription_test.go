@@ -145,7 +145,9 @@ func TestTranscriptionContentRefusalsSpendNothing(t *testing.T) {
 }
 
 func TestTranscriptionInputBoundIsCheckedBeforeCredentialOrUpstream(t *testing.T) {
-	f, audio := transcriptionFixture(t, func(c *Config) { c.MaxAudioBytes = 32 })
+	f, audio := transcriptionFixture(t, func(c *Config) {
+		c.ResolveContent = func(context.Context, Subject, string, int64) ([]byte, ContentOutcome) { return nil, ContentTooLarge }
+	})
 	before := f.applier.count()
 	a := f.provider.StartTranscription(context.Background(), caller, transcriptionRequest(audio))
 	if a.Outcome != wire.StartOutcomeInvalid || a.Reason != "content:too-large" {

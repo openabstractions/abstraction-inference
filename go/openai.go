@@ -1,6 +1,8 @@
 package inference
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -58,28 +60,37 @@ func openAIBody(model string, req wire.Request, images map[string][]byte) map[st
 	var messages []map[string]any
 	for _, m := range req.Messages {
 		var text []string
+		var pieces chat3TextPieces
 		var content []map[string]any
 		var calls []map[string]any
 		for _, part := range m.Parts {
 			switch part.Kind {
 			case wire.PartKindText:
-				text = append(text, part.Text)
-				content = append(content, map[string]any{"type": "text", "text": part.Text})
+				if part.Digest != "" {
+					pieces = append(pieces, chat3StoredText(part.Digest))
+				} else {
+					text = append(text, part.Text)
+					pieces = append(pieces, part.Text)
+				}
+				content = append(content, openAIContentBlock(part, images))
 			case wire.PartKindImage:
-				content = append(content, map[string]any{"type": "image_url", "image_url": map[string]any{
-					"url": "data:" + part.MediaType + ";base64," + base64.StdEncoding.EncodeToString(images[part.Digest])}})
+				content = append(content, openAIContentBlock(part, images))
 			case wire.PartKindToolCall:
-				calls = append(calls, map[string]any{"id": part.CallID, "type": "function",
-					"function": map[string]any{"name": part.Name, "arguments": part.Arguments}})
+				calls = append(calls, openAIToolCall(part))
 			case wire.PartKindToolResult:
-				messages = append(messages, map[string]any{"role": "tool", "tool_call_id": part.CallID, "content": part.Text})
+				messages = append(messages, openAIToolMessage(part))
 			}
 		}
 		if m.Role == wire.RoleTool {
 			continue
 		}
 		var bodyContent any = strings.Join(text, "")
-		if len(content) != len(text) {
+		switch {
+		case len(content) == len(pieces) && len(pieces) != len(text):
+			// Text that is partly stored is written as one string, the
+			// same bytes its inline spelling gives.
+			bodyContent = pieces
+		case len(content) != len(text):
 			bodyContent = content
 		}
 		out := map[string]any{"role": m.Role.String(), "content": bodyContent}
@@ -129,6 +140,39 @@ func openAIBody(model string, req wire.Request, images map[string][]byte) map[st
 		}
 	}
 	return body
+}
+
+// openAIContentBlock is a text or picture part as one block of a message's
+// content list.
+func openAIContentBlock(part wire.Part, images map[string][]byte) map[string]any {
+	if part.Kind == wire.PartKindImage {
+		return map[string]any{"type": "image_url", "image_url": map[string]any{
+			"url": dataURL{mediaType: part.MediaType, data: images[part.Digest], digest: part.Digest}}}
+	}
+	var text any = part.Text
+	if part.Digest != "" {
+		text = chat3StoredText(part.Digest)
+	}
+	return map[string]any{"type": "text", "text": text}
+}
+
+// openAIToolCall is a tool call part as one entry of tool_calls.
+func openAIToolCall(part wire.Part) map[string]any {
+	var arguments any = part.Arguments
+	if part.Digest != "" {
+		arguments = chat3StoredText(part.Digest)
+	}
+	return map[string]any{"id": part.CallID, "type": "function",
+		"function": map[string]any{"name": part.Name, "arguments": arguments}}
+}
+
+// openAIToolMessage is a tool result part as its own tool message.
+func openAIToolMessage(part wire.Part) map[string]any {
+	var result any = part.Text
+	if part.Digest != "" {
+		result = chat3StoredText(part.Digest)
+	}
+	return map[string]any{"role": "tool", "tool_call_id": part.CallID, "content": result}
 }
 
 type openAIChunk struct {
@@ -202,7 +246,7 @@ func (openAI) run(ctx context.Context, client *http.Client, host *router.Host, m
 		}
 		echoes.finish(held, subject, host.Name, model, remembered, trace, idle)
 	}()
-	resp, refused := post(ctx, client, host.ChatURL(), body, headers)
+	resp, refused := post(ctx, client, host.ChatURL(), body, headers, chatHistory(ctx, req))
 	if refused != nil {
 		return *refused
 	}
@@ -312,4 +356,35 @@ func (openAI) run(ctx context.Context, client *http.Client, host *router.Host, m
 		return only
 	}
 	return reply
+}
+
+// dataURL is a picture as a data: URL. The streaming encoder writes its base64
+// as it goes; encoding/json spells the same string.
+//
+// A picture the body reads as it writes has no data, only its digest.
+type dataURL struct {
+	mediaType string
+	data      []byte
+	digest    string
+}
+
+func (u dataURL) MarshalJSON() ([]byte, error) {
+	var out bytes.Buffer
+	w := bufio.NewWriter(&out)
+	u.writeJSON(w)
+	err := w.Flush()
+	return out.Bytes(), err
+}
+
+// writeJSON writes the URL as a JSON string. A media type is a MIME type from
+// content sniffing, which needs no escape beyond the ordinary.
+func (u dataURL) writeJSON(out *bufio.Writer) {
+	out.WriteByte('"')
+	writeJSONStringBody(out, "data:"+u.mediaType+";base64,")
+	encoder := base64.NewEncoder(base64.StdEncoding, out)
+	//unchecked: a bufio.Writer keeps its first error for the caller's Flush
+	encoder.Write(u.data)
+	//unchecked: as above
+	encoder.Close()
+	out.WriteByte('"')
 }

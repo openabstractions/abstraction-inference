@@ -331,6 +331,7 @@ The current source provides these contracts through the runtime:
 | `chat@1` | Text and tool-call deltas, including vision input by digest |
 | `chat@2` | An explicit model or a named, caller-scoped selection policy for a chat call |
 | `chat@3` | Progress, public reasoning and answer as separate blocks, served on the local application endpoint beside `chat@2` |
+| `chat@4` | `chat@3` with the reasoning levels `max` and `on` and chats of any size: older messages and long texts travel by digest. Use `chat@4`; `chat@3` serves runtimes before 0.9.1 |
 | `preload@1` | The caller's own prompt prefix evaluated before its first request |
 | `embed@1` | Bounded embedding vectors |
 | `transcription@1` | Text and timestamped segments from stored audio |
@@ -381,8 +382,8 @@ languages.
   the Unix-socket path remains below the required policy.
 
 The same endpoint serves `transcription@1`. A request names an audio digest in
-the runtime content store; the provider authorizes and verifies at most 16 MiB
-for the original caller, then sends bytes to an OpenAI-compatible or Lemonade
+the runtime content store; the provider authorizes and verifies it for the
+original caller, then sends bytes to an OpenAI-compatible or Lemonade
 transcription endpoint, whisper.cpp `/inference`, or Deepgram prerecorded
 endpoint. Timestamp units are returned as retained segment deltas, with the
 same cursor, cancellation, budget, credential and audit behavior as chat.
@@ -398,8 +399,8 @@ The model must support image input.
 The application needs `abstraction.storage/content.write` and
 `abstraction.storage/content.read` rights for that digest, plus the model
 server's `complete` right. The user runtime serves the reader and writer over
-one service-owned store, with a 16 MiB limit per image and a 64 MiB total
-image payload limit per request. Repeated images count toward that total.
+one service-owned store. An image is as large as the model's host takes. Images
+the runtime holds count in the caller's share of the request table.
 
 A remote runtime needs the content in its own authorized store; automatic
 content transfer to it is future work. The gateway accepts inline base64

@@ -5,14 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
-	digestfmt "github.com/openabstractions/abstraction-storage/go/digest"
-	"io"
 	"net/http"
 	"strconv"
 
 	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/inputprofile"
+	digestfmt "github.com/openabstractions/abstraction-storage/go/digest"
 )
 
 type oaiImageRequest struct {
@@ -64,12 +63,6 @@ func gatewayDigest(data []byte) string {
 	return digestfmt.Hex(sum[:])
 }
 
-// storeGatewayImage stores one upload for the bound subject on ctx, which
-// carries the hold's first-use collector.
-func storeGatewayImage(w *Window, ctx context.Context, b Bound, data []byte) inference.ContentOutcome {
-	return w.cfg.StoreContent(ctx, b.Subject(), gatewayDigest(data), data)
-}
-
 // uploadFailure answers an upload the store did not take (uploadRefusal).
 func (w *Window) uploadFailure(rw http.ResponseWriter, b Bound, profile, model string, outcome inference.ContentOutcome, reason string) {
 	w.uploadRefusal(b, profile, model, outcome, reason).write(rw)
@@ -93,90 +86,62 @@ func (w *Window) uploadRefusal(b Bound, profile, model string, outcome inference
 	}
 }
 
+// openAIImageEdit stores the picture and its mask as they arrive and starts
+// the edit. The host's own limits on their size pass through.
 func (w *Window) openAIImageEdit(rw http.ResponseWriter, r *http.Request, b Bound, grant Grant) {
-	r.Body = http.MaxBytesReader(rw, r.Body, MaxImageEditBodyBytes)
-	reader, err := r.MultipartReader()
-	if err != nil {
-		w.badRequest(rw, b, "", errField("multipart"))
+	form, failed := w.readForm(rw, r, b, map[string]string{"image": inputprofile.Image, "mask": inputprofile.Image})
+	if failed != nil {
+		switch {
+		case w.answerForm(rw, r, failed):
+		case failed.field != "":
+			w.badRequest(rw, b, "", errField(failed.field))
+		default:
+			w.uploadFailure(rw, b, "image", "", failed.stored, failed.reason)
+		}
 		return
 	}
-	fields := map[string]string{}
-	var image, mask []byte
-	for {
-		part, next := reader.NextPart()
-		if errors.Is(next, io.EOF) {
-			break
-		}
-		if next != nil {
-			w.badRequest(rw, b, fields["model"], errField("multipart"))
-			return
-		}
-		var data []byte
-		if part.FormName() == "image" || part.FormName() == "mask" {
-			data, err = io.ReadAll(io.LimitReader(part, (20<<20)+1))
-			if len(data) > 20<<20 {
-				err = errors.New("image too large")
-			}
-			if part.FormName() == "image" {
-				image = data
-			} else {
-				mask = data
-			}
-		} else {
-			data, err = io.ReadAll(io.LimitReader(part, 32769))
-			fields[part.FormName()] = string(data)
-		}
-		//unchecked: mime/multipart.Part.Close always returns nil
-		part.Close()
-		if err != nil {
-			w.badRequest(rw, b, fields["model"], errField("multipart"))
-			return
-		}
-	}
+	defer form.release()
+	model := form.field("model")
 	count := int64(1)
-	if fields["n"] != "" {
+	if n := form.field("n"); n != "" {
 		var parseErr error
-		count, parseErr = strconv.ParseInt(fields["n"], 10, 64)
+		count, parseErr = strconv.ParseInt(n, 10, 64)
 		if parseErr != nil {
-			w.badRequest(rw, b, fields["model"], errField("n"))
+			w.badRequest(rw, b, model, errField("n"))
 			return
 		}
 	}
-	if len(image) == 0 || fields["model"] == "" || fields["prompt"] == "" {
-		w.badRequest(rw, b, fields["model"], errField("image"))
+	image, mask := form.files["image"], form.files["mask"]
+	if image == nil || image.size == 0 || model == "" || form.field("prompt") == "" {
+		w.badRequest(rw, b, model, errField("image"))
 		return
 	}
 	if err := b.Recheck(); err != nil {
 		writeError(rw, http.StatusForbidden, "forbidden", "the connection no longer answers for the program that opened it")
 		return
 	}
-	imageMedia := gatewayImageMedia(image)
+	imageMedia := gatewayImageMedia(image.head)
 	if imageMedia == "" {
-		w.uploadFailure(rw, b, "image", fields["model"], inference.ContentUnknown, "")
+		w.uploadFailure(rw, b, "image", model, inference.ContentUnknown, "")
 		return
 	}
-	req := imageDefaults(fields["model"], fields["prompt"], fields["size"], count, grant)
-	req.Mode, req.ImageDigest, req.ImageMediaType = wire.ImageModeEdit, gatewayDigest(image), imageMedia
-	if len(mask) > 0 {
-		maskMedia := gatewayImageMedia(mask)
+	req := imageDefaults(model, form.field("prompt"), form.field("size"), count, grant)
+	req.Mode, req.ImageDigest, req.ImageMediaType = wire.ImageModeEdit, image.digest, imageMedia
+	if mask != nil && mask.size > 0 {
+		maskMedia := gatewayImageMedia(mask.head)
 		if maskMedia == "" {
-			w.uploadFailure(rw, b, "image", fields["model"], inference.ContentUnknown, "")
+			w.uploadFailure(rw, b, "image", model, inference.ContentUnknown, "")
 			return
 		}
 		if maskMedia != "image/png" {
-			w.badRequest(rw, b, fields["model"], errField("mask"))
+			w.badRequest(rw, b, model, errField("mask"))
 			return
 		}
-		req.MaskDigest, req.MaskMediaType = gatewayDigest(mask), maskMedia
+		req.MaskDigest, req.MaskMediaType = mask.digest, maskMedia
 	}
-	// The uploads are stored inside the start's hold: a store refused for
-	// want of input:image holds for its question like a refused start.
-	w.finishOpenAIImage(rw, r, b, req, func(ctx context.Context) inference.ContentOutcome {
-		if outcome := storeGatewayImage(w, ctx, b, image); outcome != inference.ContentResolved || len(mask) == 0 {
-			return outcome
-		}
-		return storeGatewayImage(w, ctx, b, mask)
-	})
+	// Uploads read whole are stored inside the start's hold: a store refused
+	// for want of input:image holds for its question like a refused start.
+	w.finishOpenAIImage(rw, r, b, req, w.storeForm(b, form, "image", "mask"))
 }
 
 // finishOpenAIImage stores the request's uploads through store, when it is

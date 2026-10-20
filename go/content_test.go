@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
 )
@@ -43,7 +44,7 @@ func TestVisionBytesReachEachBackendInPartOrder(t *testing.T) {
 			f := setup(t, tc.kind, func(c *Config) {
 				c.ResolveContent = func(_ context.Context, subject Subject, got string, limit int64) ([]byte, ContentOutcome) {
 					resolved = subject
-					if got != digest || limit != c.MaxImageBytes && c.MaxImageBytes != 0 {
+					if got != digest || limit < int64(len(image)) {
 						t.Fatalf("resolve %q limit %d", got, limit)
 					}
 					return image, ContentResolved
@@ -160,11 +161,14 @@ func TestVisionDigestMediaTypeAndBoundsAreCheckedBeforeSpend(t *testing.T) {
 	imageB := append([]byte("\x89PNG\r\n\x1a\n"), []byte("def")...)
 	digestA, digestB := digestOf(imageA), digestOf(imageB)
 	var calls atomic.Int32
+	// Each picture is stored as a little over half the caller's share: the
+	// two together pass it. The table counts sizes; no bytes are held.
 	f := setup(t, router.WireOpenAICompatible, func(c *Config) {
-		c.MaxImageBytes = 16
-		c.MaxVisionBytes = int64(len(imageA) + len(imageB) - 1)
-		c.ResolveContent = func(_ context.Context, _ Subject, digest string, _ int64) ([]byte, ContentOutcome) {
+		c.ResolveContent = func(ctx context.Context, _ Subject, digest string, _ int64) ([]byte, ContentOutcome) {
 			calls.Add(1)
+			if charge := ChargeOf(ctx); charge != nil && charge(listen.NewRequestTable().CallerShareBytes()/2+1<<20) != nil {
+				return nil, ContentUnavailable
+			}
 			if digest == digestA {
 				return imageA, ContentResolved
 			}
@@ -217,8 +221,6 @@ func TestVisionResolutionVerifiesDigestAndBoundsExpandedBytes(t *testing.T) {
 	t.Run("same_digest_once", func(t *testing.T) {
 		var calls atomic.Int32
 		f := setup(t, router.WireOpenAICompatible, func(c *Config) {
-			c.MaxImageBytes = int64(len(image))
-			c.MaxVisionBytes = 2 * int64(len(image))
 			c.ResolveContent = func(context.Context, Subject, string, int64) ([]byte, ContentOutcome) {
 				calls.Add(1)
 				return image, ContentResolved
@@ -232,26 +234,8 @@ func TestVisionResolutionVerifiesDigestAndBoundsExpandedBytes(t *testing.T) {
 		}
 		drain(t, f.provider, caller, a.Operation)
 	})
-	t.Run("repeated_digest_counts_each_occurrence", func(t *testing.T) {
-		var calls atomic.Int32
+	t.Run("one_image_past_the_share", func(t *testing.T) {
 		f := setup(t, router.WireOpenAICompatible, func(c *Config) {
-			c.MaxImageBytes = int64(len(image))
-			c.MaxVisionBytes = int64(len(image))
-			c.ResolveContent = func(context.Context, Subject, string, int64) ([]byte, ContentOutcome) {
-				calls.Add(1)
-				return image, ContentResolved
-			}
-		})
-		req := visionRequest("openrouter", "anthropic/claude-sonnet-5", digest, "image/png")
-		req.Messages[0].Parts = append(req.Messages[0].Parts, wire.Part{Kind: wire.PartKindImage, Digest: digest, MediaType: "image/png"})
-		a := f.provider.Start(context.Background(), caller, req)
-		if a.Outcome != wire.StartOutcomeInvalid || a.Reason != "upstream:context_length_exceeded:0:0" || calls.Load() != 1 || len(f.up.posts()) != 0 {
-			t.Fatalf("admission %+v resolves %d posts %d", a, calls.Load(), len(f.up.posts()))
-		}
-	})
-	t.Run("one_image_over_its_own_bound", func(t *testing.T) {
-		f := setup(t, router.WireOpenAICompatible, func(c *Config) {
-			c.MaxImageBytes = int64(len(image)) - 1
 			c.ResolveContent = func(context.Context, Subject, string, int64) ([]byte, ContentOutcome) {
 				return nil, ContentTooLarge
 			}

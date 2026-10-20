@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 
+	identity "github.com/openabstractions/abstraction-identity"
+	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
 )
@@ -169,11 +171,11 @@ func TestRelaysKeepTheContractMask(t *testing.T) {
 	for _, kind := range []string{"native", "engine"} {
 		inputs := map[string]resolvedImageInput{digestOf(input): {data: input, mediaType: "image/png"}, digestOf(mask): {data: mask, mediaType: "image/png"}}
 		req := maskRequest("paint", digestOf(input), digestOf(mask))
-		if _, why := editMask(kind, req, inputs); why != "" || !bytes.Equal(inputs[digestOf(mask)].data, mask) {
+		if _, why := editMask(kind, req, inputs, nil); why != "" || !bytes.Equal(inputs[digestOf(mask)].data, mask) {
 			t.Fatalf("%s: %q, mask changed %v", kind, why, !bytes.Equal(inputs[digestOf(mask)].data, mask))
 		}
 		inputs[digestOf(other)] = resolvedImageInput{data: other, mediaType: "image/png"}
-		if outcome, why := editMask(kind, maskRequest("paint", digestOf(input), digestOf(other)), inputs); outcome != wire.StartOutcomeInvalid || why != "mask" {
+		if outcome, why := editMask(kind, maskRequest("paint", digestOf(input), digestOf(other)), inputs, nil); outcome != wire.StartOutcomeInvalid || why != "mask" {
 			t.Fatalf("%s accepted another size: %v %q", kind, outcome, why)
 		}
 		// An engine adapter decodes the mask: a header without pixels and a
@@ -181,7 +183,7 @@ func TestRelaysKeepTheContractMask(t *testing.T) {
 		// decode to the receiving provider, whose own route refuses them.
 		for name, bad := range map[string][]byte{"no pixels": append(pngHeader(64, 32), 0), "changes nothing": opaqueMask(t, 64, 32)} {
 			inputs[digestOf(bad)] = resolvedImageInput{data: bad, mediaType: "image/png"}
-			outcome, why := editMask(kind, maskRequest("paint", digestOf(input), digestOf(bad)), inputs)
+			outcome, why := editMask(kind, maskRequest("paint", digestOf(input), digestOf(bad)), inputs, nil)
 			if kind == "native" && why != "" {
 				t.Fatalf("native relay decoded a mask that %s: %v %q", name, outcome, why)
 			}
@@ -231,11 +233,11 @@ func TestEachRouteBoundsTheMaskItDecodes(t *testing.T) {
 	big, bigInput := pngHeader(4096, 4096), pngHeader(4096, 4096)
 	byDigest := map[string]resolvedImageInput{digestOf(bigInput): {data: bigInput, mediaType: "image/png"}, digestOf(big) + "m": {data: big, mediaType: "image/png"}}
 	req := maskRequest("core", digestOf(bigInput), digestOf(big)+"m")
-	if outcome, why := editMask("stability", req, byDigest); outcome != wire.StartOutcomeUnsupportedFeature || why != "size:engine-bound" {
+	if outcome, why := editMask("stability", req, byDigest, nil); outcome != wire.StartOutcomeUnsupportedFeature || why != "size:engine-bound" {
 		t.Fatalf("Stability decoded a mask beyond its bound: %v %q", outcome, why)
 	}
 	// The native relay takes a header of any size equal to the input's.
-	if _, why := editMask("native", req, byDigest); why != "" {
+	if _, why := editMask("native", req, byDigest, nil); why != "" {
 		t.Fatalf("native relay bounded the mask itself: %q", why)
 	}
 }
@@ -276,4 +278,66 @@ func TestEditMaskSizeAndDecodeAreCheckedOnceForEveryRoute(t *testing.T) {
 		}
 		route.mu.Unlock()
 	}
+}
+
+// A mask's decoded pixels count in the caller's share before the runtime
+// decodes it: a 2048x2048 mask of a few kilobytes decodes to 16 MiB. With
+// less than that free, the edit waits as busy and nothing is decoded or
+// sent; once the share is free it runs. Before, the share counted only the
+// stored bytes.
+func TestAMaskIsChargedAtItsDecodedSize(t *testing.T) {
+	input, mask := pngHeader(2048, 2048), contractMask(t, 2048, 2048)
+	route := newMaskRoute(t, router.WireOpenAICompatible, map[string][]byte{digestOf(input): input, digestOf(mask): mask})
+	requests := route.provider.requests
+	fill, err := requests.Take(listen.CallerOf(&identity.Peer{}), requests.CallerShareBytes()-16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := maskRequest("paint", digestOf(input), digestOf(mask))
+	if a := route.provider.StartImage(context.Background(), caller, req); a.Outcome != wire.StartOutcomeUnavailable || a.Reason != requestBusyReason {
+		t.Fatalf("with 16 MiB free: %+v, want unavailable %s", a, requestBusyReason)
+	}
+	fill()
+	a := route.provider.StartImage(context.Background(), caller, req)
+	if a.Outcome != wire.StartOutcomeAccepted {
+		t.Fatalf("with the share free: %+v", a)
+	}
+	drainImage(t, route.provider, caller, a.Operation)
+	route.mu.Lock()
+	defer route.mu.Unlock()
+	if route.posts != 1 {
+		t.Fatalf("%d edits reached the server", route.posts)
+	}
+}
+
+// A 16-bit mask decodes to eight bytes a pixel, and its charge counts them:
+// with 10 MiB of the share free, a 1024x1024 mask of 8 bits a sample (8 MiB
+// to decode and convert) runs and one of 16 bits (12 MiB) waits as busy.
+func TestASixteenBitMaskIsChargedAtItsDecodedSize(t *testing.T) {
+	deep := image.NewNRGBA64(image.Rect(0, 0, 1024, 1024))
+	for y := 0; y < 1024; y++ {
+		for x := 256; x < 1024; x++ {
+			deep.SetNRGBA64(x, y, color.NRGBA64{R: 0xffff, G: 0xffff, B: 0xffff, A: 0xffff})
+		}
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, deep); err != nil {
+		t.Fatal(err)
+	}
+	input, shallow, sixteen := pngHeader(1024, 1024), contractMask(t, 1024, 1024), b.Bytes()
+	route := newMaskRoute(t, router.WireOpenAICompatible, map[string][]byte{digestOf(input): input, digestOf(shallow): shallow, digestOf(sixteen): sixteen})
+	requests := route.provider.requests
+	fill, err := requests.Take(listen.CallerOf(&identity.Peer{}), requests.CallerShareBytes()-10<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fill()
+	if a := route.provider.StartImage(context.Background(), caller, maskRequest("paint", digestOf(input), digestOf(sixteen))); a.Outcome != wire.StartOutcomeUnavailable || a.Reason != requestBusyReason {
+		t.Fatalf("a 16-bit mask with 10 MiB free: %+v, want unavailable %s", a, requestBusyReason)
+	}
+	a := route.provider.StartImage(context.Background(), caller, maskRequest("paint", digestOf(input), digestOf(shallow)))
+	if a.Outcome != wire.StartOutcomeAccepted {
+		t.Fatalf("an 8-bit mask with 10 MiB free: %+v", a)
+	}
+	drainImage(t, route.provider, caller, a.Operation)
 }

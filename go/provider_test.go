@@ -3,6 +3,8 @@ package inference
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -304,8 +306,67 @@ type upstream struct {
 	// keeps the request open until its context is cancelled.
 	transcript        string
 	transcriptionHold bool
-	speech            []byte
-	speechStatus      int
+	// tooLarge answers transcription and embeddings with 413 and this body.
+	tooLarge     string
+	speech       []byte
+	speechStatus int
+	// fileDigest logs a multipart body as its fields and its file part's
+	// digest and size, read as it arrives and never held; seen, when set, is
+	// called with the file bytes received so far as they arrive.
+	fileDigest bool
+	seen       func(received int64)
+	// readBody, when set, reads each request body as it arrives and returns
+	// what the log keeps of it.
+	readBody func(io.Reader) []byte
+}
+
+// digestFile reads a multipart body as it arrives: each field as
+// "name=value", the file part as "file=<digest> <size>", and "broken" when
+// the body ended before its last boundary.
+func (u *upstream) digestFile(r *http.Request) []byte {
+	var out bytes.Buffer
+	parts, err := r.MultipartReader()
+	if err != nil {
+		return []byte("broken")
+	}
+	for {
+		part, err := parts.NextPart()
+		if errors.Is(err, io.EOF) {
+			return out.Bytes()
+		}
+		if err != nil {
+			out.WriteString("broken")
+			return out.Bytes()
+		}
+		if part.FormName() != "file" {
+			value, err := io.ReadAll(part)
+			if err != nil {
+				out.WriteString("broken")
+				return out.Bytes()
+			}
+			fmt.Fprintf(&out, "%s=%s\n", part.FormName(), value)
+			continue
+		}
+		sum := sha256.New()
+		var received int64
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := part.Read(buf)
+			sum.Write(buf[:n])
+			received += int64(n)
+			if u.seen != nil && n > 0 {
+				u.seen(received)
+			}
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				out.WriteString("broken")
+				return out.Bytes()
+			}
+		}
+		fmt.Fprintf(&out, "file=sha256:%s %d\n", hex.EncodeToString(sum.Sum(nil)), received)
+	}
 }
 
 // paused waits for release after a stream's first chunk; it reports false
@@ -326,6 +387,7 @@ type logged struct {
 	method, path string
 	header       http.Header
 	body         string
+	length       int64
 	connection   uint64
 	protocol     string
 	close        bool
@@ -362,10 +424,17 @@ func (u *upstream) posts() []logged {
 }
 
 func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
+	var body []byte
+	if u.fileDigest && strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+		body = u.digestFile(r)
+	} else if u.readBody != nil {
+		body = u.readBody(r.Body)
+	} else {
+		body, _ = io.ReadAll(r.Body)
+	}
 	connection, _ := r.Context().Value(upstreamConnectionKey{}).(uint64)
 	u.mu.Lock()
-	u.log = append(u.log, logged{method: r.Method, path: r.URL.Path, header: r.Header.Clone(), body: string(body),
+	u.log = append(u.log, logged{method: r.Method, path: r.URL.Path, header: r.Header.Clone(), body: string(body), length: r.ContentLength,
 		connection: connection, protocol: r.Proto, close: r.Close})
 	u.mu.Unlock()
 	authorized := r.Header.Get("Authorization") == "Bearer "+secret || r.Header.Get("x-api-key") == secret || r.Header.Get("xi-api-key") == secret
@@ -392,6 +461,8 @@ func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 			listing = `{"data":[{"id":"anthropic/claude-sonnet-5"},{"id":"claude-sonnet-5"}]}`
 		}
 		w.Write([]byte(listing))
+	case r.Method == http.MethodPost && u.tooLarge != "" && (r.URL.Path == "/api/v1/embeddings" || r.URL.Path == "/api/v1/audio/transcriptions"):
+		http.Error(w, u.tooLarge, http.StatusRequestEntityTooLarge)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/embeddings":
 		u.embeddings(w, body)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/audio/transcriptions":

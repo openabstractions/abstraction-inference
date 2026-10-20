@@ -29,7 +29,7 @@ type stallEngine struct {
 	cancelled atomic.Bool
 }
 
-func (e *stallEngine) StartV3(context.Context, inference.Subject, wire.RequestV3) wire.ChatAdmission {
+func (e *stallEngine) StartV4(context.Context, inference.Subject, wire.RequestV4) wire.ChatAdmission {
 	return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeAccepted, Request: "r1", Model: "m", IdleMs: e.idle.Milliseconds()}
 }
 

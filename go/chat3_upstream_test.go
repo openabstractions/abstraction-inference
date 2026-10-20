@@ -165,7 +165,7 @@ func TestChat3OversizedSealOmissionStillCompletesAnswer(t *testing.T) {
 
 func TestChat3RequestControlsPreserveExplicitFalse(t *testing.T) {
 	f := false
-	options := &wire.ChatOptions{ToolChoice: &wire.ChatToolChoice{Kind: wire.ChatToolChoiceKindNamed, Name: "tool"}, ParallelTools: &f, JSONSchema: `{"type":"object"}`}
+	options := &wire.ChatOptionsV4{ToolChoice: &wire.ChatToolChoice{Kind: wire.ChatToolChoiceKindNamed, Name: "tool"}, ParallelTools: &f, JSONSchema: `{"type":"object"}`}
 	tools := []wire.ChatTool{{Name: "tool", Parameters: `{"type":"object"}`, Strict: &f}}
 	for _, body := range []map[string]any{chat3OpenAIBody("m", wire.Request{}, options, tools, nil), chat3AnthropicBody("m", wire.Request{}, options, tools, nil)} {
 		if _, err := json.Marshal(body); err != nil {

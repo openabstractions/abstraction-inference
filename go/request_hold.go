@@ -28,16 +28,34 @@ func keepRequest(ctx context.Context) func() {
 // counts large requests in.
 func (p *Provider) Requests() *listen.RequestTable { return p.requests }
 
+// holdRequest adds release to what ends with the operation's request
+// count, for memory the operation reads in after it was accepted or along
+// with its request.
+func (op *operation) holdRequest(release func()) {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	before := op.releaseRequest
+	op.releaseRequest = func() {
+		if before != nil {
+			before()
+		}
+		release()
+	}
+}
+
 // dropRequest drops the content this operation was started with and ends its
 // count. The guarantees stay: they describe the operation.
 func (op *operation) dropRequest() {
 	op.mu.Lock()
+	var tools *chat3Run
 	if op.chat3 != nil {
-		op.chat3.request.Content = wire.ChatContent{Guarantees: op.chat3.request.Content.Guarantees}
+		op.chat3.request.Content = wire.ChatContentV4{Guarantees: op.chat3.request.Content.Guarantees}
+		tools = op.chat3
 	}
 	release := op.releaseRequest
 	op.releaseRequest = nil
 	op.mu.Unlock()
+	tools.releaseTools()
 	if release != nil {
 		release()
 	}

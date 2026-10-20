@@ -106,22 +106,46 @@ func credentialRequestClient(client *http.Client, headers map[string]string) *ht
 	return &copy
 }
 
-// post sends one request. The returned reply is set when no stream follows.
-func post(ctx context.Context, client *http.Client, address string, body any, headers map[string]string) (*http.Response, *wire.Reply) {
+// post sends one chat request. The returned reply is set when no stream
+// follows. history says the request carries messages its client can compact
+// (chatHistory).
+func post(ctx context.Context, client *http.Client, address string, body any, headers map[string]string, history bool) (*http.Response, *wire.Reply) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		r := failed(wire.ReplyOutcomeInvalid, "upstream:encoding")
 		return nil, &r
 	}
-	return postEncoded(ctx, client, address, raw, headers, nil)
+	open := func() io.ReadCloser { return io.NopCloser(bytes.NewReader(raw)) }
+	return postBody(ctx, client, address, int64(len(raw)), open, headers, nil, history)
 }
 
-func postEncoded(ctx context.Context, client *http.Client, address string, raw []byte, headers map[string]string, diagnostic *string) (*http.Response, *wire.Reply) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, bytes.NewReader(raw))
+// chatHistory reports whether req carries a message before its newest one
+// that its client can compact: a message of a stored list, or an earlier
+// inline message other than system text.
+func chatHistory(ctx context.Context, req wire.Request) bool {
+	if chat3Listed(ctx) > 0 {
+		return true
+	}
+	n := 0
+	for _, m := range req.Messages {
+		if m.Role != wire.RoleSystem {
+			n++
+		}
+	}
+	return n > 1
+}
+
+// postBody sends one chat request whose body open writes afresh on each call:
+// the first send and each one the transport repeats (GetBody).
+func postBody(ctx context.Context, client *http.Client, address string, length int64, open func() io.ReadCloser, headers map[string]string, diagnostic *string, history bool) (*http.Response, *wire.Reply) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, http.NoBody)
 	if err != nil {
 		r := failed(wire.ReplyOutcomeUnavailable, "upstream:address")
 		return nil, &r
 	}
+	req.ContentLength = length
+	req.Body = open()
+	req.GetBody = func() (io.ReadCloser, error) { return open(), nil }
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	for k, v := range headers {
@@ -130,7 +154,28 @@ func postEncoded(ctx context.Context, client *http.Client, address string, raw [
 	generationSent(ctx)
 	resp, err := credentialRequestClient(client, headers).Do(req)
 	if err != nil {
-		r := failed(wire.ReplyOutcomeUnavailable, "upstream:unreachable")
+		outcome, reason := wire.ReplyOutcomeUnavailable, "upstream:unreachable"
+		switch {
+		case errors.Is(err, errStoredBusy):
+			// The body stopped before a stored list the caller's share
+			// had no room for.
+			reason = requestBusyReason
+		case errors.Is(err, errStoredChanged):
+			// The body stopped at a stored text that no longer reads; its
+			// declared length keeps the cut body from passing as whole. The
+			// caller sends the text again.
+			outcome, reason = wire.ReplyOutcomeInvalid, storedUnknownReason
+		case errors.Is(err, errStoredUnavailable):
+			// The body stopped where a stored list stopped reading; its
+			// declared length keeps the cut body from passing as whole.
+			reason = storedUnavailableReason
+		case errors.Is(err, errStoredLengthChanged):
+			// The declared length was wrong for this body, which stopped
+			// before its end; the length is forgotten and a retry counts
+			// the list again.
+			reason = storedLengthReason
+		}
+		r := failed(outcome, reason)
 		return nil, &r
 	}
 	postResponse(ctx, resp)
@@ -139,6 +184,13 @@ func postEncoded(ctx context.Context, client *http.Client, address string, raw [
 		defer clear(body)
 		//unchecked: cleanup before returning the more specific status-code error
 		resp.Body.Close()
+		// A chat with history that the host refuses as too large is the
+		// chat's overflow, so the app compacts and carries on. Its newest
+		// message alone compacts no further: that is content:too-large.
+		if resp.StatusCode == http.StatusRequestEntityTooLarge && !history {
+			r := failed(wire.ReplyOutcomeInvalid, imageTooLarge)
+			return nil, &r
+		}
 		window, input, overflow := contextOverflow(body)
 		if resp.StatusCode == http.StatusRequestEntityTooLarge || overflow && resp.StatusCode != http.StatusTooManyRequests {
 			r := overflowed(window, input)

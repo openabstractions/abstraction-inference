@@ -42,6 +42,11 @@ type sizedChat struct {
 	answer    atomic.Pointer[http.HandlerFunc]
 	caller    listen.RequestCaller
 	epoch     string
+	// stored is the stand-in store of stored chat text, digest to the file
+	// that holds it.
+	stored sync.Map
+	// storedReads counts the runtime's opens of stored text.
+	storedReads atomic.Int32
 }
 
 func (s *sizedChat) answers(h http.HandlerFunc) { s.answer.Store(&h) }
@@ -89,6 +94,18 @@ func newSizedChat(t *testing.T, leaf bool, idle time.Duration) *sizedChat {
 			LocalHTTP: func(context.Context, *router.Host) (*http.Client, error) { return up.Client(), nil },
 			Apply: func(context.Context, inference.Subject, string, string, string) (map[string]string, string) {
 				return nil, "unknown"
+			},
+			StoredText: func(_ context.Context, _ inference.Subject, digest string) (io.ReadCloser, inference.ContentOutcome) {
+				s.storedReads.Add(1)
+				path, ok := s.stored.Load(digest)
+				if !ok {
+					return nil, inference.ContentUnknown
+				}
+				f, err := os.Open(path.(string))
+				if err != nil {
+					return nil, inference.ContentUnavailable
+				}
+				return f, inference.ContentResolved
 			},
 			Decide: func(ctx context.Context, _ inference.Subject, _, _ string) (string, error) {
 				if !leaf {

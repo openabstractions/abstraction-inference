@@ -243,10 +243,10 @@ func TestWindowPendingStandingNeedsCurrentBoundCaller(t *testing.T) {
 	if history.Window == nil {
 		t.Fatalf("history: %+v", history)
 	}
-	a := p.StartV3(chatAdmissionCaller{routed(ctx, bound), bound}, subject, wire.RequestV3{
+	a := p.StartV4(chatAdmissionCaller{routed(ctx, bound), bound}, subject, wire.RequestV4{
 		Identity: acceptance.RequestIdentity{Key: "window-standing", HistoryEpoch: history.Window.HistoryEpoch},
 		Target:   wire.ChatTarget{Model: model},
-		Content: wire.ChatContent{Messages: []wire.ChatMessage{{Role: wire.RoleUser,
+		Content: wire.ChatContentV4{Messages: []wire.ChatMessage{{Role: wire.RoleUser,
 			Parts: []wire.ChatInputPart{{Kind: wire.PartKindText, Text: "ordinary pending chat"}}}}},
 	})
 	if a.Outcome != wire.ChatStartOutcomeAccepted || a.Request == "" {

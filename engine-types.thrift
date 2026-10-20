@@ -31,28 +31,30 @@ enum Finish { stop = 1, length = 2, tool_calls = 3 }(unknown="grant",reader="val
 struct Media {
  1: required MediaKind kind
  2: required string format(length="1..64")
- 3: required i32 view(range="0..63")
+ 3: required i32 view(range="0..255")
 }(unknown_fields="grant",doc="One input a message carries: its kind, its format (png, jpeg, wav, pcm_s16le) and the index of its bytes among generate's media views, a sealed section residency filled (INF-MS1). The engine reads the bytes in place.")
 
 struct ToolCall {
  1: required string id(length="1..128")
  2: required string name(length="1..256")
  3: required string arguments(length="..32768")
-}(unknown_fields="grant",doc="One tool call an assistant made: its id, the tool's name and its arguments as JSON text.")
+ 4: optional i32 arguments_bytes(range="0..2147483647",omit="absent")
+}(unknown_fields="grant",doc="One tool call an assistant made: its id, the tool's name and its arguments as JSON text. arguments carries a call's arguments up to 32 KiB. Larger arguments leave arguments empty and set arguments_bytes, their length: a call of the history sends them on generate's texts stream after its message's text and reasoning, and a generated call on generate's arguments stream.")
 
 struct Message {
  1: required Role role
- 2: optional i32 text_bytes(range="0..67108864",omit="zero")
- 3: optional list<Media> media(length="..64",omit="zero")
+ 2: optional i32 text_bytes(range="0..2147483647",omit="zero")
+ 3: optional list<Media> media(length="..256",omit="zero")
  4: optional list<ToolCall> tool_calls(length="..16",omit="zero")
  5: optional string tool_call_id(length="..128",omit="zero")
- 6: optional i32 reasoning_bytes(range="0..67108864",omit="zero")
-}(unknown_fields="grant",doc="One message of the conversation, one record of generate's messages stream. The engine applies the model's own chat template and tokenizer. text_bytes and reasoning_bytes are the lengths of the message's text and of an assistant turn's replayed reasoning on generate's texts stream. media are the message's inputs in order; tool_calls are an assistant's calls; tool_call_id names the call a tool message answers.")
+ 6: optional i32 reasoning_bytes(range="0..2147483647",omit="zero")
+ 7: optional i32 call_count(range="0..2147483647",omit="absent")
+}(unknown_fields="grant",doc="One message of the conversation, one record of generate's messages stream. The engine applies the model's own chat template and tokenizer. text_bytes and reasoning_bytes are the lengths of the message's text and of an assistant turn's replayed reasoning on generate's texts stream, followed there by the arguments of each of its calls that sets arguments_bytes. media are the message's inputs in order. call_count is how many records of generate's calls stream are this assistant message's calls, in order; a writer that sets it leaves tool_calls empty, and tool_calls carries at most 16 calls for an engine package from before the calls stream; tool_call_id names the call a tool message answers.")
 
 struct Tool {
  1: required string name(length="1..256")
- 2: optional i32 description_bytes(range="0..67108864",omit="zero")
- 3: required i32 parameters_bytes(range="0..67108864")
+ 2: optional i32 description_bytes(range="0..2147483647",omit="zero")
+ 3: required i32 parameters_bytes(range="0..2147483647")
 }(unknown_fields="grant",doc="One tool the model may call: its name, and the lengths of its description and of its parameters as JSON Schema text on generate's texts stream.")
 
 struct Sampling {
@@ -114,10 +116,10 @@ struct Generated {
  3: required i64 prefill_ms(range="0..")
  4: required i64 cached_tokens(range="0..")
  5: optional list<ToolCall> tool_calls(length="..16",omit="zero")
-}(unknown_fields="grant",doc="The result of a generation that ran to its end: why it stopped, its usage, the milliseconds of prompt processing, how many prompt tokens came from the cache, and the tool calls the engine parsed from the output.")
+}(unknown_fields="grant",doc="The result of a generation that ran to its end: why it stopped, its usage, the milliseconds of prompt processing, how many prompt tokens came from the cache, and the tool calls the engine parsed from the output. An engine package with generate's tool_calls stream sends its calls there and leaves tool_calls empty; tool_calls carries at most 16 calls for a host from before that stream. A call whose arguments_bytes is set leaves its arguments on generate's arguments stream, in the order of its calls.")
 
 service ChatEngine {
- Generated generate(1: Generate request, 2: list<Message> messages(stream="in"), 3: binary texts(stream="in"), 4: list<binary> media(length="..64",view="mapped"), 5: binary text(stream="out"), 6: binary reasoning(stream="out"))(events="TokenIds",doc="Generate from a loaded model. messages arrive one record at a time, oldest first. texts holds, in order, each tool's description and parameters, then each message's text and reasoning, each as many bytes as its record names. media are the requests' images and audio as read-only views, which Media names by index. The answer leaves through text and the reasoning the model's template separates from it through reasoning; each flush is one event, and the engine flushes at most once per engine step. TokenIds carry the ids of the flushed text. The handler returns Generated; a cancelled or failed call ends with the SDK's Done.")
+ Generated generate(1: Generate request, 2: list<Message> messages(stream="in"), 3: binary texts(stream="in"), 4: list<binary> media(length="..256",view="mapped"), 5: binary text(stream="out"), 6: binary reasoning(stream="out"), 7: binary arguments(stream="out"), 8: list<ToolCall> calls(stream="in"), 9: list<ToolCall> tool_calls(stream="out"))(events="TokenIds",doc="Generate from a loaded model. messages arrive one record at a time, oldest first, and calls holds the history's tool calls one record each, in message order, as each message's call_count names. texts holds, in order, each tool's description and parameters, then each message's text, reasoning and the arguments of its tool calls that set arguments_bytes, each as many bytes as its record names, carried in pieces. media are the requests' images and audio as read-only views, which Media names by index. The answer leaves through text and the reasoning the model's template separates from it through reasoning; each flush is one event, and the engine flushes at most once per engine step. TokenIds carry the ids of the flushed text. arguments carries the arguments of the calls in Generated that set arguments_bytes, in order, each as many bytes as arguments_bytes names. tool_calls carries each generated call, one record each, as the engine parses it; their count has no bound of OA's own. The handler returns Generated; a cancelled or failed call ends with the SDK's Done.")
  void save_cache(1: CacheKey cache, 2: binary saved(stream="out"))(doc="Write the KV cache held for cache to saved, so a restarted engine can restore it (CC-L3 encrypts the saved bytes).")
  void restore_cache(1: CacheKey cache, 2: binary saved(view="mapped"))(doc="Restore a saved KV cache for cache from a read-only view of the saved bytes.")
 }(wire_name="abstraction.inference/chat-engine@1",doc="The chat engine type, the engine side of chat@3: messages stay messages, and the engine applies the model's own chat template and tokenizer.")

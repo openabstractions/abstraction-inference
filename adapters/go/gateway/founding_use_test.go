@@ -531,7 +531,7 @@ func (p *heldProvider) admit(ctx context.Context) wire.Admission {
 	}
 	return wire.Admission{Outcome: wire.StartOutcomeUnavailable, Reason: "second-admission"}
 }
-func (p *heldProvider) StartV3(ctx context.Context, _ inference.Subject, _ wire.RequestV3) wire.ChatAdmission {
+func (p *heldProvider) StartV4(ctx context.Context, _ inference.Subject, _ wire.RequestV4) wire.ChatAdmission {
 	a := p.admit(ctx)
 	outcome, _ := wire.ParseChatStartOutcome(a.Outcome.String())
 	return wire.ChatAdmission{Outcome: outcome, Reason: a.Reason}

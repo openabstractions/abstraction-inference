@@ -806,13 +806,15 @@ class Refusal(ValueError):
 
 
 class _Reader:
-    __slots__ = ("buf", "pos", "depth", "limit")
+    __slots__ = ("buf", "pos", "depth", "proven", "proven_end", "limit")
 
     def __init__(self, buf):
         self.buf = buf
         self.pos = 0
         self.depth = 0
         self.limit = _DEPTH_LIMIT
+        self.proven = 0
+        self.proven_end = 0
 
     def refuse(self, word):
         return Refusal(word, self.pos)
@@ -2624,7 +2626,6 @@ def _encode_rate_at(v, depth):
     _check_rate(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_rate(out, v, depth)
-    _decode_rate_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -2659,7 +2660,6 @@ def _encode_shape_at(v, depth):
     _check_shape(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_shape(out, v, depth)
-    _decode_shape_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -2694,7 +2694,6 @@ def _encode_speed_at(v, depth):
     _check_speed(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_speed(out, v, depth)
-    _decode_speed_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -2729,7 +2728,6 @@ def _encode_speed_list_at(v, depth):
     _check_speed_list(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_speed_list(out, v, depth)
-    _decode_speed_list_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -2764,7 +2762,6 @@ def _encode_speed_observation_at(v, depth):
     _check_speed_observation(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_speed_observation(out, v, depth)
-    _decode_speed_observation_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 

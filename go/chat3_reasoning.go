@@ -121,8 +121,8 @@ func chat3SupportedExtensions(host *router.Host, caps *router.ModelCapabilities,
 //
 // With nothing named, no reasoning parameter is sent and the model reasons
 // as it does by itself. A native reasoning extension the model takes wins.
-func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapabilities, options *wire.ChatOptions, extensions map[string]string) chat3Reasoning {
-	var asked *wire.ChatReasoning
+func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapabilities, options *wire.ChatOptionsV4, extensions map[string]string) chat3Reasoning {
+	var asked *wire.ChatReasoningV4
 	if options != nil {
 		asked = options.Reasoning
 	}
@@ -141,7 +141,7 @@ func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapab
 	if native {
 		plan.nativeExtensions(control, extensions)
 		if asked != nil {
-			plan.applied = reasoningApplied(levelOf(asked.Effort), wire.ChatReasoningSupportOverridden)
+			plan.applied = reasoningApplied(asked.Level, wire.ChatReasoningSupportOverridden)
 			if asked.Budget != nil {
 				overridden := wire.ChatReasoningSupportOverridden
 				plan.applied.BudgetSupport = &overridden
@@ -151,7 +151,7 @@ func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapab
 	}
 	if !known {
 		if asked != nil {
-			plan.applied = reasoningApplied(levelOf(asked.Effort), wire.ChatReasoningSupportNotSupported)
+			plan.applied = reasoningApplied(asked.Level, wire.ChatReasoningSupportNotSupported)
 			plan.budgetUnsupported(asked)
 		}
 		return plan
@@ -163,7 +163,7 @@ func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapab
 		}
 		return plan
 	}
-	effort := levelOf(asked.Effort)
+	effort := asked.Level
 	word := string(effort)
 	plan.applied = reasoningApplied(effort, wire.ChatReasoningSupportApplied)
 	switch control.Kind {
@@ -233,7 +233,7 @@ func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapab
 	return plan
 }
 
-func (plan *chat3Reasoning) budgetUnsupported(asked *wire.ChatReasoning) {
+func (plan *chat3Reasoning) budgetUnsupported(asked *wire.ChatReasoningV4) {
 	if asked != nil && asked.Budget != nil && plan.applied != nil {
 		unsupported := wire.ChatReasoningSupportNotSupported
 		plan.applied.BudgetSupport = &unsupported
@@ -292,7 +292,7 @@ func chat3ApplyReasoning(ctx context.Context, body map[string]any) {
 // chat3NamesReasoning reports whether the caller chose reasoning itself, in
 // ChatOptions or a native reasoning extension; such a request keeps its own
 // choice and is never asked again without reasoning.
-func chat3NamesReasoning(request wire.RequestV3) bool {
+func chat3NamesReasoning(request wire.RequestV4) bool {
 	if o := request.Content.Options; o != nil && o.Reasoning != nil {
 		return true
 	}
@@ -302,11 +302,6 @@ func chat3NamesReasoning(request wire.RequestV3) bool {
 		}
 	}
 	return false
-}
-
-// levelOf maps chat@3's closed effort word one to one onto the open level.
-func levelOf(effort wire.ChatReasoningEffort) wire.ChatReasoningLevel {
-	return wire.ChatReasoningLevel(effort.String())
 }
 
 // reasoningApplied reports level, and repeats it as effort when the word is
