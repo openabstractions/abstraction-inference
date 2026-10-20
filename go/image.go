@@ -3,10 +3,12 @@ package inference
 import (
 	"context"
 	"crypto/sha256"
+	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -160,8 +162,6 @@ func imageAdapterFor(host *router.Host) string {
 		return "native"
 	case host.Wire == router.WireRemote:
 		return "remote"
-	case host.Name == "comfyui":
-		return "comfyui"
 	case host.Name == "swarmui":
 		return "swarmui"
 	case host.Wire == router.WireStabilityV2Beta:
@@ -189,8 +189,6 @@ func unsupportedImageFor(kind string, host *router.Host, req wire.ImageRequest, 
 	}
 	known := map[string]bool{}
 	switch kind {
-	case "comfyui":
-		known = map[string]bool{"comfyui/steps": true, "comfyui/cfg": true, "comfyui/sampler": true, "comfyui/negative-prompt": true}
 	case "swarmui":
 		known = map[string]bool{"swarmui/negative-prompt": true}
 	case "replicate":
@@ -217,7 +215,7 @@ func unsupportedImageFor(kind string, host *router.Host, req wire.ImageRequest, 
 		if req.Count != 1 || req.Size != "auto" || req.Mode == wire.ImageModeEdit && req.MaskDigest == "" {
 			return "image:request"
 		}
-	case "fal", "replicate", "comfyui", "swarmui":
+	case "fal", "replicate", "swarmui":
 		if req.Mode != wire.ImageModeGenerate {
 			return "mode:edit"
 		}
@@ -358,7 +356,7 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 	refuse := func(outcome wire.StartOutcome, reason string, host *router.Host, model string) wire.Admission {
 		record := Record{Profile: router.ProfileImage, Route: via.name, Rung: via.rung, Account: subject.Account, Program: subject.Program, Model: req.Model,
 			Family: familyOf(req.Model), Credential: req.Credential, Outcome: outcome.String(), Reason: reason, WallMS: p.cfg.Now().Sub(started).Milliseconds(), Domain: via.domain, Claim: via.claim}
-		noteOf(selected).apply(&record)
+		noteOf(selected, req.Model).apply(&record)
 		if host != nil {
 			record.Host, record.Model, record.Placement = host.Name, model, servedPlace(host)
 			if host.Wire == router.WireRemote {
@@ -493,24 +491,6 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 	if grants.refused() {
 		return refuse(grants.startOutcome(), grants.reason(), host, model)
 	}
-	var comfyBinding *ComfyRecipeBinding
-	if kind == "comfyui" {
-		binding, why := p.comfyRecipeBinding(host, model)
-		if why != "" {
-			return refuse(wire.StartOutcomeUnsupportedFeature, why, host, model)
-		}
-		if binding != nil {
-			comfyBinding = binding
-			if why = binding.Recipe.requestReason(req); why != "" {
-				return refuse(wire.StartOutcomeUnsupportedFeature, why, host, model)
-			}
-			if why = p.verifyComfyRecipe(ctx, upstream, binding); why != "" {
-				return refuse(wire.StartOutcomeUnavailable, why, host, model)
-			}
-		} else if why = p.verifyComfyCheckpoint(ctx, upstream, host, model); why != "" {
-			return refuse(wire.StartOutcomeUnavailable, why, host, model)
-		}
-	}
 	credential := ""
 	if host.Hosted {
 		credential = host.Credential
@@ -542,7 +522,7 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 	}
 	op := newOperation(id, subject, host, model, credential, p.cfg.RetainedDeltas, started)
 	op.http = upstream
-	op.profile, op.route, op.remote, op.selection = router.ProfileImage, via, remote, noteOf(selected)
+	op.profile, op.route, op.remote, op.selection = router.ProfileImage, via, remote, noteOf(selected, req.Model)
 	if req.Mode == wire.ImageModeEdit {
 		op.inputs = namedInputs(req.ImageDigest, req.MaskDigest)
 	}
@@ -555,7 +535,7 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 		return refuse(outcome, admitReason, host, model)
 	}
 	start.accepted = true
-	go p.runImage(runCtx, op, kind, req, inputs, fields, commits, start.headers, comfyBinding)
+	go p.runImage(runCtx, op, kind, req, inputs, fields, commits, start.headers)
 	admission := wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: id, Host: host.Name, Model: model}
 	p.bounds(&admission)
 	idle, retention := p.limits(op)
@@ -618,7 +598,7 @@ func (p *Provider) imageFields(kind string, host *router.Host, req wire.ImageReq
 	return fields, req, ""
 }
 
-func (p *Provider) runImage(ctx context.Context, op *operation, kind string, req wire.ImageRequest, inputs map[string]resolvedImageInput, fields map[string]any, commits []ContentCommitter, headers map[string]string, comfyBinding *ComfyRecipeBinding) {
+func (p *Provider) runImage(ctx context.Context, op *operation, kind string, req wire.ImageRequest, inputs map[string]resolvedImageInput, fields map[string]any, commits []ContentCommitter, headers map[string]string) {
 	defer p.runs.Done()
 	defer close(op.finished)
 	defer op.cancel()
@@ -628,6 +608,9 @@ func (p *Provider) runImage(ctx context.Context, op *operation, kind string, req
 		}
 		op.emit(wire.Delta{Kind: wire.DeltaKindImageProgress, ImageProgress: &wire.ImageProgress{Percent: percent, Message: message}}, p.cfg.Now())
 	}
+	var loaded atomic.Int64
+	loaded.Store(-1)
+	ctx = withModelLoadReport(ctx, loaded.Store)
 	var end wire.ImageReply
 	if kind == "remote" {
 		end = p.runRemoteImage(ctx, op, req)
@@ -638,8 +621,6 @@ func (p *Provider) runImage(ctx context.Context, op *operation, kind string, req
 		var backend imageBackendReply
 		if kind == "engine" {
 			backend = p.runImageEngine(ctx, op.host, op.model, req, inputs, emitProgress)
-		} else if kind == "comfyui" {
-			backend = p.runAdmittedComfyImage(ctx, op.http, op.host, op.model, req, comfyBinding, bounds, emitProgress)
 		} else {
 			backend = runImageBackend(ctx, op.http, op.host, op.model, kind, req, inputs, fields, headers, bounds, emitProgress)
 		}
@@ -671,6 +652,11 @@ func (p *Provider) runImage(ctx context.Context, op *operation, kind string, req
 		Host: op.host.Name, Model: op.model, Placement: op.placement, Family: familyOf(op.model), Credential: op.credential, Outcome: end.Outcome.String(), Reason: end.Reason,
 		TokensIn: end.Usage.Input, TokensOut: end.Usage.Output, Images: end.Images, WallMS: now.Sub(op.started).Milliseconds(), Domain: op.route.domain, Claim: op.route.claim}
 	op.selection.apply(&record)
+	record.setupOf(op.host)
+	record.Width, record.Height = parseSize(req.Size)
+	if ms := loaded.Load(); ms >= 0 {
+		record.Timing = &RequestTiming{LoadMS: &ms, Load: "cold"}
+	}
 	if op.remote {
 		record.Domain = op.host.Domain
 	}
@@ -713,6 +699,24 @@ func (p *Provider) publishImages(ctx context.Context, op *operation, req wire.Im
 		op.emit(wire.Delta{Kind: wire.DeltaKindImageResult, ImageResult: &wire.ImageResult{Index: int64(index), Delivery: delivery}}, p.cfg.Now())
 	}
 	return end
+}
+
+// providerFailure is a provider's failed terminal reply that delivered
+// nothing, keeping the provider's own outcome and reason; ok is false for
+// any other reply. A count of pictures such a reply claims is logged and
+// dropped.
+func providerFailure(end wire.ImageReply, hadResults bool) (failure wire.ImageReply, ok bool) {
+	if hadResults || !end.Outcome.Known() || end.Outcome == wire.ReplyOutcomeCompleted || len(end.Deliveries) != 0 ||
+		imageStopUnconfirmed(end.Outcome, end.Reason) || !validImageAccounting(end.Reason, end.Usage, end.Cost) {
+		return wire.ImageReply{}, false
+	}
+	if end.Images != 0 {
+		slog.Warn("a native image provider's failed reply counts pictures it did not deliver; the count is dropped",
+			"outcome", end.Outcome.String(), "reason", end.Reason, "images", end.Images)
+	}
+	failure = imageFailure(end.Outcome, end.Reason)
+	failure.Usage, failure.Cost = end.Usage, end.Cost
+	return failure, true
 }
 
 func imageFailure(outcome wire.ReplyOutcome, reason string) wire.ImageReply {

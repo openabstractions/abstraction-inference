@@ -443,6 +443,8 @@ func (op *operation) endChat3Locked(end wire.Reply, now time.Time) {
 	}
 	if !op.authorizing {
 		result.ServedBy = &wire.ServedBy{Place: op.placement, Server: op.host.Name, Machine: op.host.Domain}
+		result.ServedBy.Engine, result.ServedBy.EngineVersion = hostEngine(op.host)
+		result.ServedBy.Resources = append([]string(nil), op.resources...)
 	}
 	result.ReasoningApplied, result.DroppedExtensions = op.chat3.reasoning, op.chat3.dropped
 	if op.chat3.relayEnd != nil && ((end.Outcome == wire.ReplyOutcomeCompleted && op.chat3.relayEnd.Outcome == wire.ChatResultOutcomeCompleted) || (end.Outcome == wire.ReplyOutcomeCancelled && op.chat3.relayEnd.Outcome == wire.ChatResultOutcomeCancelled) || (end.Outcome == wire.ReplyOutcomeUnavailable && op.chat3.relayEnd.Outcome == wire.ChatResultOutcomeFailed)) {

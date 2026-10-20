@@ -7,7 +7,7 @@
 
 <main>
 <nav class="site" aria-label="Primary navigation"><a class="name" href="index.html">OpenAbstractions</a>
-<a href="adopt.html">Adopt</a><a href="cases.html">Cases</a><span class="nav-devs-label">for developers</span><a href="reference.html">Reference</a><a href="coverage.html">Coverage</a><a href="catalogue.html">Catalogue</a><a href="https://github.com/openabstractions">GitHub</a></nav>
+<a href="adopt.html">Adopt</a><a href="cases.html">Cases</a><a href="whats-new.html">What's new</a><span class="nav-devs-label">for developers</span><a href="reference.html">Reference</a><a href="coverage.html">Coverage</a><a href="catalogue.html">Catalogue</a><a href="https://github.com/openabstractions">GitHub</a></nav>
 
 
 <h1>Schema</h1>
@@ -15,12 +15,12 @@
 <p>Definition: <code>abstraction.inference.api</code></p>
 <nav aria-label="Schema sections" class="meta"><a href="#service-Chat">Chat</a> · <a href="#service-ChatV2">ChatV2</a> · <a href="#service-ChatV3">ChatV3</a> · <a href="#service-Preloader">Preloader</a> · <a href="#service-Embedder">Embedder</a> · <a href="#service-Transcription">Transcription</a> · <a href="#service-Speech">Speech</a> · <a href="#service-Live">Live</a> · <a href="#service-Image">Image</a> · <a href="#service-ImageV2">ImageV2</a> · <a href="#service-Video">Video</a> · <a href="#service-Operator">Operator</a> · <a href="#service-SelectionOperatorV2">SelectionOperatorV2</a> · <a href="#types">Types</a> · <a href="#structs">Fields</a> · <a href="#enums">Enumerations</a> · <a href="#constants">Constants</a> · <a href="#encoding">Encoding</a> · <a href="#refusals">Refusals</a></nav>
 <h2 id="service-Chat">Service <a href="https://openabstractions.github.io/reference.html#concept-inference.chat-service"><code>Chat</code></a> <span class="tag">[DEF-S1]</span></h2>
-<p><a href="https://openabstractions.github.io/reference.html#concept-inference.chat-service">Chat</a>. Model calls performed by the receiving runtime for the bound caller. Operations are visible only to the account and program that started them. Every request to a hosted host carries headers from abstraction.credentials applier@1 applied for the bound caller, sent once and kept out of every reply, delta, record and log. Caller exit cancels: an operation nobody observes for idle_ms is closed, because a stream nobody reads is spend. A decision point that cannot answer reads unavailable, never permission.</p>
+<p><a href="https://openabstractions.github.io/reference.html#concept-inference.chat-service">Chat</a>. Model calls performed by the receiving runtime for the bound caller. Operations are visible only to the account and program that started them. Every request to a hosted server carries headers from abstraction.credentials applier@1 applied for the bound caller, sent once and kept out of every reply, delta, record and log. Caller exit cancels: an operation nobody observes for idle_ms is closed, because a stream nobody reads is spend. A decision point that cannot answer reads unavailable, never permission.</p>
 <p>Wire identity: <code>abstraction.inference/chat@1</code></p>
 <p>Multiple services share this namespace. Generated ServiceName (Go) and service_name (C++/Python) validate the request envelope and version before returning its service identity for routing. Go ServiceMethod returns the service and method routing pair through the same strict decoder, exposing no arguments. The selected generated dispatcher validates the method and typed arguments; these selectors do not authorize callers or establish a handler outcome.</p>
 <p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
 <p>Request-response methods use ExchangeFrame. Replies carry version, service, method, ok and payload; success payload contains typed value (or an empty object for void). Error payload contains nonempty code and message, which may be empty. ServiceError preserves unknown codes. Unexpected handler failures become internal without private details; invalid results become invalid_result. Clients validate reply identity and result before exposing it. A malformed frame or transport failure remains a local error; the transport must associate each response with its exchange. C++ dispatchers are pure protocol bindings, not listening servers.</p>
-<p>Admit one model call for the bound caller and begin it. In order: argument shape (invalid), guarantees and host selection through the router (no_host), host features and required extensions (unsupported_feature), the rights decision for abstraction.inference/complete on host:&lt;name&gt; (not_permitted, or unavailable when the decision point cannot answer), the credential&#39;s ceiling (budget_exceeded), the caller&#39;s concurrent operations (exhausted), then for a hosted host the credentials applier (not_permitted or unavailable). Nothing leaves the service before every check passes. Deltas are observed with Observe.</p>
+<p>Admit one model call for the bound caller and begin it. In order: argument shape (invalid), guarantees and host selection through the router (no_host), host features and required extensions (unsupported_feature), the rights decision for abstraction.inference/complete on host:&lt;name&gt; (not_permitted, or unavailable when the decision point cannot answer), the credential&#39;s ceiling (budget_exceeded), the caller&#39;s concurrent operations (exhausted), then for a hosted server the credentials applier (not_permitted or unavailable). Nothing leaves the service before every check passes. Deltas are observed with Observe.</p>
 <h3><code>Start</code></h3><p><code>request-response</code> <code>Admission</code></p><ul>
 <li>Argument 1: <code>Request</code> <code>request</code> (required, including zero/false/empty)</li>
 </ul>
@@ -64,7 +64,7 @@
 <li>Argument 1: <code>string</code> <code>operation</code> (required, including zero/false/empty)</li>
 </ul>
 <h2 id="service-ChatV3">Service <code>ChatV3</code> <span class="tag">[DEF-S1]</span></h2>
-<p>The final-form chat seat, native or paired through the same capability API. Discovery/select/fallback happens before dispatch; an accepted operation, possible send or partial stream never authorizes retry or weaker fallback. New events and types are reachable only through this version; native chat@1/@2 receiving is unchanged. The receiving native subject or certificate-mapped remote runtime owns authority; claimed-program is audit data and never a decision subject.</p>
+<p>The chat service, native or paired through the same capability API. Discovery/select/fallback happens before dispatch; an accepted operation, possible send or partial stream never authorizes retry or weaker fallback. New events and types are reachable only through this version; native chat@1/@2 receiving is unchanged. The receiving native subject or certificate-mapped remote runtime owns authority; claimed-program is audit data and never a decision subject.</p>
 <p>Wire identity: <code>abstraction.inference/chat@3</code></p>
 <p>Multiple services share this namespace. Generated ServiceName (Go) and service_name (C++/Python) validate the request envelope and version before returning its service identity for routing. Go ServiceMethod returns the service and method routing pair through the same strict decoder, exposing no arguments. The selected generated dispatcher validates the method and typed arguments; these selectors do not authorize callers or establish a handler outcome.</p>
 <p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
@@ -90,7 +90,7 @@
 <li>Argument 1: <code>string</code> <code>request</code> (required; length 1..128 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
 </ul>
 <h2 id="service-Preloader">Service <code>Preloader</code> <span class="tag">[DEF-S1]</span></h2>
-<p>The first request of a conversation on a local model waits for its whole prompt to be evaluated: OpenCode&#39;s Local assistant&#39;s first answer on Qwen3.6-35B-A3B took 10.6-12 s, against 3.6 s with its fixed prefix evaluated ahead (research/live-runs/2026-10-02-demo-model-opencode.md). Preload lets an application have its own prefix evaluated before it sends that request. Only a server whose provider evaluates prefixes serves it; every other host answers unsupported_feature.</p>
+<p>The first request of a conversation on a local model waits for its whole prompt to be evaluated: a coding assistant&#39;s first answer on a local 35B model took 10.6-12 s, against 3.6 s with its fixed prefix evaluated ahead. Preload lets an application have its own prefix evaluated before it sends that request. Only a server whose provider evaluates prefixes serves it; every other host answers unsupported_feature.</p>
 <p>Wire identity: <code>abstraction.inference/preload@1</code></p>
 <p>Multiple services share this namespace. Generated ServiceName (Go) and service_name (C++/Python) validate the request envelope and version before returning its service identity for routing. Go ServiceMethod returns the service and method routing pair through the same strict decoder, exposing no arguments. The selected generated dispatcher validates the method and typed arguments; these selectors do not authorize callers or establish a handler outcome.</p>
 <p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
@@ -100,17 +100,17 @@
 <li>Argument 1: <code>Request</code> <code>request</code> (required, including zero/false/empty)</li>
 </ul>
 <h2 id="service-Embedder">Service <code>Embedder</code> <span class="tag">[DEF-S1]</span></h2>
-<p>Text embeddings computed by a host the receiving runtime picks, for the bound caller. Every request to a hosted host carries headers from abstraction.credentials applier@1 applied once for the bound caller and kept out of every reply, record and log. A decision point that cannot answer reads unavailable, never permission.</p>
+<p>Text embeddings computed by a host the receiving runtime picks, for the bound caller. Every request to a hosted server carries headers from abstraction.credentials applier@1 applied once for the bound caller and kept out of every reply, record and log. A decision point that cannot answer reads unavailable, never permission.</p>
 <p>Wire identity: <code>abstraction.inference/embed@1</code></p>
 <p>Multiple services share this namespace. Generated ServiceName (Go) and service_name (C++/Python) validate the request envelope and version before returning its service identity for routing. Go ServiceMethod returns the service and method routing pair through the same strict decoder, exposing no arguments. The selected generated dispatcher validates the method and typed arguments; these selectors do not authorize callers or establish a handler outcome.</p>
 <p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
 <p>Request-response methods use ExchangeFrame. Replies carry version, service, method, ok and payload; success payload contains typed value (or an empty object for void). Error payload contains nonempty code and message, which may be empty. ServiceError preserves unknown codes. Unexpected handler failures become internal without private details; invalid results become invalid_result. Clients validate reply identity and result before exposing it. A malformed frame or transport failure remains a local error; the transport must associate each response with its exchange. C++ dispatchers are pure protocol bindings, not listening servers.</p>
-<p>Embed texts for the bound caller in one bounded call. Admission follows Chat.Start&#39;s order for profile embed, without its feature and capacity steps: argument shape (invalid), guarantees and host selection (no_host), the host&#39;s wire (unsupported_feature), the rights decision for abstraction.inference/complete on host:&lt;name&gt; (not_permitted, or unavailable), the credential&#39;s ceiling (budget_exceeded), then for a hosted host the credentials applier with consumer abstraction.inference/embed@1. Nothing leaves the service before every check passes. The call returns when the host replies.</p>
+<p>Embed texts for the bound caller in one bounded call. Admission follows Chat.Start&#39;s order for profile embed, without its feature and capacity steps: argument shape (invalid), guarantees and host selection (no_host), the host&#39;s wire (unsupported_feature), the rights decision for abstraction.inference/complete on host:&lt;name&gt; (not_permitted, or unavailable), the credential&#39;s ceiling (budget_exceeded), then for a hosted server the credentials applier with consumer abstraction.inference/embed@1. Nothing leaves the service before every check passes. The call returns when the host replies.</p>
 <h3><code>Embed</code></h3><p><code>request-response</code> <code>Embeddings</code></p><ul>
 <li>Argument 1: <code>EmbedRequest</code> <code>request</code> (required, including zero/false/empty)</li>
 </ul>
 <h2 id="service-Transcription">Service <code>Transcription</code> <span class="tag">[DEF-S1]</span></h2>
-<p>Prerecorded speech-to-text over an authorized content digest. Operations use the shared retained-delta lifecycle and are visible only through this profile to the account and program that started them.</p>
+<p>Prerecorded speech-to-text over an authorized content digest. Requests use the shared retained-delta lifecycle and are visible only through this service to the account and program that started them.</p>
 <p>Wire identity: <code>abstraction.inference/transcription@1</code></p>
 <p>Multiple services share this namespace. Generated ServiceName (Go) and service_name (C++/Python) validate the request envelope and version before returning its service identity for routing. Go ServiceMethod returns the service and method routing pair through the same strict decoder, exposing no arguments. The selected generated dispatcher validates the method and typed arguments; these selectors do not authorize callers or establish a handler outcome.</p>
 <p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
@@ -137,7 +137,7 @@
 <li>Argument 1: <code>string</code> <code>operation</code> (required, including zero/false/empty)</li>
 </ul>
 <h2 id="service-Speech">Service <code>Speech</code> <span class="tag">[DEF-S1]</span></h2>
-<p>Streaming text-to-speech with bounded audio deltas and a final storage reference. Operations are visible only through this profile to the account and program that started them.</p>
+<p>Streaming text-to-speech with bounded audio deltas and a final storage reference. Requests are visible only through this service to the account and program that started them.</p>
 <p>Wire identity: <code>abstraction.inference/speech@1</code></p>
 <p>Multiple services share this namespace. Generated ServiceName (Go) and service_name (C++/Python) validate the request envelope and version before returning its service identity for routing. Go ServiceMethod returns the service and method routing pair through the same strict decoder, exposing no arguments. The selected generated dispatcher validates the method and typed arguments; these selectors do not authorize callers or establish a handler outcome.</p>
 <p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
@@ -196,7 +196,7 @@
 <li>Argument 1: <code>string</code> <code>operation</code> (required, including zero/false/empty)</li>
 </ul>
 <h2 id="service-Image">Service <code>Image</code> <span class="tag">[DEF-S1]</span></h2>
-<p>Image generation and edit with authorized digest inputs, bounded progress and typed result deliveries. Operations are visible only through this profile to the account and program that started them.</p>
+<p>Image generation and edit with authorized digest inputs, bounded progress and typed result deliveries. Requests are visible only through this service to the account and program that started them.</p>
 <p>Wire identity: <code>abstraction.inference/image@1</code></p>
 <p>Multiple services share this namespace. Generated ServiceName (Go) and service_name (C++/Python) validate the request envelope and version before returning its service identity for routing. Go ServiceMethod returns the service and method routing pair through the same strict decoder, exposing no arguments. The selected generated dispatcher validates the method and typed arguments; these selectors do not authorize callers or establish a handler outcome.</p>
 <p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
@@ -263,7 +263,7 @@
 <li>Argument 1: <code>string</code> <code>operation</code> (required, including zero/false/empty)</li>
 </ul>
 <h2 id="service-Operator">Service <code>Operator</code> <span class="tag">[DEF-S1]</span></h2>
-<p>Administer the runtime&#39;s inference hosts, the gateway window and its local keys, and read the inference audit. Each call is a rights decision for the bound operator subject; same-account identity alone grants nothing. A decision point that cannot answer reads unavailable.</p>
+<p>Administer the runtime&#39;s inference hosts, the gateway and its gateway keys, and read the inference audit. Each call is a rights decision for the bound operator subject; same-account identity alone grants nothing. A decision point that cannot answer reads unavailable.</p>
 <p>Wire identity: <code>abstraction.inference/operator@1</code></p>
 <p>Multiple services share this namespace. Generated ServiceName (Go) and service_name (C++/Python) validate the request envelope and version before returning its service identity for routing. Go ServiceMethod returns the service and method routing pair through the same strict decoder, exposing no arguments. The selected generated dispatcher validates the method and typed arguments; these selectors do not authorize callers or establish a handler outcome.</p>
 <p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
@@ -271,7 +271,7 @@
 <p>Read the configured hosts, their router state and each hosted credential&#39;s spend today, from the registry&#39;s declarations of role host. Gated by abstraction.inference/host.manage on resource account.</p>
 <h3><code>Hosts</code></h3><p><code>request-response</code> <code>HostList</code> · readonly <span class="tag">[DEF-S3]</span></p><ul>
 </ul>
-<p>Conditionally add one host, kept as a registry declaration of role host. Gated by host.manage. For the bound operator program and the runtime&#39;s other operator programs it also writes the permit rule abstraction.inference/complete on host:&lt;name&gt;, and for a hosted host with a credential it writes the runtime&#39;s own permit rule abstraction.credentials/apply on credential:&lt;name&gt;, which the router&#39;s listing reads need. Existing rules are left as they are.</p>
+<p>Conditionally add one host, kept as a registry declaration of role host. Gated by host.manage. For the bound operator program and the runtime&#39;s other operator programs it also writes the permit rule abstraction.inference/complete on host:&lt;name&gt;, and for a hosted server with a credential it writes the runtime&#39;s own permit rule abstraction.credentials/apply on credential:&lt;name&gt;, which the router&#39;s listing reads need. Existing rules are left as they are.</p>
 <h3><code>AddHost</code></h3><p><code>request-response</code> <code>HostChange</code> · idempotent</p><ul>
 <li>Argument 1: <code>string</code> <code>expected_revision</code> (required, including zero/false/empty)</li>
 <li>Argument 2: <code>HostEntry</code> <code>host</code> (required, including zero/false/empty)</li>
@@ -281,15 +281,15 @@
 <li>Argument 1: <code>string</code> <code>expected_revision</code> (required, including zero/false/empty)</li>
 <li>Argument 2: <code>string</code> <code>name</code> (required, including zero/false/empty)</li>
 </ul>
-<p>Read the local keys of the receiving account. Gated by abstraction.inference/key.issue on resource account.</p>
+<p>Read the gateway keys of the receiving account. Gated by abstraction.inference/key.issue on resource account.</p>
 <h3><code>Keys</code></h3><p><code>request-response</code> <code>KeyList</code> · readonly</p><ul>
 </ul>
-<p>Mint a local key for program, an absolute executable path, and hold it in the platform store. credential, when not empty, names the hosted credential the window&#39;s requests for that program may spend under. Gated by key.issue. The key grants nothing: the window still binds the peer, requires that program, and decides abstraction.inference/complete and credentials apply for it.</p>
+<p>Mint a gateway key for program, an absolute executable path, and hold it in the platform store. credential, when not empty, names the hosted credential the gateway&#39;s requests for that program may spend under. Gated by key.issue. The key grants nothing: the gateway still binds the peer, requires that program, and decides abstraction.inference/complete and credentials apply for it.</p>
 <h3><code>IssueKey</code></h3><p><code>request-response</code> <code>KeyIssued</code></p><ul>
 <li>Argument 1: <code>string</code> <code>program</code> (required, including zero/false/empty)</li>
 <li>Argument 2: <code>string</code> <code>credential</code> (required, including zero/false/empty)</li>
 </ul>
-<p>Destroy the active local key of program. Gated by key.issue.</p>
+<p>Destroy the active gateway key of program. Gated by key.issue.</p>
 <h3><code>RevokeKey</code></h3><p><code>request-response</code> <code>KeyRevoked</code></p><ul>
 <li>Argument 1: <code>string</code> <code>program</code> (required, including zero/false/empty)</li>
 </ul>
@@ -303,10 +303,10 @@
 <li>Argument 1: <code>i64</code> <code>cursor</code> (required, including zero/false/empty)</li>
 <li>Argument 2: <code>i64</code> <code>max_entries</code> (required, including zero/false/empty)</li>
 </ul>
-<p>Read the gateway window setting and whether the window listens now. Gated by abstraction.inference/host.manage on resource account.</p>
+<p>Read the gateway setting and whether the gateway listens now. Gated by abstraction.inference/host.manage on resource account.</p>
 <h3><code>Gateway</code></h3><p><code>request-response</code> <code>GatewayState</code> · readonly</p><ul>
 </ul>
-<p>Conditionally write the gateway window setting to the runtime state and apply it to the running runtime: open listens on address, and closed stops the listener and every window connection. address is 127.0.0.1:&lt;port&gt;; empty keeps the recorded address when opening, and 127.0.0.1:8793 when none is recorded. The setting survives a restart. Gated by host.manage.</p>
+<p>Conditionally write the gateway setting to the runtime state and apply it to the running runtime: open listens on address, and closed stops the listener and every gateway connection. address is 127.0.0.1:&lt;port&gt;; empty keeps the recorded address when opening, and 127.0.0.1:8793 when none is recorded. The setting survives a restart. Gated by host.manage.</p>
 <h3><code>SetGateway</code></h3><p><code>request-response</code> <code>GatewayChange</code> · idempotent</p><ul>
 <li>Argument 1: <code>string</code> <code>expected_revision</code> (required, including zero/false/empty)</li>
 <li>Argument 2: <code>bool</code> <code>open</code> (required, including zero/false/empty)</li>
@@ -404,6 +404,7 @@
 <thead><tr><th>name</th><th>is</th><th>written</th><th>read</th><th>constraints</th></tr></thead>
 <tbody>
 <tr><td><code>ChatStopSequence</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 0..1048576 UTF-8 bytes</code></td></tr>
+<tr><td><code>ResourceName</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..128 UTF-8 bytes; pattern no_control</code></td></tr>
 <tr><td><code>ChatExtensionName</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..128 UTF-8 bytes</code></td></tr>
 <tr><td><code>ChatExtensionValue</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 0..1048576 UTF-8 bytes</code></td></tr>
 <tr><td><code>RequestHostName</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..4096 UTF-8 bytes</code></td></tr>
@@ -700,6 +701,9 @@
 <tr><td>1</td><td><code>place</code></td><td><code>ServedPlace</code></td><td>required</td><td>—</td></tr>
 <tr><td>2</td><td><code>server</code></td><td><code>string</code></td><td>required; length 1..1048576 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>3</td><td><code>machine</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..1048576 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>4</td><td><code>engine</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..128 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>5</td><td><code>engine_version</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..128 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>6</td><td><code>resources</code></td><td><code>list&lt;string&gt;</code></td><td>optional · omitted when zero; length ..16 entries; element [] length 1..128 UTF-8 bytes; element [] pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-ChatInputPart"><code>ChatInputPart</code></h3>
 <p class="meta">unknown fields <code>refuse</code> · compact value span at most 1048576 bytes; raw value span at most 1048576 bytes</p>

@@ -1,0 +1,12 @@
+[package]
+name = "abstraction-inference-speeds"
+version = "0.0.0"
+edition = "2021"
+description = "Generated OpenAbstractions speeds@1 Rust service protocol"
+[lib]
+path = "../rs/abstraction/inference/speeds/rec.rs"
+
+[dependencies]
+abstraction-frame = { path = "../../abstraction-identity/rust-frame" }
+abstraction-rights-api = { path = "../../abstraction-rights/rust" }
+abstraction-inference-api = { path = "../rust" }

@@ -219,3 +219,20 @@ func TestChat3NativeRelayKeepsTheRuntimesServedBy(t *testing.T) {
 		}
 	}
 }
+
+// A refused relay start logs the serving host's reason beside the outcome
+// the caller reads.
+func TestChat3RelayRefusedStartLogsTheHostsReason(t *testing.T) {
+	f := setup(t, router.WireOpenAICompatible, nil)
+	var reports []string
+	f.provider.cfg.OnError = func(err error) { reports = append(reports, err.Error()) }
+	op := chat3RelayOperation(t, f.provider)
+	relay := &chat3RelayFixture{admission: wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable, Reason: "engine:loading"}}
+	result := f.provider.runChat3Relay(context.Background(), op, wire.Request{}, func(context.Context) chat3RelayClient { return relay })
+	if result.Outcome != wire.ReplyOutcomeUnavailable || result.Reason != "remote:unavailable" {
+		t.Fatalf("refused start: %+v", result)
+	}
+	if len(reports) != 1 || reports[0] != "inference: lab/inner refused a chat start: unavailable: engine:loading" {
+		t.Fatalf("reports %q", reports)
+	}
+}

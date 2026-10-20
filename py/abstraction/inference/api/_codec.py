@@ -604,9 +604,9 @@ class Request:
     values; a host ignores a key it does not know unless required_extensions
     names it, and then refuses unsupported_feature with reason extension:<key>.
     guarantees holds RequestGuarantee members. credential names an
-    abstraction.credentials entry of the caller's account that a hosted host may
-    spend under. The request carries no base URL, key, header or host name, and
-    the encoded request fits one 1 MiB control frame."""
+    abstraction.credentials entry of the caller's account that a hosted server
+    may spend under. The request carries no base URL, key, header or host name,
+    and the encoded request fits one 1 MiB control frame."""
 
     model: str = ""
     messages: list[Message] = dataclasses.field(default_factory=list)
@@ -855,7 +855,7 @@ class ChatToolChoice:
 class ChatTool:
     """A function the model may request. name uses A-Z a-z 0-9 _ - under the
     existing tool grammar. parameters is a JSON Schema object as JSON text.
-    Description/schema byte ceilings derive from the one-frame request governor;
+    Description/schema byte ceilings derive from the one-frame request limit;
     the encoded record also fits IPC-F1. A true strict requirement is admitted
     only when the chosen server declares the supported schema subset. OA
     executes no tool."""
@@ -930,10 +930,10 @@ class ReasoningSeal:
     """Byte-preserved replay material for its originating wire family, never
     display text. The 512 KiB raw byte bound is the largest power of two whose
     base64 leaves at least one quarter of IPC-F1's 1 MiB frame for
-    envelope/block fields (Architect Codex 260). Whole events also enforce their
-    encoded ceiling. Oversized or incompatible material is omitted whole,
-    audited and named by SealOmission; the answer still completes. OA never
-    truncates or reconstructs a seal."""
+    envelope/block fields. Whole events also enforce their encoded ceiling.
+    Oversized or incompatible material is omitted whole, audited and named by
+    SealOmission; the answer still completes. OA never truncates or reconstructs
+    a seal."""
 
     origin: str = ""
     bytes: bytes = b""
@@ -947,11 +947,17 @@ class ServedBy:
     model server name. Scalar ceilings derive from IPC-F1 and the whole
     observation must fit one frame. This display observation is distinct from
     Placement's local/hosted/any request filter and from content trust-domain
-    location. A relayed remote terminal passes through unchanged."""
+    location. A relayed remote terminal passes through unchanged. engine is the
+    engine package that ran the request and engine_version its build; resources
+    are the resource-table names the engine's lease held, such as card:0. Each
+    is absent when the server does not report it."""
 
     place: ServedPlace | str = ""
     server: str = ""
     machine: str = ""
+    engine: str = ""
+    engine_version: str = ""
+    resources: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -986,7 +992,7 @@ class ChatReplay:
 
 @dataclasses.dataclass(kw_only=True)
 class ChatMessage:
-    """One conversation message. The existing 64-part governor includes any replay
+    """One conversation message. The existing 64-part limit includes any replay
     blocks; reasoning replay is allowed only on an assistant turn and is
     separate from visible content. Provider-public display reasoning never
     becomes answer or ordinary request history."""
@@ -1008,9 +1014,9 @@ class ChatTarget:
 
 @dataclasses.dataclass(kw_only=True)
 class ChatContent:
-    """Chat content with existing message/tool/name governors and new supported
+    """Chat content with existing message/tool/name limits and new supported
     controls. Extensions retain <owner>/<name> keys up to 128 bytes; their value
-    and entry-count ceilings derive from the one-frame input governor,
+    and entry-count ceilings derive from the one-frame input limit,
     independently enforced over the whole request. Guarantees are distinct and
     required extensions must name present keys. For selection_policy, credential
     stays empty and guarantees contains only distinct local_only and
@@ -1620,8 +1626,8 @@ class HostEntry:
     invalid. name is 1..64 bytes of a-z 0-9 _ - and unique. A local host (hosted
     false) names a local_host_kinds member as both name and kind, and the base
     URL of that runtime on this machine, and carries no credential or ceiling. A
-    hosted host names a wire kind (router wire_kinds or <owner>/<name>@<n>), its
-    https or loopback http API root, the abstraction.credentials name the
+    hosted server names a wire kind (router wire_kinds or <owner>/<name>@<n>),
+    its https or loopback http API root, the abstraction.credentials name the
     service applies to it, and optionally that credential's ceiling. base
     carries no user information, query or fragment."""
 
@@ -1653,7 +1659,7 @@ class Spend:
 @dataclasses.dataclass(kw_only=True)
 class HostState:
     """A configured host and the router's latest reading of it: up, or why not.
-    spend is present for a hosted host that names a credential."""
+    spend is present for a hosted server that names a credential."""
 
     entry: HostEntry = dataclasses.field(default_factory=HostEntry)
     up: bool = False
@@ -1687,17 +1693,18 @@ class HostChange:
 
 @dataclasses.dataclass(kw_only=True)
 class LocalKey:
-    """A local key minted for one program. program is the normalized absolute
-    executable path the window requires of the bound peer presenting the key, or
-    msix:<package family> for a program inside an installed package, which the
-    window compares with the family of the packaged peer presenting the key.
-    name is the abstraction.credentials record holding it as kind
+    """A gateway key minted for one program. program is the normalized absolute
+    executable path the gateway requires of the bound peer presenting the key,
+    or msix:<package family> for a program inside an installed package, which
+    the gateway compares with the family of the packaged peer presenting the
+    key. name is the abstraction.credentials record holding it as kind
     openabstractions/local-key@1. credential, when present, is the hosted
-    credential name the window's requests may spend under; without it the
-    window's requests are local-only. issued_unix_ms is when it was minted, in
-    milliseconds since the Unix epoch. issued_by is the operator program that
-    issued it. lost means the platform store no longer holds the key. Metadata
-    only; no field derives from the key."""
+    credential name the gateway's requests may spend under; without it the
+    gateway's chat, messages and embed requests reach this machine and the
+    person's paired runtimes, and its other requests are local-only.
+    issued_unix_ms is when it was minted, in milliseconds since the Unix epoch.
+    issued_by is the operator program that issued it. lost means the platform
+    store no longer holds the key. Metadata only; no field derives from the key."""
 
     program: str = ""
     name: str = ""
@@ -1709,8 +1716,8 @@ class LocalKey:
 
 @dataclasses.dataclass(kw_only=True)
 class KeyList:
-    """page carries every retained local key of the receiving account, at most 256,
-    revoked ones included. Refusals carry no keys."""
+    """page carries every retained gateway key of the receiving account, at most
+    256, revoked ones included. Refusals carry no keys."""
 
     outcome: ListOutcome | None = None
     keys: list[LocalKey] = dataclasses.field(default_factory=list)
@@ -1736,7 +1743,7 @@ class KeyIssued:
 
 @dataclasses.dataclass(kw_only=True)
 class KeyRevoked:
-    """applied destroys the key in the platform store; the window refuses it from
+    """applied destroys the key in the platform store; the gateway refuses it from
     the next request. unknown means the program holds no active key."""
 
     outcome: EditOutcome | None = None
@@ -1753,8 +1760,9 @@ class AuditEntry:
     asked, attributed to domain; it decides nothing. route remote is a call that
     arrived over the remote transport, whose rung names that transport. One
     decision in journal order, at unix_ms milliseconds since the Unix epoch: an
-    ended operation, an admission refusal, or a window refusal before admission.
-    Entries carry names and counts, never headers, credentials or content."""
+    ended operation, an admission refusal, or a gateway refusal before
+    admission. Entries carry names and counts, never headers, credentials or
+    content."""
 
     sequence: int = 0
     unix_ms: int = 0
@@ -1823,14 +1831,14 @@ class RequestPage:
 
 @dataclasses.dataclass(kw_only=True)
 class GatewayState:
-    """page carries the gateway window setting kept in the runtime state at
-    revision, and the window in this runtime now. open and address are the
-    setting; it is off by default and address is empty until one is set.
-    listening is true when the window accepts connections at listening_address.
-    A window opened for this process by serve runtime --gateway reads listening
-    with the setting unchanged. why names the failure when open is set and the
-    window is not listening, as listen:<detail>. Refusals carry an empty
-    revision, addresses and why, and open and listening false."""
+    """page carries the gateway setting kept in the runtime state at revision, and
+    the gateway in this runtime now. open and address are the setting; it is off
+    by default and address is empty until one is set. listening is true when the
+    gateway accepts connections at listening_address. A window opened for this
+    process by serve runtime --gateway reads listening with the setting
+    unchanged. why names the failure when open is set and the gateway is not
+    listening, as listen:<detail>. Refusals carry an empty revision, addresses
+    and why, and open and listening false."""
 
     outcome: ListOutcome | None = None
     revision: str = ""
@@ -1844,10 +1852,10 @@ class GatewayState:
 @dataclasses.dataclass(kw_only=True)
 class GatewayChange:
     """applied carries the new setting revision; the runtime has opened or closed
-    the window before replying. conflict means expected_revision is not current
+    the gateway before replying. conflict means expected_revision is not current
     and carries the current revision. invalid carries the field in reason:
     address when it is not 127.0.0.1:<port>. unavailable carries listen:<detail>
-    in reason when the setting was written and the window could not listen.
+    in reason when the setting was written and the gateway could not listen.
     Other outcomes carry an empty revision."""
 
     outcome: EditOutcome | None = None
@@ -3860,6 +3868,25 @@ def _write_served_by(out, v, depth):
         _size = len(v.machine.encode("utf-8", "surrogatepass"))
         if _size != 0 and (_size < 1 or _size > 1048576): raise Refusal("bad_value", 0)
     if isinstance(v.machine, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.machine): raise Refusal("bad_value", 0)
+    if isinstance(v.engine, str):
+        _size = len(v.engine.encode("utf-8", "surrogatepass"))
+        if _size != 0 and (_size < 1 or _size > 128): raise Refusal("bad_value", 0)
+    if isinstance(v.engine, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.engine): raise Refusal("bad_value", 0)
+    if isinstance(v.engine_version, str):
+        _size = len(v.engine_version.encode("utf-8", "surrogatepass"))
+        if _size != 0 and (_size < 1 or _size > 128): raise Refusal("bad_value", 0)
+    if isinstance(v.engine_version, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.engine_version): raise Refusal("bad_value", 0)
+    if isinstance(v.resources, list):
+        _size = len(v.resources)
+        if _size > 16: raise Refusal("bad_value", 0)
+    if isinstance(v.resources, list):
+        for oa_element in v.resources:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 1 or _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.resources, list):
+        for oa_element in v.resources:
+            if isinstance(oa_element, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in oa_element): raise Refusal("bad_value", 0)
     if not isinstance(v.place, str):
         raise Refusal("wrong_type", 0)
     out += b"{"
@@ -3883,6 +3910,30 @@ def _write_served_by(out, v, depth):
         _esc(out, "machine")
         out += b": "
         _esc(out, v.machine)
+    encoded_counter.check(out, 1048576)
+    if v.engine:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "engine")
+        out += b": "
+        _esc(out, v.engine)
+    encoded_counter.check(out, 1048576)
+    if v.engine_version:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "engine_version")
+        out += b": "
+        _esc(out, v.engine_version)
+    encoded_counter.check(out, 1048576)
+    if v.resources:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "resources")
+        out += b": "
+        _strs(out, v.resources, depth + 1)
     encoded_counter.check(out, 1048576)
     out += b"\n"
     _pad(out, depth)
@@ -10965,6 +11016,21 @@ def _read_served_by(r):
                     raise r.refuse("duplicate_field")
                 seen |= 4
                 v.machine = r.string()
+            elif key == "engine":
+                if seen & 8:
+                    raise r.refuse("duplicate_field")
+                seen |= 8
+                v.engine = r.string()
+            elif key == "engine_version":
+                if seen & 16:
+                    raise r.refuse("duplicate_field")
+                seen |= 16
+                v.engine_version = r.string()
+            elif key == "resources":
+                if seen & 32:
+                    raise r.refuse("duplicate_field")
+                seen |= 32
+                v.resources = r.str_list()
             else:
                 if key in unknown_keys:
                     raise r.refuse("duplicate_key")
@@ -10986,6 +11052,21 @@ def _read_served_by(r):
     _size = len(v.machine.encode("utf-8", "surrogatepass"))
     if _size != 0 and (_size < 1 or _size > 1048576): raise r.refuse("bad_value")
     if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.machine): raise r.refuse("bad_value")
+    _size = len(v.engine.encode("utf-8", "surrogatepass"))
+    if _size != 0 and (_size < 1 or _size > 128): raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.engine): raise r.refuse("bad_value")
+    _size = len(v.engine_version.encode("utf-8", "surrogatepass"))
+    if _size != 0 and (_size < 1 or _size > 128): raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.engine_version): raise r.refuse("bad_value")
+    _size = len(v.resources)
+    if _size > 16: raise r.refuse("bad_value")
+    if isinstance(v.resources, list):
+        for oa_element in v.resources:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 1 or _size > 128: raise r.refuse("bad_value")
+    if isinstance(v.resources, list):
+        for oa_element in v.resources:
+            if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in oa_element): raise r.refuse("bad_value")
     v.place = _open_enum(ServedPlace, v.place)
     return v
 
@@ -20861,7 +20942,7 @@ _SERVICE_RECORDS = {
     "ChatPart": (ChatPart, [("block", "i64", "never"), ("kind", "enum", "never"), ("text", "string", "zero"), ("call_id", "string", "zero"), ("name", "string", "zero"), ("arguments", "string", "zero"), ("seal", "ReasoningSeal", "absent"), ]),
     "ChatBlockEnd": (ChatBlockEnd, [("block", "i64", "never"), ("seal_omitted", "enum", "absent"), ]),
     "ReasoningSeal": (ReasoningSeal, [("origin", "string", "never"), ("bytes", "binary", "never"), ]),
-    "ServedBy": (ServedBy, [("place", "enum", "never"), ("server", "string", "never"), ("machine", "string", "zero"), ]),
+    "ServedBy": (ServedBy, [("place", "enum", "never"), ("server", "string", "never"), ("machine", "string", "zero"), ("engine", "string", "zero"), ("engine_version", "string", "zero"), ("resources", "list<string>", "zero"), ]),
     "ChatInputPart": (ChatInputPart, [("kind", "enum", "never"), ("text", "string", "zero"), ("digest", "string", "zero"), ("media_type", "string", "zero"), ("call_id", "string", "zero"), ("name", "string", "zero"), ("arguments", "string", "zero"), ]),
     "ChatReplay": (ChatReplay, [("block", "i64", "never"), ("seal", "ReasoningSeal", "never"), ]),
     "ChatMessage": (ChatMessage, [("role", "enum", "never"), ("parts", "list<ChatInputPart>", "never"), ("reasoning", "list<ChatReplay>", "zero"), ]),
@@ -21053,11 +21134,12 @@ class Chat:
     """[Chat](https://openabstractions.github.io/reference.html#concept-inference.chat-service).
     Model calls performed by the receiving runtime for the bound caller.
     Operations are visible only to the account and program that started them.
-    Every request to a hosted host carries headers from abstraction.credentials
-    applier@1 applied for the bound caller, sent once and kept out of every
-    reply, delta, record and log. Caller exit cancels: an operation nobody
-    observes for idle_ms is closed, because a stream nobody reads is spend. A
-    decision point that cannot answer reads unavailable, never permission."""
+    Every request to a hosted server carries headers from
+    abstraction.credentials applier@1 applied for the bound caller, sent once
+    and kept out of every reply, delta, record and log. Caller exit cancels: an
+    operation nobody observes for idle_ms is closed, because a stream nobody
+    reads is spend. A decision point that cannot answer reads unavailable, never
+    permission."""
 
     def start(self, request: Request) -> Admission:
         """Admit one model call for the bound caller and begin it. In order:
@@ -21067,7 +21149,7 @@ class Chat:
         abstraction.inference/complete on host:<name> (not_permitted, or
         unavailable when the decision point cannot answer), the credential's
         ceiling (budget_exceeded), the caller's concurrent operations
-        (exhausted), then for a hosted host the credentials applier
+        (exhausted), then for a hosted server the credentials applier
         (not_permitted or unavailable). Nothing leaves the service before every
         check passes. Deltas are observed with Observe."""
         raise NotImplementedError
@@ -21448,7 +21530,7 @@ class ChatV2Dispatcher:
 
 
 class ChatV3:
-    """The final-form chat seat, native or paired through the same capability API.
+    """The chat service, native or paired through the same capability API.
     Discovery/select/fallback happens before dispatch; an accepted operation,
     possible send or partial stream never authorizes retry or weaker fallback.
     New events and types are reachable only through this version; native
@@ -21674,9 +21756,8 @@ class ChatV3Dispatcher:
 
 class Preloader:
     """The first request of a conversation on a local model waits for its whole
-    prompt to be evaluated: OpenCode's Local assistant's first answer on
-    Qwen3.6-35B-A3B took 10.6-12 s, against 3.6 s with its fixed prefix
-    evaluated ahead (research/live-runs/2026-10-02-demo-model-opencode.md).
+    prompt to be evaluated: a coding assistant's first answer on a local 35B
+    model took 10.6-12 s, against 3.6 s with its fixed prefix evaluated ahead.
     Preload lets an application have its own prefix evaluated before it sends
     that request. Only a server whose provider evaluates prefixes serves it;
     every other host answers unsupported_feature."""
@@ -21789,7 +21870,7 @@ class PreloaderDispatcher:
 
 class Embedder:
     """Text embeddings computed by a host the receiving runtime picks, for the
-    bound caller. Every request to a hosted host carries headers from
+    bound caller. Every request to a hosted server carries headers from
     abstraction.credentials applier@1 applied once for the bound caller and kept
     out of every reply, record and log. A decision point that cannot answer
     reads unavailable, never permission."""
@@ -21801,7 +21882,7 @@ class Embedder:
         (no_host), the host's wire (unsupported_feature), the rights decision
         for abstraction.inference/complete on host:<name> (not_permitted, or
         unavailable), the credential's ceiling (budget_exceeded), then for a
-        hosted host the credentials applier with consumer
+        hosted server the credentials applier with consumer
         abstraction.inference/embed@1. Nothing leaves the service before every
         check passes. The call returns when the host replies."""
         raise NotImplementedError
@@ -21897,9 +21978,9 @@ class EmbedderDispatcher:
 
 
 class Transcription:
-    """Prerecorded speech-to-text over an authorized content digest. Operations use
+    """Prerecorded speech-to-text over an authorized content digest. Requests use
     the shared retained-delta lifecycle and are visible only through this
-    profile to the account and program that started them."""
+    service to the account and program that started them."""
 
     def start(self, request: TranscriptionRequest) -> Admission:
         """Admit one prerecorded transcription for the bound caller. Admission
@@ -22110,8 +22191,8 @@ class TranscriptionDispatcher:
 
 class Speech:
     """Streaming text-to-speech with bounded audio deltas and a final storage
-    reference. Operations are visible only through this profile to the account
-    and program that started them."""
+    reference. Requests are visible only through this service to the account and
+    program that started them."""
 
     def start(self, request: SpeechRequest) -> Admission:
         """Admit text-to-speech for the bound caller. Admission follows chat order
@@ -22564,8 +22645,8 @@ class LiveDispatcher:
 
 class Image:
     """Image generation and edit with authorized digest inputs, bounded progress
-    and typed result deliveries. Operations are visible only through this
-    profile to the account and program that started them."""
+    and typed result deliveries. Requests are visible only through this service
+    to the account and program that started them."""
 
     def start(self, request: ImageRequest) -> Admission:
         """Admit image generation or edit for the bound caller. Admission checks
@@ -23112,10 +23193,10 @@ class VideoDispatcher:
 
 
 class Operator:
-    """Administer the runtime's inference hosts, the gateway window and its local
-    keys, and read the inference audit. Each call is a rights decision for the
-    bound operator subject; same-account identity alone grants nothing. A
-    decision point that cannot answer reads unavailable."""
+    """Administer the runtime's inference hosts, the gateway and its gateway keys,
+    and read the inference audit. Each call is a rights decision for the bound
+    operator subject; same-account identity alone grants nothing. A decision
+    point that cannot answer reads unavailable."""
 
     def hosts(self) -> HostList:
         """Read the configured hosts, their router state and each hosted
@@ -23127,7 +23208,7 @@ class Operator:
         """Conditionally add one host, kept as a registry declaration of role host.
         Gated by host.manage. For the bound operator program and the runtime's
         other operator programs it also writes the permit rule
-        abstraction.inference/complete on host:<name>, and for a hosted host
+        abstraction.inference/complete on host:<name>, and for a hosted server
         with a credential it writes the runtime's own permit rule
         abstraction.credentials/apply on credential:<name>, which the router's
         listing reads need. Existing rules are left as they are."""
@@ -23140,21 +23221,21 @@ class Operator:
         raise NotImplementedError
 
     def keys(self) -> KeyList:
-        """Read the local keys of the receiving account. Gated by
+        """Read the gateway keys of the receiving account. Gated by
         abstraction.inference/key.issue on resource account."""
         raise NotImplementedError
 
     def issue_key(self, program: str, credential: str) -> KeyIssued:
-        """Mint a local key for program, an absolute executable path, and hold it
+        """Mint a gateway key for program, an absolute executable path, and hold it
         in the platform store. credential, when not empty, names the hosted
-        credential the window's requests for that program may spend under. Gated
-        by key.issue. The key grants nothing: the window still binds the peer,
-        requires that program, and decides abstraction.inference/complete and
-        credentials apply for it."""
+        credential the gateway's requests for that program may spend under.
+        Gated by key.issue. The key grants nothing: the gateway still binds the
+        peer, requires that program, and decides abstraction.inference/complete
+        and credentials apply for it."""
         raise NotImplementedError
 
     def revoke_key(self, program: str) -> KeyRevoked:
-        """Destroy the active local key of program. Gated by key.issue."""
+        """Destroy the active gateway key of program. Gated by key.issue."""
         raise NotImplementedError
 
     def audit(self, cursor: int, max_entries: int) -> AuditPage:
@@ -23171,17 +23252,16 @@ class Operator:
         raise NotImplementedError
 
     def gateway(self) -> GatewayState:
-        """Read the gateway window setting and whether the window listens now.
-        Gated by abstraction.inference/host.manage on resource account."""
+        """Read the gateway setting and whether the gateway listens now. Gated by
+        abstraction.inference/host.manage on resource account."""
         raise NotImplementedError
 
     def set_gateway(self, expected_revision: str, open: bool, address: str) -> GatewayChange:
-        """Conditionally write the gateway window setting to the runtime state and
-        apply it to the running runtime: open listens on address, and closed
-        stops the listener and every window connection. address is
-        127.0.0.1:<port>; empty keeps the recorded address when opening, and
-        127.0.0.1:8793 when none is recorded. The setting survives a restart.
-        Gated by host.manage."""
+        """Conditionally write the gateway setting to the runtime state and apply
+        it to the running runtime: open listens on address, and closed stops the
+        listener and every gateway connection. address is 127.0.0.1:<port>;
+        empty keeps the recorded address when opening, and 127.0.0.1:8793 when
+        none is recorded. The setting survives a restart. Gated by host.manage."""
         raise NotImplementedError
 
     def ollama(self) -> OllamaState:
@@ -24135,7 +24215,7 @@ _NAMED_RECORDS = {
     "ChatPart": (ChatPart, [("block", "i64", "never"), ("kind", "enum", "never"), ("text", "string", "zero"), ("call_id", "string", "zero"), ("name", "string", "zero"), ("arguments", "string", "zero"), ("seal", "ReasoningSeal", "absent"), ]),
     "ChatBlockEnd": (ChatBlockEnd, [("block", "i64", "never"), ("seal_omitted", "enum", "absent"), ]),
     "ReasoningSeal": (ReasoningSeal, [("origin", "string", "never"), ("bytes", "binary", "never"), ]),
-    "ServedBy": (ServedBy, [("place", "enum", "never"), ("server", "string", "never"), ("machine", "string", "zero"), ]),
+    "ServedBy": (ServedBy, [("place", "enum", "never"), ("server", "string", "never"), ("machine", "string", "zero"), ("engine", "string", "zero"), ("engine_version", "string", "zero"), ("resources", "list<string>", "zero"), ]),
     "ChatInputPart": (ChatInputPart, [("kind", "enum", "never"), ("text", "string", "zero"), ("digest", "string", "zero"), ("media_type", "string", "zero"), ("call_id", "string", "zero"), ("name", "string", "zero"), ("arguments", "string", "zero"), ]),
     "ChatReplay": (ChatReplay, [("block", "i64", "never"), ("seal", "ReasoningSeal", "never"), ]),
     "ChatMessage": (ChatMessage, [("role", "enum", "never"), ("parts", "list<ChatInputPart>", "never"), ("reasoning", "list<ChatReplay>", "zero"), ]),

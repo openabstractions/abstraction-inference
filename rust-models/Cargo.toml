@@ -1,0 +1,11 @@
+[package]
+name = "abstraction-inference-models"
+version = "0.0.0"
+edition = "2021"
+description = "Generated OpenAbstractions models@1 Rust service protocol"
+[lib]
+path = "../rs/abstraction/inference/models/rec.rs"
+
+[dependencies]
+abstraction-frame = { path = "../../abstraction-identity/rust-frame" }
+abstraction-rights-api = { path = "../../abstraction-rights/rust" }

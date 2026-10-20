@@ -1,0 +1,18 @@
+{
+  "methods": [
+    {
+      "class": "read",
+      "contract": "abstraction.inference/speeds@1",
+      "idempotency_key": "",
+      "method": "List",
+      "trait": "readonly"
+    },
+    {
+      "class": "read",
+      "contract": "abstraction.inference/speeds@1",
+      "idempotency_key": "",
+      "method": "Observe",
+      "trait": "readonly"
+    }
+  ]
+}

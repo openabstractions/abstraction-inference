@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/openabstractions/abstraction-identity/listen"
@@ -114,6 +115,9 @@ func (p *Provider) runChat3Relay(ctx context.Context, op *operation, legacy wire
 			cause = "remote:uncertain"
 		}
 		op.chat3.relayEnd = &wire.ChatResult{Outcome: wire.ChatResultOutcomeFailed, Cause: cause, RetryAfterMs: a.RetryAfterMs, Refusal: a.Refusal}
+		// The caller reads the outcome; the log keeps the serving host's
+		// own reason for it.
+		p.report(fmt.Errorf("inference: %s refused a chat start: %s: %s", op.host.Name, a.Outcome, a.Reason))
 		return failed(wire.ReplyOutcomeUnavailable, cause)
 	}
 	cancel := func() {

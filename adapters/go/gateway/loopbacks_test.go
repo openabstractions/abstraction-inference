@@ -311,6 +311,7 @@ func TestAnyPortDrawsAgainWhenIPv6LoopbackIsTaken(t *testing.T) {
 	withListen(t, func(network, address string) (net.Listener, error) {
 		if network == "tcp6" && len(squatted) == 0 {
 			// Another program takes [::1] at this port first.
+			// loopback-scan: judged the address is [::1] at the port the window's 127.0.0.1 listener drew
 			l, err := net.Listen("tcp6", address)
 			if err != nil {
 				t.Fatal(err)

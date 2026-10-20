@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenAbstractions — schema</title>
+<link rel="stylesheet" href="style.css">
+
+<main>
+<nav class="site" aria-label="Primary navigation"><a class="name" href="index.html">OpenAbstractions</a>
+<a href="adopt.html">Adopt</a><a href="cases.html">Cases</a><a href="whats-new.html">What's new</a><span class="nav-devs-label">for developers</span><a href="reference.html">Reference</a><a href="coverage.html">Coverage</a><a href="catalogue.html">Catalogue</a><a href="https://github.com/openabstractions">GitHub</a></nav>
+
+
+<h1>Schema</h1>
+<p class="lead">Use this reference to inspect fields, methods, accepted values and failure outcomes. For setup and working examples, start with the <a href="reference.html">API guide</a>.</p>
+<p>Definition: <code>abstraction.inference.speeds</code></p>
+<nav aria-label="Schema sections" class="meta"><a href="#service-Speeds">Speeds</a> · <a href="#types">Types</a> · <a href="#structs">Fields</a> · <a href="#enums">Enumerations</a> · <a href="#encoding">Encoding</a> · <a href="#refusals">Refusals</a></nav>
+<h2 id="service-Speeds">Service <code>Speeds</code> <span class="tag">[DEF-S1]</span></h2>
+<p>How fast each model runs on this machine, per engine build, settings, resources and output size, measured on the requests the runtime served.</p>
+<p>Wire identity: <code>abstraction.inference/speeds@1</code></p>
+<p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
+<p>Request-response methods use ExchangeFrame. Replies carry version, service, method, ok and payload; success payload contains typed value (or an empty object for void). Error payload contains nonempty code and message, which may be empty. ServiceError preserves unknown codes. Unexpected handler failures become internal without private details; invalid results become invalid_result. Clients validate reply identity and result before exposing it. A malformed frame or transport failure remains a local error; the transport must associate each response with its exchange. C++ dispatchers are pure protocol bindings, not listening servers.</p>
+<p>Read the speeds of the models this runtime served, a page at a time. An empty cursor starts a list.</p>
+<h3><code>List</code></h3><p><code>request-response</code> <code>SpeedList</code> · readonly <span class="tag">[DEF-S3]</span></p><ul>
+<li>Argument 1: <code>string</code> <code>cursor</code> (required; length ..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
+<li>Argument 2: <code>i64</code> <code>limit</code> (required; range 1..64; refusal <code>bad_value</code>, including zero/false/empty)</li>
+</ul>
+<p>Wait up to wait_ms for the list to differ from version, then answer changed with the current version, or unchanged. An empty version, or a version of an older list, answers changed at once.</p>
+<h3><code>Observe</code></h3><p><code>request-response</code> <code>SpeedObservation</code> · readonly</p><ul>
+<li>Argument 1: <code>string</code> <code>version</code> (required; length ..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
+<li>Argument 2: <code>i64</code> <code>wait_ms</code> (required; range 0..30000; refusal <code>bad_value</code>, including zero/false/empty)</li>
+</ul>
+<h2 id="encoding">Encoding <span class="tag">[DEF-E1]</span></h2>
+<div class="wrap"><table>
+<thead><tr><th>setting</th><th>value</th><th>rule</th></tr></thead>
+<tbody>
+<tr><td><code>escape</code></td><td><code>minimal</code></td><td><span class="tag">[DEF-E2]</span></td></tr>
+<tr><td><code>indent</code></td><td><code>2</code></td><td><span class="tag">[DEF-E3]</span></td></tr>
+<tr><td><code>map_keys</code></td><td><code>utf8-bytes</code></td><td><span class="tag">[DEF-E4]</span></td></tr>
+<tr><td><code>numbers</code></td><td><code>integer-decimal</code></td><td><span class="tag">[DEF-E5]</span></td></tr>
+<tr><td><code>opaque</code></td><td><code>verbatim</code></td><td><span class="tag">[DEF-E6]</span></td></tr>
+<tr><td><code>terminator</code></td><td><code>newline</code></td><td><span class="tag">[DEF-E7]</span></td></tr>
+<tr><td><code>duplicate_keys</code></td><td><code>refuse</code></td><td><span class="tag">[DEF-E8]</span></td></tr>
+<tr><td><code>depth_limit</code></td><td><code>64</code></td><td><span class="tag">[DEF-E9]</span></td></tr>
+</tbody></table></div>
+<h2 id="types">Types</h2>
+<div class="wrap"><table>
+<thead><tr><th>kind</th><th>types</th></tr></thead>
+<tbody>
+<tr><td>built in</td><td><code>Clock</code> <code>Power</code> <code>RateUnit</code> <code>SpeedListOutcome</code> <code>SpeedObservationOutcome</code> <code>i32</code> <code>i64</code> <code>string</code></td></tr>
+<tr><td>declared below</td><td><code>Shape</code> <code>inference.ServedBy</code> <code>rights.RefusalDetail</code></td></tr>
+<tr><td>repeated record <span class="tag">[DEF-A9]</span></td><td><code>list&lt;Rate&gt;</code> <code>list&lt;Speed&gt;</code></td></tr>
+</tbody></table></div>
+<h3 id="named-types">Named types <span class="tag">[DEF-T2]</span></h3>
+<p class="meta">One spelling is written <span class="tag">[DEF-G2]</span> and a wider set is read <span class="tag">[DEF-G1]</span>; the width between them is the interoperability guarantee.</p>
+<div class="wrap"><table>
+<thead><tr><th>name</th><th>is</th><th>written</th><th>read</th><th>constraints</th></tr></thead>
+<tbody>
+<tr><td><code>Modality</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..128 UTF-8 bytes; pattern no_control</code></td></tr>
+<tr><td><code>Time</code></td><td><code>string</code></td><td><code>rfc3339-micros</code></td><td><code>rfc3339-wide</code></td><td><code></code></td></tr>
+</tbody></table></div>
+<h2 id="structs">Structs <span class="tag">[DEF-T1]</span></h2>
+<p class="meta">A field is required, or says when it is omitted <span class="tag">[DEF-A4]</span>. Each struct says on its own what it does with a field name it has never heard of <span class="tag">[DEF-A7]</span>. A wire name never moves; where a language must spell it differently the field says so <span class="tag">[DEF-A2]</span>.</p>
+<h3 id="struct-Rate"><code>Rate</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>unit</code></td><td><code>RateUnit</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>amount</code></td><td><code>i64</code></td><td>required; range 0..9223372036854775807; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>3</td><td><code>ms</code></td><td><code>i64</code></td><td>required; range 1..9223372036854775807; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>4</td><td><code>clock</code></td><td><code>Clock</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Shape"><code>Shape</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>width</code></td><td><code>i32</code></td><td>optional · omitted when zero; range 1..16384; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>2</td><td><code>height</code></td><td><code>i32</code></td><td>optional · omitted when zero; range 1..16384; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>3</td><td><code>steps</code></td><td><code>i32</code></td><td>optional · omitted when zero; range 1..10000; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>4</td><td><code>fps</code></td><td><code>i32</code></td><td>optional · omitted when zero; range 1..1000; refusal <code>bad_value</code></td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Speed"><code>Speed</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>modality</code></td><td><code>Modality</code></td><td>required; length 1..128 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>2</td><td><code>model</code></td><td><code>string</code></td><td>required; length 1..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>3</td><td><code>model_digest</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..135 UTF-8 bytes; pattern ascii_lower_token; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>4</td><td><code>served_by</code></td><td><code>inference.ServedBy</code></td><td>required</td><td>—</td></tr>
+<tr><td>5</td><td><code>engine_settings</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..135 UTF-8 bytes; pattern ascii_lower_token; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>6</td><td><code>shape</code></td><td><code>Shape</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>7</td><td><code>power</code></td><td><code>Power</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>8</td><td><code>rates</code></td><td><code>list&lt;Rate&gt;</code></td><td>required; length ..16 entries; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>9</td><td><code>requests</code></td><td><code>i64</code></td><td>required; range 1..20; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>10</td><td><code>load_ms</code></td><td><code>i64</code></td><td>optional · omitted when absent; range 0..9223372036854775807; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>11</td><td><code>first_output_ms</code></td><td><code>i64</code></td><td>optional · omitted when absent; range 0..9223372036854775807; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>12</td><td><code>first_output_requests</code></td><td><code>i64</code></td><td>optional · omitted when zero; range 1..20; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>13</td><td><code>updated</code></td><td><code>Time</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-SpeedList"><code>SpeedList</code></h3>
+<p class="meta">the document <span class="tag">[DEF-A1]</span> · unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>outcome</code></td><td><code>SpeedListOutcome</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>speeds</code></td><td><code>list&lt;Speed&gt;</code></td><td>required; length ..64 entries; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>3</td><td><code>next</code></td><td><code>string</code></td><td>required; length ..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>4</td><td><code>version</code></td><td><code>string</code></td><td>required; length ..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>5</td><td><code>refusal</code></td><td><code>rights.RefusalDetail</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>6</td><td><code>reason</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-SpeedObservation"><code>SpeedObservation</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>outcome</code></td><td><code>SpeedObservationOutcome</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>version</code></td><td><code>string</code></td><td>required; length ..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>3</td><td><code>refusal</code></td><td><code>rights.RefusalDetail</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>4</td><td><code>reason</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+</tbody></table></div>
+<h2 id="enums">Enumerations <span class="tag">[DEF-T5]</span></h2>
+<p>Enum fields carry JSON strings containing exact member wire spellings, never numeric IDs. Unknown names are preserved with grant and refused as bad_enum with refuse on read and write. Optional absent fields preserve presence separately from an empty string.</p>
+<p class="meta">An enumeration is a closed vocabulary of wire names, and each one says on its own what a reader does with a member it has never heard of <span class="tag">[DEF-A5]</span>.</p>
+<h3 id="enum-RateUnit"><code>RateUnit</code></h3>
+<p class="meta">a member this reader does not know is <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>input_tokens</code></td><td><code>input_tokens</code></td></tr>
+<tr><td>2</td><td><code>output_tokens</code></td><td><code>output_tokens</code></td></tr>
+<tr><td>3</td><td><code>images</code></td><td><code>images</code></td></tr>
+<tr><td>4</td><td><code>steps</code></td><td><code>steps</code></td></tr>
+<tr><td>5</td><td><code>audio_ms</code></td><td><code>audio_ms</code></td></tr>
+<tr><td>6</td><td><code>video_ms</code></td><td><code>video_ms</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-Clock"><code>Clock</code></h3>
+<p class="meta">a member this reader does not know is <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>runtime</code></td><td><code>runtime</code></td></tr>
+<tr><td>2</td><td><code>engine</code></td><td><code>engine</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-Power"><code>Power</code></h3>
+<p class="meta">a member this reader does not know is <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>mains</code></td><td><code>mains</code></td></tr>
+<tr><td>2</td><td><code>battery</code></td><td><code>battery</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-SpeedListOutcome"><code>SpeedListOutcome</code></h3>
+<p class="meta">a member this reader does not know is <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>listed</code></td><td><code>listed</code></td></tr>
+<tr><td>2</td><td><code>forbidden</code></td><td><code>forbidden</code></td></tr>
+<tr><td>3</td><td><code>unavailable</code></td><td><code>unavailable</code></td></tr>
+<tr><td>4</td><td><code>invalid</code></td><td><code>invalid</code></td></tr>
+<tr><td>5</td><td><code>gap</code></td><td><code>gap</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-SpeedObservationOutcome"><code>SpeedObservationOutcome</code></h3>
+<p class="meta">a member this reader does not know is <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>changed</code></td><td><code>changed</code></td></tr>
+<tr><td>2</td><td><code>unchanged</code></td><td><code>unchanged</code></td></tr>
+<tr><td>3</td><td><code>forbidden</code></td><td><code>forbidden</code></td></tr>
+<tr><td>4</td><td><code>unavailable</code></td><td><code>unavailable</code></td></tr>
+<tr><td>5</td><td><code>invalid</code></td><td><code>invalid</code></td></tr>
+</tbody></table></div>
+<h2 id="refusals">Refusal words <span class="tag">[DEF-R1]</span></h2>
+<div class="wrap"><table>
+<thead><tr><th>order</th><th>word</th><th>stage</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>malformed</code></td><td><code>grammar</code></td></tr>
+<tr><td>2</td><td><code>bad_string</code></td><td><code>grammar</code></td></tr>
+<tr><td>3</td><td><code>number_spelling</code></td><td><code>grammar</code></td></tr>
+<tr><td>4</td><td><code>wrong_type</code></td><td><code>grammar</code></td></tr>
+<tr><td>5</td><td><code>depth_exceeded</code></td><td><code>grammar</code></td></tr>
+<tr><td>6</td><td><code>duplicate_key</code></td><td><code>grammar</code></td></tr>
+<tr><td>7</td><td><code>bad_timestamp</code></td><td><code>grammar</code></td></tr>
+<tr><td>8</td><td><code>duplicate_field</code></td><td><code>structure</code></td></tr>
+<tr><td>9</td><td><code>unknown_field</code></td><td><code>structure</code></td></tr>
+<tr><td>10</td><td><code>missing_field</code></td><td><code>structure</code></td></tr>
+<tr><td>11</td><td><code>bad_enum</code></td><td><code>structure</code></td></tr>
+<tr><td>12</td><td><code>bad_value</code></td><td><code>structure</code></td></tr>
+<tr><td>13</td><td><code>trailing_bytes</code></td><td><code>document</code></td></tr>
+</tbody></table></div>
+
+<footer>
+<p><a href="index.html">Overview</a> · <a href="cases.html">Cases</a> · <a href="reference.html">Reference</a> · <a href="evidence.html">Evidence</a> · <a href="coverage.html">Coverage</a> · <a href="adopt.html">Adopt</a> ·
+<a href="https://github.com/openabstractions">github.com/openabstractions</a></p>
+<a href="threat-model.html">Security</a></footer>
+</main>
+</html>

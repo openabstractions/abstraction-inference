@@ -789,27 +789,23 @@ func (w *Window) ollamaAnswer(rw http.ResponseWriter, r *http.Request, b Bound, 
 		writeOllamaJSON(rw, out)
 		return
 	}
-	flusher, _ := rw.(http.Flusher)
+	stall := streamStall(r, admission)
 	rw.Header().Set("Content-Type", "application/x-ndjson")
 	rw.WriteHeader(http.StatusOK)
+	out := newStreamWriter(w, rw, stall, admission.Request)
+	defer out.done()
 	send := func(v any) bool {
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return false
 		}
-		if _, err := rw.Write(append(raw, '\n')); err != nil {
-			return false
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		return true
+		return out.frame(string(raw) + "\n")
 	}
 	// Ollama sends a tool call whole: the window collects each call's
 	// argument deltas and sends the calls before the closing object.
 	var calls []wire.ChatPart
 	at := map[int64]int{}
-	end, ok := w.observeChat(r, b, model, admission.Request, streamWaitMS, func(e wire.ChatEvent) bool {
+	end, ok := w.observeChat(r, b, model, admission.Request, streamWaitMS, 0, func(e wire.ChatEvent) bool {
 		if e.Kind != wire.ChatEventKindPart || e.Part == nil {
 			return true
 		}
@@ -891,7 +887,7 @@ func (w *Window) ollamaEmbed(rw http.ResponseWriter, r *http.Request, b Bound, g
 	if grant.Credential != "" {
 		req.Guarantees, req.Credential = []wire.RequestGuarantee{wire.RequestGuaranteeHostedAllowed}, grant.Credential
 	} else {
-		req.Guarantees = []wire.RequestGuarantee{wire.RequestGuaranteeLocalOnly}
+		req.Guarantees = []wire.RequestGuarantee{}
 	}
 	var reply wire.Embeddings
 	reason, bound := w.holdForQuestions(r, routed(r.Context(), b), b, model, "embed", func(ctx context.Context) (bool, string) {

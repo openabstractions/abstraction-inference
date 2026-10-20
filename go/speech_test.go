@@ -289,6 +289,7 @@ func TestSpeechCountsCharactersAndEnforcesCeiling(t *testing.T) {
 }
 
 func TestPiperRefusesUnsupportedFormatBeforeOutputPreparation(t *testing.T) {
+	useCoreHostKinds(t)
 	r := router.New(router.Piper("http://127.0.0.1:1"))
 	r.Survey()
 	prepared := 0
@@ -336,6 +337,7 @@ func TestElevenLabsUsesVoicePathModelAndOutputFormat(t *testing.T) {
 // request fields; a server that cannot honour them refuses the request
 // naming the option before any output is prepared (INF-S9).
 func TestSpeechSpeedAndInstructionsReachTheServerOrAreRefused(t *testing.T) {
+	useCoreHostKinds(t)
 	store := &speechStore{}
 	f := setup(t, router.WireOpenAICompatible, func(c *Config) { c.PrepareContentWrite = store.prepare })
 	req := speechRequest("hello")

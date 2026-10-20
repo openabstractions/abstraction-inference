@@ -22,6 +22,9 @@ import (
 	"github.com/openabstractions/abstraction-identity/listen"
 	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/abstraction/inference/models"
+	"github.com/openabstractions/abstraction-inference/go/abstraction/inference/speeds"
+	"github.com/openabstractions/abstraction-rights/go/abstraction/rights/refusal"
 	router "github.com/openabstractions/abstraction-router/go"
 	storageService "github.com/openabstractions/abstraction-storage/go/service"
 )
@@ -173,6 +176,15 @@ type Host struct {
 	// The runtime shows them on the router Engine with each id. Nil states
 	// none.
 	EngineBindings func() []router.Engine
+	// Models, assigned before Serve, serves models@1 on a designated leaf:
+	// the models the provider can serve now, under each call's context. Nil
+	// serves no list.
+	Models func(context.Context) models.Models
+	// SpeedsAdmit, assigned before Serve, serves speeds@1 from the
+	// provider's speed book. It answers "" for a caller it admits, and
+	// otherwise forbidden, or unavailable while rights cannot decide. Nil
+	// serves no speeds.
+	SpeedsAdmit func(ctx context.Context, caller inference.Subject) string
 }
 
 // VideoServer is a native provider's video@1 (INF-G5). The host binds every
@@ -401,6 +413,12 @@ func (h *Host) Serve(ctx context.Context) error {
 				}
 				if h.Video != nil {
 					services = append(services, &wire.VideoDispatcher{Handler: &videoReceiver{base}})
+				}
+				if h.Models != nil && len(h.designated) > 0 {
+					services = append(services, &models.ModelsDispatcher{HandlerFor: base.modelsFor})
+				}
+				if h.SpeedsAdmit != nil {
+					services = append(services, &speeds.SpeedsDispatcher{HandlerFor: base.speedsFor})
 				}
 				if h.Operator != nil {
 					services = append(services, &wire.OperatorDispatcher{Handler: &operatorReceiver{base}})
@@ -937,6 +955,35 @@ func (r *videoReceiver) Cancel(operation string) (wire.Cancellation, error) {
 		return wire.Cancellation{Outcome: wire.CancelOutcomeForbidden}, nil
 	}
 	return r.host.Video.Cancel(r.ctx, subject, operation), nil
+}
+
+// modelsFor serves models@1 to the leaf's designated runtime and answers
+// forbidden to every other caller.
+func (r *receiver) modelsFor(ctx context.Context) models.Models {
+	if subject, _, _ := r.bound(); subject.Program == "" {
+		return forbiddenModels{}
+	}
+	return r.host.Models(ctx)
+}
+
+// speedsFor serves speeds@1 to the callers SpeedsAdmit admits.
+func (r *receiver) speedsFor(ctx context.Context) speeds.Speeds {
+	return r.host.provider.Speeds().SpeedsFor(ctx, r.host.SpeedsAdmit(ctx, r.caller()))
+}
+
+// forbiddenModels answers models@1 for a caller the leaf does not admit.
+type forbiddenModels struct{}
+
+func modelsRefusal() *refusal.RefusalDetail {
+	return &refusal.RefusalDetail{Source: refusal.RefusalSourceIdentity, Decision: refusal.RefusalDecisionNotGranted, Ask: refusal.RefusalAskNone}
+}
+
+func (forbiddenModels) List(string, int64) (models.ModelList, error) {
+	return models.ModelList{Outcome: models.ModelListOutcomeForbidden, Models: []models.ServedModel{}, Refusal: modelsRefusal()}, nil
+}
+
+func (forbiddenModels) Observe(string, int64) (models.ModelListObservation, error) {
+	return models.ModelListObservation{Outcome: models.ModelListObservationOutcomeForbidden, Refusal: modelsRefusal()}, nil
 }
 
 type imageReceiver struct{ *receiver }

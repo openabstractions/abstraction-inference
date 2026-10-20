@@ -182,7 +182,9 @@ func (b nativeImageJobBackend) ended(ctx context.Context, transport listen.Frame
 	for i, delivery := range end.Deliveries {
 		results[i] = wire.ImageResult{Index: int64(i), Delivery: delivery}
 	}
-	if !validImageAccounting(end.Reason, end.Usage, end.Cost) || validateRemoteImageTerminal(imageWireRequest(request.Image), results, end) != "" {
+	if failure, ok := providerFailure(end, mayHaveResults); ok {
+		end = failure
+	} else if !validImageAccounting(end.Reason, end.Usage, end.Cost) || validateRemoteImageTerminal(imageWireRequest(request.Image), results, end) != "" {
 		return durableJobStatus{State: durableJobFailed, Handle: handle, Reason: "native:terminal"}, nil
 	}
 	if imageStopUnconfirmed(end.Outcome, end.Reason) {

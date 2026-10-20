@@ -125,7 +125,7 @@ func transcriptionAdapterFor(host *router.Host) string {
 		return "native"
 	case host.Wire == router.WireDeepgramPrerecorded:
 		return "deepgram"
-	case host.Name == "whispercpp":
+	case host.Wire == router.WireWhisperInference:
 		return "whispercpp"
 	case host.Wire == "" || host.Wire == router.WireOpenAICompatible:
 		return "openai"
@@ -146,7 +146,7 @@ func (p *Provider) startTranscription(ctx context.Context, subject Subject, req 
 	via.claim = extensions.claim
 	refuse := func(outcome wire.StartOutcome, reason string, host *router.Host, model string) wire.Admission {
 		r := Record{Profile: router.ProfileTranscription, Route: via.name, Rung: via.rung, Account: subject.Account, Program: subject.Program, Model: req.Model, Family: familyOf(req.Model), Credential: req.Credential, Outcome: outcome.String(), Reason: reason, WallMS: p.cfg.Now().Sub(started).Milliseconds(), Domain: via.domain, Claim: via.claim}
-		noteOf(selected).apply(&r)
+		noteOf(selected, req.Model).apply(&r)
 		if host != nil {
 			r.Host, r.Model, r.Placement = host.Name, model, servedPlace(host)
 			if host.Wire == router.WireRemote {
@@ -245,7 +245,7 @@ func (p *Provider) startTranscription(ctx context.Context, subject Subject, req 
 	}
 	op := newOperation(id, subject, host, model, credential, p.cfg.RetainedDeltas, started)
 	op.http = upstream
-	op.profile, op.route, op.remote, op.selection = router.ProfileTranscription, via, remote, noteOf(selected)
+	op.profile, op.route, op.remote, op.selection = router.ProfileTranscription, via, remote, noteOf(selected, req.Model)
 	op.inputs = namedInputs(req.AudioDigest)
 	runCtx := p.prepareStart(ctx, &start, op)
 	if outcome, reason := p.admitStart(ctx, &start); outcome != wire.StartOutcomeAccepted {
@@ -306,7 +306,8 @@ func (p *Provider) runTranscription(ctx context.Context, op *operation, kind str
 	}
 	now := p.cfg.Now()
 	op.emit(wire.Delta{Kind: wire.DeltaKindEnd, TranscriptionEnd: &end}, now)
-	r := Record{Operation: op.id, Profile: router.ProfileTranscription, Route: op.route.name, Rung: op.route.rung, Account: op.subject.Account, Program: op.subject.Program, Host: op.host.Name, Model: op.model, Placement: op.placement, Family: familyOf(op.model), Credential: op.credential, Outcome: end.Outcome.String(), Reason: end.Reason, TokensIn: end.Usage.Input, TokensOut: end.Usage.Output, AudioSeconds: audioSeconds, WallMS: now.Sub(op.started).Milliseconds(), Domain: op.route.domain, Claim: op.route.claim}
+	r := Record{Operation: op.id, Profile: router.ProfileTranscription, Route: op.route.name, Rung: op.route.rung, Account: op.subject.Account, Program: op.subject.Program, Host: op.host.Name, Model: op.model, Placement: op.placement, Family: familyOf(op.model), Credential: op.credential, Outcome: end.Outcome.String(), Reason: end.Reason, TokensIn: end.Usage.Input, TokensOut: end.Usage.Output, AudioSeconds: audioSeconds, WallMS: now.Sub(op.started).Milliseconds(), Domain: op.route.domain, Claim: op.route.claim, MediaMS: end.DurationMs}
+	r.setupOf(op.host)
 	if op.remote {
 		r.Domain = op.host.Domain
 	}

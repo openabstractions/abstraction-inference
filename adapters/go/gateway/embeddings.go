@@ -124,7 +124,7 @@ func (w *Window) openAIEmbeddings(rw http.ResponseWriter, r *http.Request, b Bou
 	if grant.Credential != "" {
 		req.Guarantees, req.Credential = []wire.RequestGuarantee{wire.RequestGuaranteeHostedAllowed}, grant.Credential
 	} else {
-		req.Guarantees = []wire.RequestGuarantee{wire.RequestGuaranteeLocalOnly}
+		req.Guarantees = []wire.RequestGuarantee{}
 	}
 	var reply wire.Embeddings
 	reason, bound := w.holdForQuestions(r, routed(r.Context(), b), b, in.Model, "embed", func(ctx context.Context) (bool, string) {

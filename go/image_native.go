@@ -90,6 +90,9 @@ func (p *Provider) runNativeImage(ctx context.Context, op *operation, req wire.I
 				results = append(results, result)
 			case wire.DeltaKindEnd:
 				end := *delta.ImageEnd
+				if failure, ok := providerFailure(end, len(results) != 0); ok {
+					return failure
+				}
 				if !validImageAccounting(end.Reason, end.Usage, end.Cost) {
 					cancelNative()
 					return imageFailure(wire.ReplyOutcomeUnavailable, "native:terminal")

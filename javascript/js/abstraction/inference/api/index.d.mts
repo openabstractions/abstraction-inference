@@ -69,7 +69,7 @@ export interface AudioChunk {
 // asked, attributed to domain; it decides nothing. route remote is a call that
 // arrived over the remote transport, whose rung names that transport. One
 // decision in journal order, at unix_ms milliseconds since the Unix epoch: an
-// ended operation, an admission refusal, or a window refusal before admission.
+// ended operation, an admission refusal, or a gateway refusal before admission.
 // Entries carry names and counts, never headers, credentials or content.
 export interface AuditEntry {
   sequence: bigint;
@@ -180,10 +180,10 @@ export interface ChatCancellation {
   refusal: dependencyRights.RefusalDetail | null;
 }
 
-/** [Chat](https://openabstractions.github.io/reference.html#concept-inference.chat-service). Model calls performed by the receiving runtime for the bound caller. Operations are visible only to the account and program that started them. Every request to a hosted host carries headers from abstraction.credentials applier@1 applied for the bound caller, sent once and kept out of every reply, delta, record and log. Caller exit cancels: an operation nobody observes for idle_ms is closed, because a stream nobody reads is spend. A decision point that cannot answer reads unavailable, never permission. */
+/** [Chat](https://openabstractions.github.io/reference.html#concept-inference.chat-service). Model calls performed by the receiving runtime for the bound caller. Operations are visible only to the account and program that started them. Every request to a hosted server carries headers from abstraction.credentials applier@1 applied for the bound caller, sent once and kept out of every reply, delta, record and log. Caller exit cancels: an operation nobody observes for idle_ms is closed, because a stream nobody reads is spend. A decision point that cannot answer reads unavailable, never permission. */
 export declare class ChatClient {
   constructor(transport: FrameTransport);
-  /** Admit one model call for the bound caller and begin it. In order: argument shape (invalid), guarantees and host selection through the router (no_host), host features and required extensions (unsupported_feature), the rights decision for abstraction.inference/complete on host:<name> (not_permitted, or unavailable when the decision point cannot answer), the credential's ceiling (budget_exceeded), the caller's concurrent operations (exhausted), then for a hosted host the credentials applier (not_permitted or unavailable). Nothing leaves the service before every check passes. Deltas are observed with Observe. */
+  /** Admit one model call for the bound caller and begin it. In order: argument shape (invalid), guarantees and host selection through the router (no_host), host features and required extensions (unsupported_feature), the rights decision for abstraction.inference/complete on host:<name> (not_permitted, or unavailable when the decision point cannot answer), the credential's ceiling (budget_exceeded), the caller's concurrent operations (exhausted), then for a hosted server the credentials applier (not_permitted or unavailable). Nothing leaves the service before every check passes. Deltas are observed with Observe. */
   start(request: Request): Promise<Admission>;
   /** Read a bounded page of an operation's deltas from cursor. max_deltas is 1..256, max_bytes 1..65536 and wait_ms 0..30000. When no delta at cursor exists yet and the operation has not ended, wait up to wait_ms for one, then return what is there. An Observe in flight keeps the operation from idling; a caller that disconnects mid-wait stops the wait. Reconnecting with the last next resumes without loss inside retained_deltas. */
   observe(operation: string, cursor: bigint, maxDeltas: bigint, maxBytes: bigint, waitMs: bigint): Promise<DeltaPage>;
@@ -191,20 +191,20 @@ export declare class ChatClient {
   cancel(operation: string): Promise<Cancellation>;
 }
 
-// Chat content with existing message/tool/name governors and new supported
+// Chat content with existing message/tool/name limits and new supported
 // controls. Extensions retain <owner>/<name> keys up to 128 bytes; their value
-// and entry-count ceilings derive from the one-frame input governor,
-// independently enforced over the whole request. Guarantees are distinct and
-// required extensions must name present keys. For selection_policy, credential
-// stays empty and guarantees contains only distinct local_only and
-// free_capacity caller restrictions; duplicate, hosted_allowed or any other
-// inline policy guarantee is invalid. Free_capacity is retained through native
-// and remote relays and a model server without enforcement refuses before
-// effects. This restriction intersects the stored candidate and the endpoint
-// placement through the existing caller-guarantee owner. A hosted candidate
-// refuses before survey, credential or admission and never falls back to
-// another candidate. Facade service scope alone never protects model placement.
-// Stored candidates retain authority, subject to live rights and budget checks.
+// and entry-count ceilings derive from the one-frame input limit, independently
+// enforced over the whole request. Guarantees are distinct and required
+// extensions must name present keys. For selection_policy, credential stays
+// empty and guarantees contains only distinct local_only and free_capacity
+// caller restrictions; duplicate, hosted_allowed or any other inline policy
+// guarantee is invalid. Free_capacity is retained through native and remote
+// relays and a model server without enforcement refuses before effects. This
+// restriction intersects the stored candidate and the endpoint placement
+// through the existing caller-guarantee owner. A hosted candidate refuses
+// before survey, credential or admission and never falls back to another
+// candidate. Facade service scope alone never protects model placement. Stored
+// candidates retain authority, subject to live rights and budget checks.
 export interface ChatContent {
   messages: ChatMessage[];
   tools: ChatTool[];
@@ -271,7 +271,7 @@ export declare const ChatLoad: Readonly<{ Cold: "cold"; Warm: "warm"; Loaded: "l
 export type ChatLoadSource = (typeof ChatLoadSource)[keyof typeof ChatLoadSource];
 export declare const ChatLoadSource: Readonly<{ Disk: "disk"; Adopted: "adopted"; Lent: "lent" }>;
 
-// One conversation message. The existing 64-part governor includes any replay
+// One conversation message. The existing 64-part limit includes any replay
 // blocks; reasoning replay is allowed only on an assistant turn and is separate
 // from visible content. Provider-public display reasoning never becomes answer
 // or ordinary request history.
@@ -452,10 +452,10 @@ export interface ChatTiming {
 
 // A function the model may request. name uses A-Z a-z 0-9 _ - under the
 // existing tool grammar. parameters is a JSON Schema object as JSON text.
-// Description/schema byte ceilings derive from the one-frame request governor;
-// the encoded record also fits IPC-F1. A true strict requirement is admitted
-// only when the chosen server declares the supported schema subset. OA executes
-// no tool.
+// Description/schema byte ceilings derive from the one-frame request limit; the
+// encoded record also fits IPC-F1. A true strict requirement is admitted only
+// when the chosen server declares the supported schema subset. OA executes no
+// tool.
 export interface ChatTool {
   name: string;
   description: string;
@@ -504,7 +504,7 @@ export declare class ChatV2Client {
 
 export declare const ChatV2Service: Readonly<{ wireName: "abstraction.inference/chat@2"; Client: typeof ChatV2Client }>;
 
-/** The final-form chat seat, native or paired through the same capability API. Discovery/select/fallback happens before dispatch; an accepted operation, possible send or partial stream never authorizes retry or weaker fallback. New events and types are reachable only through this version; native chat@1/@2 receiving is unchanged. The receiving native subject or certificate-mapped remote runtime owns authority; claimed-program is audit data and never a decision subject. */
+/** The chat service, native or paired through the same capability API. Discovery/select/fallback happens before dispatch; an accepted operation, possible send or partial stream never authorizes retry or weaker fallback. New events and types are reachable only through this version; native chat@1/@2 receiving is unchanged. The receiving native subject or certificate-mapped remote runtime owns authority; claimed-program is audit data and never a decision subject. */
 export declare class ChatV3Client {
   constructor(transport: FrameTransport);
   /** Read the existing Job-owned epoch/retention record before first send; creates no work. Every runtime start issues a never-reused 128-bit epoch. Rotation of the bounded key table closes its old epoch before dropping evidence. An old or foreign epoch never admits unseen work. No durable Job or downstream recovery guarantee is added. */
@@ -611,10 +611,10 @@ export interface EmbedRequest {
   extensions: { [key: string]: string };
 }
 
-/** Text embeddings computed by a host the receiving runtime picks, for the bound caller. Every request to a hosted host carries headers from abstraction.credentials applier@1 applied once for the bound caller and kept out of every reply, record and log. A decision point that cannot answer reads unavailable, never permission. */
+/** Text embeddings computed by a host the receiving runtime picks, for the bound caller. Every request to a hosted server carries headers from abstraction.credentials applier@1 applied once for the bound caller and kept out of every reply, record and log. A decision point that cannot answer reads unavailable, never permission. */
 export declare class EmbedderClient {
   constructor(transport: FrameTransport);
-  /** Embed texts for the bound caller in one bounded call. Admission follows Chat.Start's order for profile embed, without its feature and capacity steps: argument shape (invalid), guarantees and host selection (no_host), the host's wire (unsupported_feature), the rights decision for abstraction.inference/complete on host:<name> (not_permitted, or unavailable), the credential's ceiling (budget_exceeded), then for a hosted host the credentials applier with consumer abstraction.inference/embed@1. Nothing leaves the service before every check passes. The call returns when the host replies. */
+  /** Embed texts for the bound caller in one bounded call. Admission follows Chat.Start's order for profile embed, without its feature and capacity steps: argument shape (invalid), guarantees and host selection (no_host), the host's wire (unsupported_feature), the rights decision for abstraction.inference/complete on host:<name> (not_permitted, or unavailable), the credential's ceiling (budget_exceeded), then for a hosted server the credentials applier with consumer abstraction.inference/embed@1. Nothing leaves the service before every check passes. The call returns when the host replies. */
   embed(request: EmbedRequest): Promise<Embeddings>;
 }
 
@@ -644,25 +644,25 @@ export type FinishReason = (typeof FinishReason)[keyof typeof FinishReason];
 export declare const FinishReason: Readonly<{ Stop: "stop"; Length: "length"; ToolCalls: "tool_calls"; ContentFilter: "content_filter"; ModelRefusal: "model_refusal"; ContextWindow: "context_window"; MalformedToolCall: "malformed_tool_call"; Paused: "paused"; Other: "other" }>;
 
 // applied carries the new setting revision; the runtime has opened or closed
-// the window before replying. conflict means expected_revision is not current
+// the gateway before replying. conflict means expected_revision is not current
 // and carries the current revision. invalid carries the field in reason:
 // address when it is not 127.0.0.1:<port>. unavailable carries listen:<detail>
-// in reason when the setting was written and the window could not listen. Other
-// outcomes carry an empty revision.
+// in reason when the setting was written and the gateway could not listen.
+// Other outcomes carry an empty revision.
 export interface GatewayChange {
   outcome: EditOutcome;
   revision: string;
   reason: string;
 }
 
-// page carries the gateway window setting kept in the runtime state at
-// revision, and the window in this runtime now. open and address are the
-// setting; it is off by default and address is empty until one is set.
-// listening is true when the window accepts connections at listening_address. A
-// window opened for this process by serve runtime --gateway reads listening
-// with the setting unchanged. why names the failure when open is set and the
-// window is not listening, as listen:<detail>. Refusals carry an empty
-// revision, addresses and why, and open and listening false.
+// page carries the gateway setting kept in the runtime state at revision, and
+// the gateway in this runtime now. open and address are the setting; it is off
+// by default and address is empty until one is set. listening is true when the
+// gateway accepts connections at listening_address. A window opened for this
+// process by serve runtime --gateway reads listening with the setting
+// unchanged. why names the failure when open is set and the gateway is not
+// listening, as listen:<detail>. Refusals carry an empty revision, addresses
+// and why, and open and listening false.
 export interface GatewayState {
   outcome: ListOutcome;
   revision: string;
@@ -695,7 +695,7 @@ export interface HostChange {
 // name is 1..64 bytes of a-z 0-9 _ - and unique. A local host (hosted false)
 // names a local_host_kinds member as both name and kind, and the base URL of
 // that runtime on this machine, and carries no credential or ceiling. A hosted
-// host names a wire kind (router wire_kinds or <owner>/<name>@<n>), its https
+// server names a wire kind (router wire_kinds or <owner>/<name>@<n>), its https
 // or loopback http API root, the abstraction.credentials name the service
 // applies to it, and optionally that credential's ceiling. base carries no user
 // information, query or fragment.
@@ -720,7 +720,7 @@ export interface HostList {
 }
 
 // A configured host and the router's latest reading of it: up, or why not.
-// spend is present for a hosted host that names a credential.
+// spend is present for a hosted server that names a credential.
 export interface HostState {
   entry: HostEntry;
   up: boolean;
@@ -728,7 +728,7 @@ export interface HostState {
   spend: Spend | null;
 }
 
-/** Image generation and edit with authorized digest inputs, bounded progress and typed result deliveries. Operations are visible only through this profile to the account and program that started them. */
+/** Image generation and edit with authorized digest inputs, bounded progress and typed result deliveries. Requests are visible only through this service to the account and program that started them. */
 export declare class ImageClient {
   constructor(transport: FrameTransport);
   /** Admit image generation or edit for the bound caller. Admission checks arguments, explicit host mode/size/count support, complete rights, authorized input and mask resolution, output-write preflight, ceiling, shared capacity and the profile-scoped credential before paid work. */
@@ -954,14 +954,14 @@ export interface KeyIssued {
   record: LocalKey | null;
 }
 
-// page carries every retained local key of the receiving account, at most 256,
-// revoked ones included. Refusals carry no keys.
+// page carries every retained gateway key of the receiving account, at most
+// 256, revoked ones included. Refusals carry no keys.
 export interface KeyList {
   outcome: ListOutcome;
   keys: LocalKey[];
 }
 
-// applied destroys the key in the platform store; the window refuses it from
+// applied destroys the key in the platform store; the gateway refuses it from
 // the next request. unknown means the program holds no active key.
 export interface KeyRevoked {
   outcome: EditOutcome;
@@ -1043,17 +1043,18 @@ export interface LiveTranscript {
   isFinal: boolean;
 }
 
-// A local key minted for one program. program is the normalized absolute
-// executable path the window requires of the bound peer presenting the key, or
+// A gateway key minted for one program. program is the normalized absolute
+// executable path the gateway requires of the bound peer presenting the key, or
 // msix:<package family> for a program inside an installed package, which the
-// window compares with the family of the packaged peer presenting the key. name
-// is the abstraction.credentials record holding it as kind
+// gateway compares with the family of the packaged peer presenting the key.
+// name is the abstraction.credentials record holding it as kind
 // openabstractions/local-key@1. credential, when present, is the hosted
-// credential name the window's requests may spend under; without it the
-// window's requests are local-only. issued_unix_ms is when it was minted, in
-// milliseconds since the Unix epoch. issued_by is the operator program that
-// issued it. lost means the platform store no longer holds the key. Metadata
-// only; no field derives from the key.
+// credential name the gateway's requests may spend under; without it the
+// gateway's chat, messages and embed requests reach this machine and the
+// person's paired runtimes, and its other requests are local-only.
+// issued_unix_ms is when it was minted, in milliseconds since the Unix epoch.
+// issued_by is the operator program that issued it. lost means the platform
+// store no longer holds the key. Metadata only; no field derives from the key.
 export interface LocalKey {
   program: string;
   name: string;
@@ -1101,28 +1102,28 @@ export interface OllamaState {
   why: string;
 }
 
-/** Administer the runtime's inference hosts, the gateway window and its local keys, and read the inference audit. Each call is a rights decision for the bound operator subject; same-account identity alone grants nothing. A decision point that cannot answer reads unavailable. */
+/** Administer the runtime's inference hosts, the gateway and its gateway keys, and read the inference audit. Each call is a rights decision for the bound operator subject; same-account identity alone grants nothing. A decision point that cannot answer reads unavailable. */
 export declare class OperatorClient {
   constructor(transport: FrameTransport);
   /** Read the configured hosts, their router state and each hosted credential's spend today, from the registry's declarations of role host. Gated by abstraction.inference/host.manage on resource account. */
   hosts(): Promise<HostList>;
-  /** Conditionally add one host, kept as a registry declaration of role host. Gated by host.manage. For the bound operator program and the runtime's other operator programs it also writes the permit rule abstraction.inference/complete on host:<name>, and for a hosted host with a credential it writes the runtime's own permit rule abstraction.credentials/apply on credential:<name>, which the router's listing reads need. Existing rules are left as they are. */
+  /** Conditionally add one host, kept as a registry declaration of role host. Gated by host.manage. For the bound operator program and the runtime's other operator programs it also writes the permit rule abstraction.inference/complete on host:<name>, and for a hosted server with a credential it writes the runtime's own permit rule abstraction.credentials/apply on credential:<name>, which the router's listing reads need. Existing rules are left as they are. */
   addHost(expectedRevision: string, host: HostEntry): Promise<HostChange>;
   /** Conditionally remove one host; operations already admitted run to their end. Gated by host.manage. A host the installation or a product declared is disabled by name instead of removed. Rules are left as they are. */
   removeHost(expectedRevision: string, name: string): Promise<HostChange>;
-  /** Read the local keys of the receiving account. Gated by abstraction.inference/key.issue on resource account. */
+  /** Read the gateway keys of the receiving account. Gated by abstraction.inference/key.issue on resource account. */
   keys(): Promise<KeyList>;
-  /** Mint a local key for program, an absolute executable path, and hold it in the platform store. credential, when not empty, names the hosted credential the window's requests for that program may spend under. Gated by key.issue. The key grants nothing: the window still binds the peer, requires that program, and decides abstraction.inference/complete and credentials apply for it. */
+  /** Mint a gateway key for program, an absolute executable path, and hold it in the platform store. credential, when not empty, names the hosted credential the gateway's requests for that program may spend under. Gated by key.issue. The key grants nothing: the gateway still binds the peer, requires that program, and decides abstraction.inference/complete and credentials apply for it. */
   issueKey(program: string, credential: string): Promise<KeyIssued>;
-  /** Destroy the active local key of program. Gated by key.issue. */
+  /** Destroy the active gateway key of program. Gated by key.issue. */
   revokeKey(program: string): Promise<KeyRevoked>;
   /** Read retained inference decisions from both routes. Gated by abstraction.inference/audit.read on resource account. cursor 0 starts at the oldest retained entry; max_entries is 1..256. */
   audit(cursor: bigint, maxEntries: bigint): Promise<AuditPage>;
   /** Read retained inference requests from both routes with recorded selection and placement. Uses the Audit journal, cursor and retention. Gated by abstraction.inference/audit.read on resource account. cursor 0 starts at the oldest retained entry; max_entries is 1..256. */
   requests(cursor: bigint, maxEntries: bigint): Promise<RequestPage>;
-  /** Read the gateway window setting and whether the window listens now. Gated by abstraction.inference/host.manage on resource account. */
+  /** Read the gateway setting and whether the gateway listens now. Gated by abstraction.inference/host.manage on resource account. */
   gateway(): Promise<GatewayState>;
-  /** Conditionally write the gateway window setting to the runtime state and apply it to the running runtime: open listens on address, and closed stops the listener and every window connection. address is 127.0.0.1:<port>; empty keeps the recorded address when opening, and 127.0.0.1:8793 when none is recorded. The setting survives a restart. Gated by host.manage. */
+  /** Conditionally write the gateway setting to the runtime state and apply it to the running runtime: open listens on address, and closed stops the listener and every gateway connection. address is 127.0.0.1:<port>; empty keeps the recorded address when opening, and 127.0.0.1:8793 when none is recorded. The setting survives a restart. Gated by host.manage. */
   setGateway(expectedRevision: string, open: boolean, address: string): Promise<GatewayChange>;
   /** Read the Ollama surface setting, whether port 11434 is free and whether OA holds it now. Gated by abstraction.inference/host.manage on resource account. */
   ollama(): Promise<OllamaState>;
@@ -1211,7 +1212,7 @@ export interface PreloadReply {
   tokens: bigint;
 }
 
-/** The first request of a conversation on a local model waits for its whole prompt to be evaluated: OpenCode's Local assistant's first answer on Qwen3.6-35B-A3B took 10.6-12 s, against 3.6 s with its fixed prefix evaluated ahead (research/live-runs/2026-10-02-demo-model-opencode.md). Preload lets an application have its own prefix evaluated before it sends that request. Only a server whose provider evaluates prefixes serves it; every other host answers unsupported_feature. */
+/** The first request of a conversation on a local model waits for its whole prompt to be evaluated: a coding assistant's first answer on a local 35B model took 10.6-12 s, against 3.6 s with its fixed prefix evaluated ahead. Preload lets an application have its own prefix evaluated before it sends that request. Only a server whose provider evaluates prefixes serves it; every other host answers unsupported_feature. */
 export declare class PreloaderClient {
   constructor(transport: FrameTransport);
   /** Load the model a chat request for the bound caller would reach and have its server evaluate the request's messages and tools as the prefix of the caller's next request. request is a chat@1 Request whose last message is not a user message: the caller's next request is these messages followed by its user message. Admission follows chat@1 Start's order: argument shape, guarantees and host selection, host support, the rights decision for abstraction.inference/complete on host:<name>, then the provider's model load. A preload is speculative work: it never asks another holder to yield, and its evaluation is never model use, so a yield stops the server under it and it answers unavailable, reason engine:stopped. The provider keeps nothing of the request after the call. The call returns when the server has evaluated the prefix, refused it, or the call budget ends. */
@@ -1292,11 +1293,10 @@ export interface ProgramBudgetResult {
 
 // Byte-preserved replay material for its originating wire family, never display
 // text. The 512 KiB raw byte bound is the largest power of two whose base64
-// leaves at least one quarter of IPC-F1's 1 MiB frame for envelope/block fields
-// (Architect Codex 260). Whole events also enforce their encoded ceiling.
-// Oversized or incompatible material is omitted whole, audited and named by
-// SealOmission; the answer still completes. OA never truncates or reconstructs
-// a seal.
+// leaves at least one quarter of IPC-F1's 1 MiB frame for envelope/block
+// fields. Whole events also enforce their encoded ceiling. Oversized or
+// incompatible material is omitted whole, audited and named by SealOmission;
+// the answer still completes. OA never truncates or reconstructs a seal.
 export interface ReasoningSeal {
   origin: string;
   bytes: Uint8Array;
@@ -1342,9 +1342,9 @@ export declare const ReplyOutcome: Readonly<{ Completed: "completed"; Refused: "
 // host ignores a key it does not know unless required_extensions names it, and
 // then refuses unsupported_feature with reason extension:<key>. guarantees
 // holds RequestGuarantee members. credential names an abstraction.credentials
-// entry of the caller's account that a hosted host may spend under. The request
-// carries no base URL, key, header or host name, and the encoded request fits
-// one 1 MiB control frame.
+// entry of the caller's account that a hosted server may spend under. The
+// request carries no base URL, key, header or host name, and the encoded
+// request fits one 1 MiB control frame.
 export interface Request {
   model: string;
   messages: Message[];
@@ -1502,11 +1502,17 @@ export declare const SelectionReason: Readonly<{ ExplicitModel: "explicit_model"
 // server name. Scalar ceilings derive from IPC-F1 and the whole observation
 // must fit one frame. This display observation is distinct from Placement's
 // local/hosted/any request filter and from content trust-domain location. A
-// relayed remote terminal passes through unchanged.
+// relayed remote terminal passes through unchanged. engine is the engine
+// package that ran the request and engine_version its build; resources are the
+// resource-table names the engine's lease held, such as card:0. Each is absent
+// when the server does not report it.
 export interface ServedBy {
   place: ServedPlace | (string & {});
   server: string;
   machine: string;
+  engine: string;
+  engineVersion: string;
+  resources: string[];
 }
 
 export type ServedPlace = (typeof ServedPlace)[keyof typeof ServedPlace];
@@ -1520,7 +1526,7 @@ export declare class ServiceError extends Error {
 export type ServiceErrorCode = (typeof ServiceErrorCode)[keyof typeof ServiceErrorCode];
 export declare const ServiceErrorCode: Readonly<{ HandlerError: "handler_error"; InvalidResult: "invalid_result"; UnknownVersion: "unknown_version"; UnknownService: "unknown_service"; UnknownMethod: "unknown_method"; WrongMode: "wrong_mode"; Internal: "internal" }>;
 
-/** Streaming text-to-speech with bounded audio deltas and a final storage reference. Operations are visible only through this profile to the account and program that started them. */
+/** Streaming text-to-speech with bounded audio deltas and a final storage reference. Requests are visible only through this service to the account and program that started them. */
 export declare class SpeechClient {
   constructor(transport: FrameTransport);
   /** Admit text-to-speech for the bound caller. Admission follows chat order for profile speech: arguments, host and wire/format support, complete rights, authorized output-write preflight, ceiling, capacity, then the profile-scoped hosted credential. Nothing leaves the service before every check passes. */
@@ -1628,7 +1634,7 @@ export interface TranscriptSegment {
 export type TranscriptUnitKind = (typeof TranscriptUnitKind)[keyof typeof TranscriptUnitKind];
 export declare const TranscriptUnitKind: Readonly<{ Segment: "segment"; Word: "word" }>;
 
-/** Prerecorded speech-to-text over an authorized content digest. Operations use the shared retained-delta lifecycle and are visible only through this profile to the account and program that started them. */
+/** Prerecorded speech-to-text over an authorized content digest. Requests use the shared retained-delta lifecycle and are visible only through this service to the account and program that started them. */
 export declare class TranscriptionClient {
   constructor(transport: FrameTransport);
   /** Admit one prerecorded transcription for the bound caller. Admission follows chat order for profile transcription: arguments, host and wire/format support, complete rights, authorized bounded content resolution and verification, ceiling, capacity, then the profile-scoped hosted credential. Nothing leaves the service before all checks pass. */

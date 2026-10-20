@@ -535,22 +535,18 @@ func (w *Window) anthropicMessages(rw http.ResponseWriter, r *http.Request, b Bo
 			"stop_reason": anthropicStop(&reply.Result), "stop_sequence": anthropicStopSequence(&reply.Result), "usage": anthropicUsage(reply.Result.Usage)})
 		return
 	}
-	flusher, _ := rw.(http.Flusher)
+	stall := streamStall(r, admission)
 	rw.Header().Set("Content-Type", "text/event-stream")
 	rw.Header().Set("Cache-Control", "no-cache")
 	rw.WriteHeader(http.StatusOK)
+	stream := newStreamWriter(w, rw, stall, admission.Request)
+	defer stream.done()
 	send := func(event string, v any) bool {
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return false
 		}
-		if _, err := fmt.Fprintf(rw, "event: %s\ndata: %s\n\n", event, raw); err != nil {
-			return false
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		return true
+		return stream.frame("event: " + event + "\ndata: " + string(raw) + "\n\n")
 	}
 	if !send("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": id, "type": "message", "role": "assistant",
 		"model": admission.Model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": map[string]any{"input_tokens": 0, "output_tokens": 0}}}) {
@@ -575,7 +571,7 @@ func (w *Window) anthropicMessages(rw http.ResponseWriter, r *http.Request, b Bo
 	// that times out on a silent read keeps the request (INF-W12).
 	progressed, answered := false, false
 	ping := func() bool { return send("ping", map[string]any{"type": "ping"}) }
-	end, ok := w.observeChat(r, b, in.Model, admission.Request, streamWaitMS, func(e wire.ChatEvent) bool {
+	end, ok := w.observeChat(r, b, in.Model, admission.Request, streamWaitMS, 0, func(e wire.ChatEvent) bool {
 		switch {
 		case e.Kind == wire.ChatEventKindProgress && e.Progress != nil:
 			progressed = true

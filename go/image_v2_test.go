@@ -94,7 +94,7 @@ func TestImageV2ExplicitAndPinnedPolicyUseImageAdmission(t *testing.T) {
 		policyRecord.Preferred != "gpt-image-1" || policyRecord.PreferredHost != "openai" || policyRecord.Selection != "preferred" {
 		t.Fatalf("policy record: %+v", policyRecord)
 	}
-	if explicitRecord.Preferred != "" || explicitRecord.PreferredHost != "" || explicitRecord.Selection != "" {
+	if explicitRecord.Preferred != explicitRecord.Model || explicitRecord.PreferredHost != "" || explicitRecord.Selection != "explicit_model" {
 		t.Fatalf("explicit record: %+v", explicitRecord)
 	}
 }

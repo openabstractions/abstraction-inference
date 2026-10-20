@@ -5434,9 +5434,9 @@ type Options struct {
 // host ignores a key it does not know unless required_extensions names it, and
 // then refuses unsupported_feature with reason extension:<key>. guarantees
 // holds RequestGuarantee members. credential names an abstraction.credentials
-// entry of the caller's account that a hosted host may spend under. The request
-// carries no base URL, key, header or host name, and the encoded request fits
-// one 1 MiB control frame.
+// entry of the caller's account that a hosted server may spend under. The
+// request carries no base URL, key, header or host name, and the encoded
+// request fits one 1 MiB control frame.
 type Request struct {
 	Model              string
 	Messages           []Message
@@ -5654,10 +5654,10 @@ type ChatToolChoice struct {
 
 // A function the model may request. name uses A-Z a-z 0-9 _ - under the
 // existing tool grammar. parameters is a JSON Schema object as JSON text.
-// Description/schema byte ceilings derive from the one-frame request governor;
-// the encoded record also fits IPC-F1. A true strict requirement is admitted
-// only when the chosen server declares the supported schema subset. OA executes
-// no tool.
+// Description/schema byte ceilings derive from the one-frame request limit; the
+// encoded record also fits IPC-F1. A true strict requirement is admitted only
+// when the chosen server declares the supported schema subset. OA executes no
+// tool.
 type ChatTool struct {
 	Name        string
 	Description string
@@ -5718,11 +5718,10 @@ type ChatBlockEnd struct {
 
 // Byte-preserved replay material for its originating wire family, never display
 // text. The 512 KiB raw byte bound is the largest power of two whose base64
-// leaves at least one quarter of IPC-F1's 1 MiB frame for envelope/block fields
-// (Architect Codex 260). Whole events also enforce their encoded ceiling.
-// Oversized or incompatible material is omitted whole, audited and named by
-// SealOmission; the answer still completes. OA never truncates or reconstructs
-// a seal.
+// leaves at least one quarter of IPC-F1's 1 MiB frame for envelope/block
+// fields. Whole events also enforce their encoded ceiling. Oversized or
+// incompatible material is omitted whole, audited and named by SealOmission;
+// the answer still completes. OA never truncates or reconstructs a seal.
 type ReasoningSeal struct {
 	Origin string
 	Bytes  []byte
@@ -5734,11 +5733,17 @@ type ReasoningSeal struct {
 // server name. Scalar ceilings derive from IPC-F1 and the whole observation
 // must fit one frame. This display observation is distinct from Placement's
 // local/hosted/any request filter and from content trust-domain location. A
-// relayed remote terminal passes through unchanged.
+// relayed remote terminal passes through unchanged. engine is the engine
+// package that ran the request and engine_version its build; resources are the
+// resource-table names the engine's lease held, such as card:0. Each is absent
+// when the server does not report it.
 type ServedBy struct {
-	Place   ServedPlace
-	Server  string
-	Machine string
+	Place         ServedPlace
+	Server        string
+	Machine       string
+	Engine        string
+	EngineVersion string
+	Resources     []string
 }
 
 // Input content under the existing text/image/tool_call/tool_result grammar,
@@ -5767,7 +5772,7 @@ type ChatReplay struct {
 	Seal  ReasoningSeal
 }
 
-// One conversation message. The existing 64-part governor includes any replay
+// One conversation message. The existing 64-part limit includes any replay
 // blocks; reasoning replay is allowed only on an assistant turn and is separate
 // from visible content. Provider-public display reasoning never becomes answer
 // or ordinary request history.
@@ -5785,20 +5790,20 @@ type ChatTarget struct {
 	SelectionPolicy string
 }
 
-// Chat content with existing message/tool/name governors and new supported
+// Chat content with existing message/tool/name limits and new supported
 // controls. Extensions retain <owner>/<name> keys up to 128 bytes; their value
-// and entry-count ceilings derive from the one-frame input governor,
-// independently enforced over the whole request. Guarantees are distinct and
-// required extensions must name present keys. For selection_policy, credential
-// stays empty and guarantees contains only distinct local_only and
-// free_capacity caller restrictions; duplicate, hosted_allowed or any other
-// inline policy guarantee is invalid. Free_capacity is retained through native
-// and remote relays and a model server without enforcement refuses before
-// effects. This restriction intersects the stored candidate and the endpoint
-// placement through the existing caller-guarantee owner. A hosted candidate
-// refuses before survey, credential or admission and never falls back to
-// another candidate. Facade service scope alone never protects model placement.
-// Stored candidates retain authority, subject to live rights and budget checks.
+// and entry-count ceilings derive from the one-frame input limit, independently
+// enforced over the whole request. Guarantees are distinct and required
+// extensions must name present keys. For selection_policy, credential stays
+// empty and guarantees contains only distinct local_only and free_capacity
+// caller restrictions; duplicate, hosted_allowed or any other inline policy
+// guarantee is invalid. Free_capacity is retained through native and remote
+// relays and a model server without enforcement refuses before effects. This
+// restriction intersects the stored candidate and the endpoint placement
+// through the existing caller-guarantee owner. A hosted candidate refuses
+// before survey, credential or admission and never falls back to another
+// candidate. Facade service scope alone never protects model placement. Stored
+// candidates retain authority, subject to live rights and budget checks.
 type ChatContent struct {
 	Messages           []ChatMessage
 	Tools              []ChatTool
@@ -6328,7 +6333,7 @@ type CeilingLimit struct {
 // name is 1..64 bytes of a-z 0-9 _ - and unique. A local host (hosted false)
 // names a local_host_kinds member as both name and kind, and the base URL of
 // that runtime on this machine, and carries no credential or ceiling. A hosted
-// host names a wire kind (router wire_kinds or <owner>/<name>@<n>), its https
+// server names a wire kind (router wire_kinds or <owner>/<name>@<n>), its https
 // or loopback http API root, the abstraction.credentials name the service
 // applies to it, and optionally that credential's ceiling. base carries no user
 // information, query or fragment.
@@ -6357,7 +6362,7 @@ type Spend struct {
 }
 
 // A configured host and the router's latest reading of it: up, or why not.
-// spend is present for a hosted host that names a credential.
+// spend is present for a hosted server that names a credential.
 type HostState struct {
 	Entry HostEntry
 	Up    bool
@@ -6385,17 +6390,18 @@ type HostChange struct {
 	Reason   string
 }
 
-// A local key minted for one program. program is the normalized absolute
-// executable path the window requires of the bound peer presenting the key, or
+// A gateway key minted for one program. program is the normalized absolute
+// executable path the gateway requires of the bound peer presenting the key, or
 // msix:<package family> for a program inside an installed package, which the
-// window compares with the family of the packaged peer presenting the key. name
-// is the abstraction.credentials record holding it as kind
+// gateway compares with the family of the packaged peer presenting the key.
+// name is the abstraction.credentials record holding it as kind
 // openabstractions/local-key@1. credential, when present, is the hosted
-// credential name the window's requests may spend under; without it the
-// window's requests are local-only. issued_unix_ms is when it was minted, in
-// milliseconds since the Unix epoch. issued_by is the operator program that
-// issued it. lost means the platform store no longer holds the key. Metadata
-// only; no field derives from the key.
+// credential name the gateway's requests may spend under; without it the
+// gateway's chat, messages and embed requests reach this machine and the
+// person's paired runtimes, and its other requests are local-only.
+// issued_unix_ms is when it was minted, in milliseconds since the Unix epoch.
+// issued_by is the operator program that issued it. lost means the platform
+// store no longer holds the key. Metadata only; no field derives from the key.
 type LocalKey struct {
 	Program      string
 	Name         string
@@ -6405,8 +6411,8 @@ type LocalKey struct {
 	State        KeyState
 }
 
-// page carries every retained local key of the receiving account, at most 256,
-// revoked ones included. Refusals carry no keys.
+// page carries every retained gateway key of the receiving account, at most
+// 256, revoked ones included. Refusals carry no keys.
 type KeyList struct {
 	Outcome ListOutcome
 	Keys    []LocalKey
@@ -6428,7 +6434,7 @@ type KeyIssued struct {
 	Record  *LocalKey
 }
 
-// applied destroys the key in the platform store; the window refuses it from
+// applied destroys the key in the platform store; the gateway refuses it from
 // the next request. unknown means the program holds no active key.
 type KeyRevoked struct {
 	Outcome EditOutcome
@@ -6443,7 +6449,7 @@ type KeyRevoked struct {
 // asked, attributed to domain; it decides nothing. route remote is a call that
 // arrived over the remote transport, whose rung names that transport. One
 // decision in journal order, at unix_ms milliseconds since the Unix epoch: an
-// ended operation, an admission refusal, or a window refusal before admission.
+// ended operation, an admission refusal, or a gateway refusal before admission.
 // Entries carry names and counts, never headers, credentials or content.
 type AuditEntry struct {
 	Sequence     int64
@@ -6504,14 +6510,14 @@ type RequestPage struct {
 	AtEnd   bool
 }
 
-// page carries the gateway window setting kept in the runtime state at
-// revision, and the window in this runtime now. open and address are the
-// setting; it is off by default and address is empty until one is set.
-// listening is true when the window accepts connections at listening_address. A
-// window opened for this process by serve runtime --gateway reads listening
-// with the setting unchanged. why names the failure when open is set and the
-// window is not listening, as listen:<detail>. Refusals carry an empty
-// revision, addresses and why, and open and listening false.
+// page carries the gateway setting kept in the runtime state at revision, and
+// the gateway in this runtime now. open and address are the setting; it is off
+// by default and address is empty until one is set. listening is true when the
+// gateway accepts connections at listening_address. A window opened for this
+// process by serve runtime --gateway reads listening with the setting
+// unchanged. why names the failure when open is set and the gateway is not
+// listening, as listen:<detail>. Refusals carry an empty revision, addresses
+// and why, and open and listening false.
 type GatewayState struct {
 	Outcome          ListOutcome
 	Revision         string
@@ -6523,11 +6529,11 @@ type GatewayState struct {
 }
 
 // applied carries the new setting revision; the runtime has opened or closed
-// the window before replying. conflict means expected_revision is not current
+// the gateway before replying. conflict means expected_revision is not current
 // and carries the current revision. invalid carries the field in reason:
 // address when it is not 127.0.0.1:<port>. unavailable carries listen:<detail>
-// in reason when the setting was written and the window could not listen. Other
-// outcomes carry an empty revision.
+// in reason when the setting was written and the gateway could not listen.
+// Other outcomes carry an empty revision.
 type GatewayChange struct {
 	Outcome  EditOutcome
 	Revision string
@@ -6687,9 +6693,10 @@ type SelectionReadV2 struct {
 // <owner>/<name>; question the pending question's id; credential the
 // credential's name; retry_after_ms the earliest useful retry in milliseconds,
 // omitted when zero. Stop asking is denied with ask none. Current carriers
-// include config@2, messages@1, registry@3, endpoint@2 and chat@3, declared in
-// config.thrift, messages.thrift, registration.thrift and inference.thrift.
-// Other services adopt it in their scheduled versions.
+// include config@2, messages@1, registry@3, endpoint@2, chat@3 and models@1,
+// declared in config.thrift, messages.thrift, registration.thrift,
+// inference.thrift and models.thrift. Other services adopt it in their
+// scheduled versions.
 type EndpointRefusalDetail struct {
 	Source       EndpointRefusalSource
 	Decision     EndpointRefusalDecision
@@ -8616,6 +8623,37 @@ func encServedBy(out []byte, v *ServedBy, depth int) []byte {
 			panic(&Refusal{Word: "bad_value", Offset: 0})
 		}
 	}
+	if n := len(v.Engine); n != 0 && (n < 1 || n > 128) {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.Engine {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if n := len(v.EngineVersion); n != 0 && (n < 1 || n > 128) {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.EngineVersion {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if n := len(v.Resources); n > 16 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, oaElement := range v.Resources {
+		if n := len(oaElement); n < 1 || n > 128 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	for _, oaElement := range v.Resources {
+		for _, c := range oaElement {
+			if c < 0x20 || c >= 0x7f && c <= 0x9f {
+				panic(&Refusal{Word: "bad_value", Offset: 0})
+			}
+		}
+	}
 	out = append(out, '{')
 	out = append(out, '\n')
 	out = pad(out, depth+1)
@@ -8637,6 +8675,33 @@ func encServedBy(out []byte, v *ServedBy, depth int) []byte {
 		out = esc(out, "machine")
 		out = append(out, ':', ' ')
 		out = esc(out, v.Machine)
+	}
+	encodedCounter.check(out, 1048576)
+	if v.Engine != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "engine")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Engine)
+	}
+	encodedCounter.check(out, 1048576)
+	if v.EngineVersion != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "engine_version")
+		out = append(out, ':', ' ')
+		out = esc(out, v.EngineVersion)
+	}
+	encodedCounter.check(out, 1048576)
+	if len(v.Resources) != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "resources")
+		out = append(out, ':', ' ')
+		out = strs(out, v.Resources, depth+1)
 	}
 	encodedCounter.check(out, 1048576)
 	out = append(out, '\n')
@@ -18036,6 +18101,36 @@ func (r *reader) decodeServedBy() (*ServedBy, error) {
 					return nil, err
 				}
 				v.Machine = x
+			case "engine":
+				if seen&8 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 8
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Engine = x
+			case "engine_version":
+				if seen&16 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 16
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.EngineVersion = x
+			case "resources":
+				if seen&32 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 32
+				x, err := r.strList()
+				if err != nil {
+					return nil, err
+				}
+				v.Resources = x
 			default:
 				if unknownKeys[key] {
 					return nil, r.refuse("duplicate_key")
@@ -18077,6 +18172,37 @@ func (r *reader) decodeServedBy() (*ServedBy, error) {
 	for _, c := range v.Machine {
 		if c < 0x20 || c >= 0x7f && c <= 0x9f {
 			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.Engine); n != 0 && (n < 1 || n > 128) {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.Engine {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.EngineVersion); n != 0 && (n < 1 || n > 128) {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.EngineVersion {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.Resources); n > 16 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, oaElement := range v.Resources {
+		if n := len(oaElement); n < 1 || n > 128 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	for _, oaElement := range v.Resources {
+		for _, c := range oaElement {
+			if c < 0x20 || c >= 0x7f && c <= 0x9f {
+				return nil, r.refuse("bad_value")
+			}
 		}
 	}
 	return v, nil
@@ -37872,7 +37998,7 @@ func (d *ChatV3Dispatcher) ServiceContract() string { return "abstraction.infere
 
 // DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
 func (d *ChatV3Dispatcher) DescribeServiceDefinitionHash() string {
-	return "sha256:429e94a3490eebdd0838af6a6c256e73236e788b6bc18cfe196c84caaed684f6"
+	return "sha256:bdf89faeb759ccccfb869294c76e2372ade6e57944050af67caab167fb039c29"
 }
 func (d *ChatV3Dispatcher) WriteFrame(frame []byte) error {
 	v, err := servicePayload(frame)

@@ -74,6 +74,7 @@ func (p *Provider) Embed(ctx context.Context, subject Subject, req wire.EmbedReq
 			TokensIn: e.Usage.Input, WallMS: p.cfg.Now().Sub(started).Milliseconds(), Domain: via.domain, Claim: via.claim}
 		if host != nil {
 			r.Host, r.Model, r.Placement = host.Name, model, servedPlace(host)
+			r.setupOf(host)
 			if host.Wire == router.WireRemote {
 				r.Domain = host.Domain
 			}

@@ -328,12 +328,16 @@ func NewJobExecution(provider *Provider, resolve JobSubjectResolver, onError fun
 	if provider != nil {
 		maxBytes = provider.cfg.MaxImageOutputBytes
 	}
+	maxVideo := int64(0)
+	if provider != nil {
+		maxVideo = provider.cfg.MaxVideoOutputBytes
+	}
 	maxEach, maxInput := int64(0), int64(0)
 	if provider != nil {
 		maxEach, maxInput = provider.cfg.MaxGeneratedImageBytes, provider.cfg.MaxImageBytes
 	}
 	backends := []durableJobBackend{
-		nativeVideoJobBackend{maxInput: maxInput, maxOutput: maxBytes},
+		nativeVideoJobBackend{maxInput: maxInput, maxOutput: maxVideo},
 		nativeImageJobBackend{maxInput: maxInput, maxEach: maxEach, maxTotal: maxBytes},
 		replicateJobBackend{client: client, maxEach: maxEach, maxTotal: maxBytes},
 	}
@@ -498,6 +502,9 @@ type inferenceJobPlan struct {
 	headers map[string]string
 	commits []ContentCommitter
 	inputs  map[string]resolvedImageInput
+	// attemptMS is a completed attempt's time from its submission to its
+	// end; zero is unknown.
+	attemptMS int64
 }
 
 func (e *JobExecution) plan(ctx context.Context, work inferenceJobWork, pin inferenceJobCheckpoint, operationID string) (inferenceJobPlan, acceptance.AcceptanceOutcome, string) {
@@ -662,9 +669,15 @@ func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork
 	// image's (INF-S7).
 	output, media, maxOutput := OutputImage, "image/*", e.provider.cfg.MaxGeneratedImageBytes
 	if work.Request.Profile == jobwire.ProfileVideo {
-		output, media, maxOutput = OutputVideo, "video/*", e.provider.cfg.MaxImageOutputBytes
+		output, media, maxOutput = OutputVideo, "video/*", videoOutputBound(work.Request.DurationMs)
+		if maxOutput > e.provider.cfg.MaxVideoOutputBytes {
+			return stop(acceptance.AcceptanceOutcomeInvalid, "output:too_large")
+		}
 	}
 	commits, ok := e.provider.prepareOutputs(ctx, subject, output, media, maxOutput, request.Count, &grants)
+	if !ok && work.Request.Profile == jobwire.ProfileVideo && grants.tooLarge {
+		return stop(acceptance.AcceptanceOutcomeInvalid, "output:too_large")
+	}
 	if !ok {
 		return stop(acceptance.AcceptanceOutcomeUnavailable, "output:unavailable")
 	}
@@ -1142,12 +1155,12 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 			}
 		}
 		if freshSubmission {
-			status, err = plan.backend.Submit(ctx, submission)
+			e.upstream(ctx, host, func(ctx context.Context) { status, err = plan.backend.Submit(ctx, submission) })
 		} else {
 			// A persisted submitting marker means the process may have reached
 			// the paid upstream before it died. Only provider reconciliation may
 			// recover it; replaying Submit can charge and produce twice.
-			status, err = plan.backend.Reconcile(ctx, submission)
+			e.upstream(ctx, host, func(ctx context.Context) { status, err = plan.backend.Reconcile(ctx, submission) })
 		}
 		if err == nil && status.Handle == "" && status.State == durableJobFailed {
 			// The upstream answered and refused: nothing runs there.
@@ -1180,7 +1193,9 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 			if backend, ok := plan.backend.(nativeImageJobBackend); ok {
 				return e.finishNativeImageCancel(ctx, store, held, work, plan, checkpoint, lease, backend)
 			}
-			if cancelErr := plan.backend.Cancel(ctx, host, checkpoint.Handle, plan.headers); errors.Is(cancelErr, errNativeImageStopUnconfirmed) {
+			var cancelErr error
+			e.upstream(ctx, host, func(ctx context.Context) { cancelErr = plan.backend.Cancel(ctx, host, checkpoint.Handle, plan.headers) })
+			if errors.Is(cancelErr, errNativeImageStopUnconfirmed) {
 				checkpoint.Failure = engineStopUnconfirmed
 				return e.finishRecorded(store, held, job.StateFailed, checkpoint, work, plan, 0, lease)
 			} else if cancelErr != nil {
@@ -1203,14 +1218,18 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 					if credentialRefused {
 						e.provider.cfg.CancelledWith(ctx, plan.subject, ImageContract, host.Credential, router.Target(host.Base))
 					}
-					if cancelErr := plan.backend.Cancel(ctx, host, checkpoint.Handle, plan.headers); cancelErr != nil && e.onError != nil {
+					var cancelErr error
+					e.upstream(ctx, host, func(ctx context.Context) { cancelErr = plan.backend.Cancel(ctx, host, checkpoint.Handle, plan.headers) })
+					if cancelErr != nil && e.onError != nil {
 						e.onError(fmt.Errorf("inference job %s: cancelling revoked work: %w", held.ID, cancelErr))
 					}
 				}
 				checkpoint.Failure = refusal
 				return e.finishRecorded(store, held, job.StateFailed, checkpoint, work, plan, 0, lease)
 			}
-			status, err = plan.backend.Poll(ctx, host, checkpoint.Handle, work.Request, plan.headers)
+			e.upstream(ctx, host, func(ctx context.Context) {
+				status, err = plan.backend.Poll(ctx, host, checkpoint.Handle, work.Request, plan.headers)
+			})
 			if err != nil {
 				return e.releaseWaitingRecorded(ctx, store, held, checkpoint, stoppedOr(serving, "upstream:unavailable"), work, plan)
 			}
@@ -1370,6 +1389,18 @@ func inferenceHostBinding(host *router.Host) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// upstream runs one backend call to host. A native transport sets no budget
+// of its own, so a native call ends within one lease and the attempt then
+// waits as for any unanswered upstream. A hosted call keeps ctx.
+func (e *JobExecution) upstream(ctx context.Context, host *router.Host, call func(context.Context)) {
+	if _, native := host.NativeTransport(); native {
+		var done context.CancelFunc
+		ctx, done = context.WithTimeout(ctx, e.leaseDuration())
+		defer done()
+	}
+	call(ctx)
+}
+
 func (e *JobExecution) pinnedHost(name string) *router.Host {
 	for _, host := range e.provider.cfg.Router.Hosts() {
 		if host.Name == name {
@@ -1408,11 +1439,12 @@ func (e *JobExecution) publish(ctx context.Context, store job.Store, held *job.R
 	var total int64
 	for _, output := range outputs {
 		size := int64(len(output.Data))
-		perOutput := e.provider.cfg.MaxGeneratedImageBytes
+		perOutput, all := e.provider.cfg.MaxGeneratedImageBytes, e.provider.cfg.MaxImageOutputBytes
 		if work.Request.Profile == jobwire.ProfileVideo {
-			perOutput = e.provider.cfg.MaxImageOutputBytes
+			perOutput = min(videoOutputBound(work.Request.DurationMs), e.provider.cfg.MaxVideoOutputBytes)
+			all = perOutput
 		}
-		if size == 0 || !generatedJobMedia(work.Request.Profile, output.MediaType) || size > perOutput || size > e.provider.cfg.MaxImageOutputBytes-total || http.DetectContentType(output.Data) != output.MediaType {
+		if size == 0 || !generatedJobMedia(work.Request.Profile, output.MediaType) || size > perOutput || size > all-total || http.DetectContentType(output.Data) != output.MediaType {
 			checkpoint.Failure = "upstream:output"
 			return e.finishRecorded(store, held, job.StateFailed, checkpoint, work, plan, 0, lease)
 		}
@@ -1533,6 +1565,9 @@ func (e *JobExecution) finishRecorded(store job.Store, held *job.Record, state j
 	}
 	if state == job.StateComplete {
 		outcome = "completed"
+		if checkpoint.SentMs > 0 && !checkpoint.Restarted {
+			plan.attemptMS = e.now().UnixMilli() - checkpoint.SentMs
+		}
 	} else if state == job.StateCancelled {
 		outcome = "cancelled"
 	}
@@ -1568,7 +1603,13 @@ func (e *JobExecution) recordJobAttempt(ctx context.Context, held *job.Record, w
 		profile = router.ProfileVideo
 	}
 	record := Record{Operation: held.ID, Profile: profile, Route: RouteNative, Account: subject.Account, Program: subject.Program,
-		Host: host, Model: model, Placement: plan.placement, Family: familyOf(model), Credential: credential, Outcome: outcome, Reason: reason, Images: images}
+		Host: host, Model: model, Placement: plan.placement, Family: familyOf(model), Credential: credential, Outcome: outcome, Reason: reason, Images: images,
+		WallMS: plan.attemptMS}
+	record.setupOf(plan.host)
+	record.Width, record.Height = parseSize(work.Request.Image.Size)
+	if profile == router.ProfileVideo {
+		record.MediaMS = work.Request.DurationMs
+	}
 	if e.provider.cfg.Ceilings != nil && credential != "" {
 		record.Ceiling = e.provider.cfg.Ceilings.State(credential)
 	}

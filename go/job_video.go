@@ -153,6 +153,20 @@ func (nativeVideoJobBackend) Cancel(ctx context.Context, host *router.Host, hand
 	return nativeCancelled(wire.NewVideoClient(transport.WithContext(ctx)).Cancel(handle))
 }
 
+// videoBytesPerSecond is the encoded rate a clip's size is estimated at,
+// 32 Mbit/s.
+const videoBytesPerSecond = 4 << 20
+
+// videoOutputFloor is the smallest bound a clip of any length is given.
+const videoOutputFloor = 64 << 20
+
+// videoOutputBound is the largest clip a video request of durationMs may
+// produce: its estimated size, at least videoOutputFloor. The store's free
+// space and maxVideo bound it at admission.
+func videoOutputBound(durationMs int64) int64 {
+	return max(videoOutputFloor, (durationMs*videoBytesPerSecond+999)/1000)
+}
+
 // nativeVideoReason is the failure word a provider's reason becomes: native:
 // followed by the reason, or native:failed when it is empty or out of bounds.
 func nativeVideoReason(reason string) string {

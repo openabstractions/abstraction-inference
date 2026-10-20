@@ -516,7 +516,7 @@ func TestInferenceJobSurvivesCallerExitAndDuplicateReturnsReceipt(t *testing.T) 
 
 func TestInferenceJobRecordWithoutSelectedHostKeepsPlacementAbsent(t *testing.T) {
 	var got Record
-	e := &JobExecution{provider: &Provider{cfg: Config{Record: func(r Record) { got = r }}}}
+	e := &JobExecution{provider: &Provider{speeds: NewSpeedBook(), cfg: Config{Now: time.Now, Record: func(r Record) { got = r }}}}
 	e.recordJobAttempt(t.Context(), &job.Record{ID: "op"}, inferenceJobWork{}, inferenceJobPlan{subject: caller}, "cancelled", "", 0)
 	if got.Host != "" || got.Placement != "" {
 		t.Fatal(got)

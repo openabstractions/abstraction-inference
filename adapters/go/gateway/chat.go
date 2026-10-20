@@ -253,7 +253,9 @@ func (w *Window) startChat(r *http.Request, b Bound, grant Grant, req wire.Reque
 		req.Content.Guarantees = []wire.ChatGuarantee{wire.ChatGuaranteeHostedAllowed}
 		ctx = inference.WithDeclaredCredential(ctx)
 	default:
-		req.Content.Guarantees = []wire.ChatGuarantee{wire.ChatGuaranteeLocalOnly}
+		// No guarantee: this machine first, then the person's paired
+		// runtimes.
+		req.Content.Guarantees = []wire.ChatGuarantee{}
 	}
 	subject := b.Subject()
 	history := w.cfg.Chat.GetChatHistoryWindow(subject)
@@ -402,19 +404,33 @@ func (w *Window) chatRefusal(b Bound, model string, admission wire.ChatAdmission
 // cancels the request when the client leaves or emit or idle fails, and
 // returns the terminal result. A completed reply that called tools leaves its
 // reasoning seals with the window for the caller and model (sealEcho).
-func (w *Window) observeChat(r *http.Request, b Bound, model, id string, waitMS int64, emit func(wire.ChatEvent) bool, idle func() bool) (*wire.ChatResult, bool) {
-	return w.observeChatWith(r, b, model, id, waitMS, emit, idle, w.cfg.Chat.ObserveV3)
+func (w *Window) observeChat(r *http.Request, b Bound, model, id string, waitMS int64, stall time.Duration, emit func(wire.ChatEvent) bool, idle func() bool) (*wire.ChatResult, bool) {
+	return w.observeChatWith(r, b, model, id, waitMS, stall, emit, idle, w.cfg.Chat.ObserveV3)
 }
 
 type chatPageReader func(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.ChatPage
 
-func (w *Window) observeChatWith(r *http.Request, b Bound, model, id string, waitMS int64, emit func(wire.ChatEvent) bool, idle func() bool, observe chatPageReader) (*wire.ChatResult, bool) {
+// Once the engine has sent output, a gap longer than stall with no further
+// output ends the request as failed with cause stalled and cancels it at the
+// engine. A zero stall leaves gaps to the caller's context.
+func (w *Window) observeChatWith(r *http.Request, b Bound, model, id string, waitMS int64, stall time.Duration, emit func(wire.ChatEvent) bool, idle func() bool, observe chatPageReader) (*wire.ChatResult, bool) {
 	subject := b.Subject()
 	cursor := int64(0)
 	var echo replyEcho
+	var output time.Time
 	observeContext := chatObservationCaller{r.Context(), b}
 	for {
-		page := observe(observeContext, subject, id, cursor, 256, 65536, waitMS)
+		wait := waitMS
+		if stall > 0 && !output.IsZero() {
+			left := stall - time.Since(output)
+			if left <= 0 {
+				w.report(fmt.Errorf("gateway: stream %s: the engine sent nothing for %v; ending the stream", id, stall))
+				w.cfg.Chat.CancelV3(r.Context(), subject, id)
+				return &wire.ChatResult{Outcome: wire.ChatResultOutcomeFailed, Cause: "stalled"}, true
+			}
+			wait = min(wait, max(left.Milliseconds(), 1))
+		}
+		page := observe(observeContext, subject, id, cursor, 256, 65536, wait)
 		if r.Context().Err() != nil {
 			w.cfg.Chat.CancelV3(r.Context(), subject, id)
 			return nil, false
@@ -431,6 +447,9 @@ func (w *Window) observeChatWith(r *http.Request, b Bound, model, id string, wai
 		for _, e := range page.Events {
 			if e.Kind == wire.ChatEventKindPart && e.Part != nil {
 				echo.add(e.Part)
+			}
+			if e.Kind != wire.ChatEventKindProgress {
+				output = time.Now()
 			}
 			if e.Kind == wire.ChatEventKindEnd && e.End != nil {
 				if e.End.Outcome == wire.ChatResultOutcomeCompleted {
@@ -458,7 +477,7 @@ func (w *Window) foldChat(r *http.Request, b Bound, model, id string) (client.Ch
 
 func (w *Window) foldChatWith(r *http.Request, b Bound, model, id string, observe chatPageReader) (client.ChatV3Reply, bool) {
 	fold := client.NewFoldV3(true, 0)
-	end, ok := w.observeChatWith(r, b, model, id, answerWaitMS, func(e wire.ChatEvent) bool {
+	end, ok := w.observeChatWith(r, b, model, id, answerWaitMS, 0, func(e wire.ChatEvent) bool {
 		if err := fold.Add(e); err != nil {
 			w.report(fmt.Errorf("gateway: fold %s: %w", id, err))
 		}

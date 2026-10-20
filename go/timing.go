@@ -77,6 +77,9 @@ type ExecutionPreparation struct {
 	Reason string
 	Ready  bool
 	Timing PreparationTiming
+	// Resources are the resource-table names the engine's lease holds for
+	// the request, such as card:0; empty when the server does not report them.
+	Resources []string
 }
 
 // PreparationTiming carries only facts owned by model loading/restoration.

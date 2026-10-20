@@ -497,19 +497,13 @@ func (w *Window) openAIChat(rw http.ResponseWriter, r *http.Request, b Bound, gr
 			"usage":   openAIUsage(reply.Result.Usage)})
 		return
 	}
-	flusher, _ := rw.(http.Flusher)
+	stall := streamStall(r, admission)
 	rw.Header().Set("Content-Type", "text/event-stream")
 	rw.Header().Set("Cache-Control", "no-cache")
 	rw.WriteHeader(http.StatusOK)
-	write := func(frame string) bool {
-		if _, err := fmt.Fprint(rw, frame); err != nil {
-			return false
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		return true
-	}
+	stream := newStreamWriter(w, rw, stall, admission.Request)
+	defer stream.done()
+	write := stream.frame
 	send := func(v any) bool {
 		raw, err := json.Marshal(v)
 		if err != nil {
@@ -530,7 +524,7 @@ func (w *Window) openAIChat(rw http.ResponseWriter, r *http.Request, b Bound, gr
 	// that times out on a silent read keeps the request (INF-W12).
 	progress, answered := "", false
 	toolIndex := map[int64]int{}
-	end, ok := w.observeChat(r, b, in.Model, admission.Request, streamWaitMS, func(e wire.ChatEvent) bool {
+	end, ok := w.observeChat(r, b, in.Model, admission.Request, streamWaitMS, 0, func(e wire.ChatEvent) bool {
 		switch {
 		case e.Kind == wire.ChatEventKindProgress && e.Progress != nil:
 			progress = ": " + progressLine(e.Progress) + "\n\n"

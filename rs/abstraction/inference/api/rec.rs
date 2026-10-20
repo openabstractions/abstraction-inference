@@ -2346,9 +2346,9 @@ pub struct Options {
 /// values; a host ignores a key it does not know unless required_extensions
 /// names it, and then refuses unsupported_feature with reason extension:<key>.
 /// guarantees holds RequestGuarantee members. credential names an
-/// abstraction.credentials entry of the caller's account that a hosted host may
-/// spend under. The request carries no base URL, key, header or host name, and
-/// the encoded request fits one 1 MiB control frame.
+/// abstraction.credentials entry of the caller's account that a hosted server
+/// may spend under. The request carries no base URL, key, header or host name,
+/// and the encoded request fits one 1 MiB control frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub model: ::std::string::String,
@@ -2582,7 +2582,7 @@ pub struct ChatToolChoice {
 
 /// A function the model may request. name uses A-Z a-z 0-9 _ - under the
 /// existing tool grammar. parameters is a JSON Schema object as JSON text.
-/// Description/schema byte ceilings derive from the one-frame request governor;
+/// Description/schema byte ceilings derive from the one-frame request limit;
 /// the encoded record also fits IPC-F1. A true strict requirement is admitted
 /// only when the chosen server declares the supported schema subset. OA
 /// executes no tool.
@@ -2653,10 +2653,10 @@ pub struct ChatBlockEnd {
 /// Byte-preserved replay material for its originating wire family, never
 /// display text. The 512 KiB raw byte bound is the largest power of two whose
 /// base64 leaves at least one quarter of IPC-F1's 1 MiB frame for
-/// envelope/block fields (Architect Codex 260). Whole events also enforce their
-/// encoded ceiling. Oversized or incompatible material is omitted whole,
-/// audited and named by SealOmission; the answer still completes. OA never
-/// truncates or reconstructs a seal.
+/// envelope/block fields. Whole events also enforce their encoded ceiling.
+/// Oversized or incompatible material is omitted whole, audited and named by
+/// SealOmission; the answer still completes. OA never truncates or reconstructs
+/// a seal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReasoningSeal {
     pub origin: ::std::string::String,
@@ -2669,12 +2669,18 @@ pub struct ReasoningSeal {
 /// model server name. Scalar ceilings derive from IPC-F1 and the whole
 /// observation must fit one frame. This display observation is distinct from
 /// Placement's local/hosted/any request filter and from content trust-domain
-/// location. A relayed remote terminal passes through unchanged.
+/// location. A relayed remote terminal passes through unchanged. engine is the
+/// engine package that ran the request and engine_version its build; resources
+/// are the resource-table names the engine's lease held, such as card:0. Each
+/// is absent when the server does not report it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServedBy {
     pub place: ::std::string::String,
     pub server: ::std::string::String,
     pub machine: ::std::string::String,
+    pub engine: ::std::string::String,
+    pub engine_version: ::std::string::String,
+    pub resources: ::std::vec::Vec<::std::string::String>,
 }
 
 /// Input content under the existing text/image/tool_call/tool_result grammar,
@@ -2705,7 +2711,7 @@ pub struct ChatReplay {
     pub seal: ReasoningSeal,
 }
 
-/// One conversation message. The existing 64-part governor includes any replay
+/// One conversation message. The existing 64-part limit includes any replay
 /// blocks; reasoning replay is allowed only on an assistant turn and is
 /// separate from visible content. Provider-public display reasoning never
 /// becomes answer or ordinary request history.
@@ -2725,9 +2731,9 @@ pub struct ChatTarget {
     pub selection_policy: ::std::string::String,
 }
 
-/// Chat content with existing message/tool/name governors and new supported
+/// Chat content with existing message/tool/name limits and new supported
 /// controls. Extensions retain <owner>/<name> keys up to 128 bytes; their value
-/// and entry-count ceilings derive from the one-frame input governor,
+/// and entry-count ceilings derive from the one-frame input limit,
 /// independently enforced over the whole request. Guarantees are distinct and
 /// required extensions must name present keys. For selection_policy, credential
 /// stays empty and guarantees contains only distinct local_only and
@@ -3303,8 +3309,8 @@ pub struct CeilingLimit {
 /// invalid. name is 1..64 bytes of a-z 0-9 _ - and unique. A local host (hosted
 /// false) names a local_host_kinds member as both name and kind, and the base
 /// URL of that runtime on this machine, and carries no credential or ceiling. A
-/// hosted host names a wire kind (router wire_kinds or <owner>/<name>@<n>), its
-/// https or loopback http API root, the abstraction.credentials name the
+/// hosted server names a wire kind (router wire_kinds or <owner>/<name>@<n>),
+/// its https or loopback http API root, the abstraction.credentials name the
 /// service applies to it, and optionally that credential's ceiling. base
 /// carries no user information, query or fragment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3334,7 +3340,7 @@ pub struct Spend {
 }
 
 /// A configured host and the router's latest reading of it: up, or why not.
-/// spend is present for a hosted host that names a credential.
+/// spend is present for a hosted server that names a credential.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostState {
     pub entry: HostEntry,
@@ -3365,17 +3371,18 @@ pub struct HostChange {
     pub reason: ::std::string::String,
 }
 
-/// A local key minted for one program. program is the normalized absolute
-/// executable path the window requires of the bound peer presenting the key, or
-/// msix:<package family> for a program inside an installed package, which the
-/// window compares with the family of the packaged peer presenting the key.
-/// name is the abstraction.credentials record holding it as kind
+/// A gateway key minted for one program. program is the normalized absolute
+/// executable path the gateway requires of the bound peer presenting the key,
+/// or msix:<package family> for a program inside an installed package, which
+/// the gateway compares with the family of the packaged peer presenting the
+/// key. name is the abstraction.credentials record holding it as kind
 /// openabstractions/local-key@1. credential, when present, is the hosted
-/// credential name the window's requests may spend under; without it the
-/// window's requests are local-only. issued_unix_ms is when it was minted, in
-/// milliseconds since the Unix epoch. issued_by is the operator program that
-/// issued it. lost means the platform store no longer holds the key. Metadata
-/// only; no field derives from the key.
+/// credential name the gateway's requests may spend under; without it the
+/// gateway's chat, messages and embed requests reach this machine and the
+/// person's paired runtimes, and its other requests are local-only.
+/// issued_unix_ms is when it was minted, in milliseconds since the Unix epoch.
+/// issued_by is the operator program that issued it. lost means the platform
+/// store no longer holds the key. Metadata only; no field derives from the key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalKey {
     pub program: ::std::string::String,
@@ -3386,8 +3393,8 @@ pub struct LocalKey {
     pub state: KeyState,
 }
 
-/// page carries every retained local key of the receiving account, at most 256,
-/// revoked ones included. Refusals carry no keys.
+/// page carries every retained gateway key of the receiving account, at most
+/// 256, revoked ones included. Refusals carry no keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyList {
     pub outcome: ListOutcome,
@@ -3411,7 +3418,7 @@ pub struct KeyIssued {
     pub record: ::std::option::Option<LocalKey>,
 }
 
-/// applied destroys the key in the platform store; the window refuses it from
+/// applied destroys the key in the platform store; the gateway refuses it from
 /// the next request. unknown means the program holds no active key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyRevoked {
@@ -3427,8 +3434,9 @@ pub struct KeyRevoked {
 /// asked, attributed to domain; it decides nothing. route remote is a call that
 /// arrived over the remote transport, whose rung names that transport. One
 /// decision in journal order, at unix_ms milliseconds since the Unix epoch: an
-/// ended operation, an admission refusal, or a window refusal before admission.
-/// Entries carry names and counts, never headers, credentials or content.
+/// ended operation, an admission refusal, or a gateway refusal before
+/// admission. Entries carry names and counts, never headers, credentials or
+/// content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditEntry {
     pub sequence: i64,
@@ -3493,14 +3501,14 @@ pub struct RequestPage {
     pub at_end: bool,
 }
 
-/// page carries the gateway window setting kept in the runtime state at
-/// revision, and the window in this runtime now. open and address are the
-/// setting; it is off by default and address is empty until one is set.
-/// listening is true when the window accepts connections at listening_address.
-/// A window opened for this process by serve runtime --gateway reads listening
-/// with the setting unchanged. why names the failure when open is set and the
-/// window is not listening, as listen:<detail>. Refusals carry an empty
-/// revision, addresses and why, and open and listening false.
+/// page carries the gateway setting kept in the runtime state at revision, and
+/// the gateway in this runtime now. open and address are the setting; it is off
+/// by default and address is empty until one is set. listening is true when the
+/// gateway accepts connections at listening_address. A window opened for this
+/// process by serve runtime --gateway reads listening with the setting
+/// unchanged. why names the failure when open is set and the gateway is not
+/// listening, as listen:<detail>. Refusals carry an empty revision, addresses
+/// and why, and open and listening false.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatewayState {
     pub outcome: ListOutcome,
@@ -3513,10 +3521,10 @@ pub struct GatewayState {
 }
 
 /// applied carries the new setting revision; the runtime has opened or closed
-/// the window before replying. conflict means expected_revision is not current
+/// the gateway before replying. conflict means expected_revision is not current
 /// and carries the current revision. invalid carries the field in reason:
 /// address when it is not 127.0.0.1:<port>. unavailable carries listen:<detail>
-/// in reason when the setting was written and the window could not listen.
+/// in reason when the setting was written and the gateway could not listen.
 /// Other outcomes carry an empty revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatewayChange {
@@ -5530,6 +5538,21 @@ fn enc_served_by(out: &mut ::std::vec::Vec<u8>, v: &ServedBy, depth: i32) {
     let n = v.machine.len();
     if n != 0 && !(1..=1048576).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     if v.machine.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.engine.len();
+    if n != 0 && !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.engine.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.engine_version.len();
+    if n != 0 && !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.engine_version.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.resources.len();
+    if n > 16 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.resources.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    for oa_element in v.resources.iter() {
+    if oa_element.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
     out.push(b'{');
     out.push(b'\n');
     pad(out, depth + 1);
@@ -5551,6 +5574,33 @@ fn enc_served_by(out: &mut ::std::vec::Vec<u8>, v: &ServedBy, depth: i32) {
         esc(out, "machine");
         out.extend_from_slice(b": ");
         esc(out, &v.machine);
+    }
+    encoded_counter.check(out, 1048576);
+    if !v.engine.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "engine");
+        out.extend_from_slice(b": ");
+        esc(out, &v.engine);
+    }
+    encoded_counter.check(out, 1048576);
+    if !v.engine_version.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "engine_version");
+        out.extend_from_slice(b": ");
+        esc(out, &v.engine_version);
+    }
+    encoded_counter.check(out, 1048576);
+    if !v.resources.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "resources");
+        out.extend_from_slice(b": ");
+        strs(out, &v.resources, depth + 1);
     }
     encoded_counter.check(out, 1048576);
     out.push(b'\n');
@@ -12700,6 +12750,9 @@ fn decode_served_by(r: &mut Reader) -> ::std::result::Result<ServedBy, Refusal> 
     let mut field_place: ::std::string::String = ::std::default::Default::default();
     let mut field_server: ::std::string::String = ::std::default::Default::default();
     let mut field_machine: ::std::string::String = ::std::default::Default::default();
+    let mut field_engine: ::std::string::String = ::std::default::Default::default();
+    let mut field_engine_version: ::std::string::String = ::std::default::Default::default();
+    let mut field_resources: ::std::vec::Vec<::std::string::String> = ::std::default::Default::default();
     let mut unknown_keys: ::std::collections::BTreeMap<::std::string::String, bool> = ::std::collections::BTreeMap::new();
     let mut seen: u32 = 0;
     r.skip_ws();
@@ -12738,6 +12791,27 @@ fn decode_served_by(r: &mut Reader) -> ::std::result::Result<ServedBy, Refusal> 
                     seen |= 4;
                     field_machine = r.string()?;
                 }
+                "engine" => {
+                    if seen & 8 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 8;
+                    field_engine = r.string()?;
+                }
+                "engine_version" => {
+                    if seen & 16 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 16;
+                    field_engine_version = r.string()?;
+                }
+                "resources" => {
+                    if seen & 32 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 32;
+                    field_resources = r.str_list()?;
+                }
                 _ => {
                     if unknown_keys.insert(key, true).is_some() { return r.refuse("duplicate_key"); }
                     r.skip_value()?;
@@ -12764,10 +12838,28 @@ fn decode_served_by(r: &mut Reader) -> ::std::result::Result<ServedBy, Refusal> 
     let n = field_machine.len();
     if n != 0 && !(1..=1048576).contains(&n) { return r.refuse("bad_value"); }
     if field_machine.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    let n = field_engine.len();
+    if n != 0 && !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    if field_engine.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    let n = field_engine_version.len();
+    if n != 0 && !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    if field_engine_version.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    let n = field_resources.len();
+    if n > 16 { return r.refuse("bad_value"); }
+    for oa_element in field_resources.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    for oa_element in field_resources.iter() {
+    if oa_element.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    }
     Ok(ServedBy {
         place: field_place,
         server: field_server,
         machine: field_machine,
+        engine: field_engine,
+        engine_version: field_engine_version,
+        resources: field_resources,
     })
 }
 
@@ -28684,11 +28776,12 @@ fn service_exchange_timed<T: FrameTransport>(transport: &T, mut request: OAServi
 /// [Chat](https://openabstractions.github.io/reference.html#concept-inference.chat-service).
 /// Model calls performed by the receiving runtime for the bound caller.
 /// Operations are visible only to the account and program that started them.
-/// Every request to a hosted host carries headers from abstraction.credentials
-/// applier@1 applied for the bound caller, sent once and kept out of every
-/// reply, delta, record and log. Caller exit cancels: an operation nobody
-/// observes for idle_ms is closed, because a stream nobody reads is spend. A
-/// decision point that cannot answer reads unavailable, never permission.
+/// Every request to a hosted server carries headers from
+/// abstraction.credentials applier@1 applied for the bound caller, sent once
+/// and kept out of every reply, delta, record and log. Caller exit cancels: an
+/// operation nobody observes for idle_ms is closed, because a stream nobody
+/// reads is spend. A decision point that cannot answer reads unavailable, never
+/// permission.
 pub trait Chat {
     type Error;
     /// Admit one model call for the bound caller and begin it. In order:
@@ -28698,7 +28791,7 @@ pub trait Chat {
     /// abstraction.inference/complete on host:<name> (not_permitted, or
     /// unavailable when the decision point cannot answer), the credential's
     /// ceiling (budget_exceeded), the caller's concurrent operations
-    /// (exhausted), then for a hosted host the credentials applier
+    /// (exhausted), then for a hosted server the credentials applier
     /// (not_permitted or unavailable). Nothing leaves the service before every
     /// check passes. Deltas are observed with Observe.
     fn start(&self, request: Request) -> ::std::result::Result<Admission, Self::Error>;
@@ -28936,7 +29029,7 @@ impl<T: FrameTransport> ChatV2 for ChatV2Client<T> {
     }
 }
 
-/// The final-form chat seat, native or paired through the same capability API.
+/// The chat service, native or paired through the same capability API.
 /// Discovery/select/fallback happens before dispatch; an accepted operation,
 /// possible send or partial stream never authorizes retry or weaker fallback.
 /// New events and types are reachable only through this version; native
@@ -29088,9 +29181,8 @@ impl<T: FrameTransport> ChatV3 for ChatV3Client<T> {
 }
 
 /// The first request of a conversation on a local model waits for its whole
-/// prompt to be evaluated: OpenCode's Local assistant's first answer on
-/// Qwen3.6-35B-A3B took 10.6-12 s, against 3.6 s with its fixed prefix
-/// evaluated ahead (research/live-runs/2026-10-02-demo-model-opencode.md).
+/// prompt to be evaluated: a coding assistant's first answer on a local 35B
+/// model took 10.6-12 s, against 3.6 s with its fixed prefix evaluated ahead.
 /// Preload lets an application have its own prefix evaluated before it sends
 /// that request. Only a server whose provider evaluates prefixes serves it;
 /// every other host answers unsupported_feature.
@@ -29153,7 +29245,7 @@ impl<T: FrameTransport> Preloader for PreloaderClient<T> {
 }
 
 /// Text embeddings computed by a host the receiving runtime picks, for the
-/// bound caller. Every request to a hosted host carries headers from
+/// bound caller. Every request to a hosted server carries headers from
 /// abstraction.credentials applier@1 applied once for the bound caller and kept
 /// out of every reply, record and log. A decision point that cannot answer
 /// reads unavailable, never permission.
@@ -29165,7 +29257,7 @@ pub trait Embedder {
     /// (no_host), the host's wire (unsupported_feature), the rights decision
     /// for abstraction.inference/complete on host:<name> (not_permitted, or
     /// unavailable), the credential's ceiling (budget_exceeded), then for a
-    /// hosted host the credentials applier with consumer
+    /// hosted server the credentials applier with consumer
     /// abstraction.inference/embed@1. Nothing leaves the service before every
     /// check passes. The call returns when the host replies.
     fn embed(&self, request: EmbedRequest) -> ::std::result::Result<Embeddings, Self::Error>;
@@ -29211,9 +29303,9 @@ impl<T: FrameTransport> Embedder for EmbedderClient<T> {
     }
 }
 
-/// Prerecorded speech-to-text over an authorized content digest. Operations use
+/// Prerecorded speech-to-text over an authorized content digest. Requests use
 /// the shared retained-delta lifecycle and are visible only through this
-/// profile to the account and program that started them.
+/// service to the account and program that started them.
 pub trait Transcription {
     type Error;
     /// Admit one prerecorded transcription for the bound caller. Admission
@@ -29349,8 +29441,8 @@ impl<T: FrameTransport> Transcription for TranscriptionClient<T> {
 }
 
 /// Streaming text-to-speech with bounded audio deltas and a final storage
-/// reference. Operations are visible only through this profile to the account
-/// and program that started them.
+/// reference. Requests are visible only through this service to the account and
+/// program that started them.
 pub trait Speech {
     type Error;
     /// Admit text-to-speech for the bound caller. Admission follows chat order
@@ -29646,8 +29738,8 @@ impl<T: FrameTransport> Live for LiveClient<T> {
 }
 
 /// Image generation and edit with authorized digest inputs, bounded progress
-/// and typed result deliveries. Operations are visible only through this
-/// profile to the account and program that started them.
+/// and typed result deliveries. Requests are visible only through this service
+/// to the account and program that started them.
 pub trait Image {
     type Error;
     /// Admit image generation or edit for the bound caller. Admission checks
@@ -29991,10 +30083,10 @@ impl<T: FrameTransport> Video for VideoClient<T> {
     }
 }
 
-/// Administer the runtime's inference hosts, the gateway window and its local
-/// keys, and read the inference audit. Each call is a rights decision for the
-/// bound operator subject; same-account identity alone grants nothing. A
-/// decision point that cannot answer reads unavailable.
+/// Administer the runtime's inference hosts, the gateway and its gateway keys,
+/// and read the inference audit. Each call is a rights decision for the bound
+/// operator subject; same-account identity alone grants nothing. A decision
+/// point that cannot answer reads unavailable.
 pub trait Operator {
     type Error;
     /// Read the configured hosts, their router state and each hosted
@@ -30004,7 +30096,7 @@ pub trait Operator {
     /// Conditionally add one host, kept as a registry declaration of role host.
     /// Gated by host.manage. For the bound operator program and the runtime's
     /// other operator programs it also writes the permit rule
-    /// abstraction.inference/complete on host:<name>, and for a hosted host
+    /// abstraction.inference/complete on host:<name>, and for a hosted server
     /// with a credential it writes the runtime's own permit rule
     /// abstraction.credentials/apply on credential:<name>, which the router's
     /// listing reads need. Existing rules are left as they are.
@@ -30013,17 +30105,17 @@ pub trait Operator {
     /// end. Gated by host.manage. A host the installation or a product declared
     /// is disabled by name instead of removed. Rules are left as they are.
     fn remove_host(&self, expected_revision: ::std::string::String, name: ::std::string::String) -> ::std::result::Result<HostChange, Self::Error>;
-    /// Read the local keys of the receiving account. Gated by
+    /// Read the gateway keys of the receiving account. Gated by
     /// abstraction.inference/key.issue on resource account.
     fn keys(&self) -> ::std::result::Result<KeyList, Self::Error>;
-    /// Mint a local key for program, an absolute executable path, and hold it
+    /// Mint a gateway key for program, an absolute executable path, and hold it
     /// in the platform store. credential, when not empty, names the hosted
-    /// credential the window's requests for that program may spend under. Gated
-    /// by key.issue. The key grants nothing: the window still binds the peer,
-    /// requires that program, and decides abstraction.inference/complete and
-    /// credentials apply for it.
+    /// credential the gateway's requests for that program may spend under.
+    /// Gated by key.issue. The key grants nothing: the gateway still binds the
+    /// peer, requires that program, and decides abstraction.inference/complete
+    /// and credentials apply for it.
     fn issue_key(&self, program: ::std::string::String, credential: ::std::string::String) -> ::std::result::Result<KeyIssued, Self::Error>;
-    /// Destroy the active local key of program. Gated by key.issue.
+    /// Destroy the active gateway key of program. Gated by key.issue.
     fn revoke_key(&self, program: ::std::string::String) -> ::std::result::Result<KeyRevoked, Self::Error>;
     /// Read retained inference decisions from both routes. Gated by
     /// abstraction.inference/audit.read on resource account. cursor 0 starts at
@@ -30034,15 +30126,14 @@ pub trait Operator {
     /// Gated by abstraction.inference/audit.read on resource account. cursor 0
     /// starts at the oldest retained entry; max_entries is 1..256.
     fn requests(&self, cursor: i64, max_entries: i64) -> ::std::result::Result<RequestPage, Self::Error>;
-    /// Read the gateway window setting and whether the window listens now.
-    /// Gated by abstraction.inference/host.manage on resource account.
+    /// Read the gateway setting and whether the gateway listens now. Gated by
+    /// abstraction.inference/host.manage on resource account.
     fn gateway(&self) -> ::std::result::Result<GatewayState, Self::Error>;
-    /// Conditionally write the gateway window setting to the runtime state and
-    /// apply it to the running runtime: open listens on address, and closed
-    /// stops the listener and every window connection. address is
-    /// 127.0.0.1:<port>; empty keeps the recorded address when opening, and
-    /// 127.0.0.1:8793 when none is recorded. The setting survives a restart.
-    /// Gated by host.manage.
+    /// Conditionally write the gateway setting to the runtime state and apply
+    /// it to the running runtime: open listens on address, and closed stops the
+    /// listener and every gateway connection. address is 127.0.0.1:<port>;
+    /// empty keeps the recorded address when opening, and 127.0.0.1:8793 when
+    /// none is recorded. The setting survives a restart. Gated by host.manage.
     fn set_gateway(&self, expected_revision: ::std::string::String, open: bool, address: ::std::string::String) -> ::std::result::Result<GatewayChange, Self::Error>;
     /// Read the Ollama surface setting, whether port 11434 is free and whether
     /// OA holds it now. Gated by abstraction.inference/host.manage on resource

@@ -17,7 +17,6 @@ import (
 	"slices"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	identity "github.com/openabstractions/abstraction-identity"
@@ -285,14 +284,29 @@ type Record struct {
 	// policy's choice (INF-R1). Preferred is the policy's first model.
 	// PreferredHost is the host that served it, or after a fallback the hosts
 	// known unavailable for it, comma-separated. Selection is the selection
-	// reason word. Host and Model always name the route that ran. All three
-	// are empty for an explicit model request.
+	// reason word. Host and Model always name the route that ran. For an explicit
+	// model request Preferred is the asked model and Selection is explicit_model.
 	Preferred     string
 	PreferredHost string
 	Selection     string
 	// ChatInputSize is the optional numbers-only input measurement for an
 	// attested native chat@3 operation. Its estimates are separate from usage.
 	ChatInputSize *chatInputSize `json:"-"`
+	// Engine and EngineVersion name the engine package that served the
+	// request and its build, when its host reports one engine.
+	Engine, EngineVersion string `json:"-"`
+	// ModelDigest is the served model's content digest, when its host
+	// names one.
+	ModelDigest string `json:"-"`
+	// Resources are the resource-table names the engine's lease held.
+	Resources []string `json:"-"`
+	// Width, Height, Steps and FPS are the output shape a picture or video
+	// request asked for; zero is unknown.
+	Width, Height, Steps, FPS int32 `json:"-"`
+	// MediaMS is the audio or video length a request produced or read.
+	MediaMS int64 `json:"-"`
+	// FirstOutputMS is the time from the engine call to its first output.
+	FirstOutputMS *int64 `json:"-"`
 }
 
 // selectionNote is a named policy's choice, carried from selection into the
@@ -314,6 +328,13 @@ type Config struct {
 	// provider name. Blank leaves chat@3 unavailable until bound.
 	ChatLogicalOwner string
 	Router           *router.Router
+	// PairedReach says whether a request with neither local-only@1 nor
+	// hosted-allowed@1 may run on one of the person's paired runtimes
+	//. Read with ask false it answers without asking: a pairing
+	// that predates the sending side's consent reads PairedUnasked. Read
+	// with ask true it asks the person once for such a pairing and records
+	// the answer. Nil admits no paired runtime without hosted-allowed@1.
+	PairedReach func(ctx context.Context, host *router.Host, ask bool) PairedConsent
 	Decide           Decider
 	Apply            Applier
 	// Standing decides again, asking nobody, whether the subject of a
@@ -334,14 +355,6 @@ type Config struct {
 	// ImageEngineHost is the exact router declaration served by ImageEngine.
 	// A local callback must never execute a different selected engine host.
 	ImageEngineHost *router.Host
-	// ComfyRecipes contains immutable provider-private graphs attached to current
-	// local declarations. ValidateComfyBinding must recheck registration identity
-	// and base before readiness and before submission; it never grants authority.
-	ComfyRecipes         []ComfyRecipeBinding
-	ValidateComfyBinding func(context.Context, string, string) bool
-	// ValidateHostBinding rechecks binding ID, engine kind and base. Legacy
-	// protocol-specific validation must also pass when explicitly supplied.
-	ValidateHostBinding func(context.Context, string, string, string) bool
 	// Waiting names why a model no host here serves for a profile is on its
 	// way, such as approval:pending for a declaration waiting for the
 	// person's Keep; "" when nothing names it. A refusal then carries this
@@ -391,6 +404,9 @@ type Config struct {
 	// WaitExecution prepares an accepted chat operation using its own lifetime.
 	// Admission authority remains in Admit. Nil starts the adapter immediately.
 	WaitExecution func(context.Context, *router.Host, string) ExecutionPreparation
+	// SpeedsPath is the file the provider keeps its measured speeds in, so
+	// they outlast a restart. Empty keeps them in memory only.
+	SpeedsPath string
 	// ResolveContent reads image digests after host authorization and before
 	// credentials or an upstream request. It is required by requests that use
 	// vision@1 and receives the original bound caller.
@@ -426,6 +442,10 @@ type Config struct {
 	MaxGeneratedImageBytes int64
 	// MaxImageOutputBytes bounds all generated images in one operation; default 64 MiB.
 	MaxImageOutputBytes int64
+	// MaxVideoOutputBytes bounds one generated video clip, which the job
+	// executor writes to the content store; default 512 MiB, the clip is
+	// held in memory until it is stored.
+	MaxVideoOutputBytes int64
 	// Ceilings holds per-credential limits and counts; nil means none.
 	Ceilings *Ceilings
 	// Record receives one record per ended operation and per admission refusal.
@@ -476,7 +496,6 @@ type Config struct {
 // Provider serves chat@1 for bound subjects.
 type Provider struct {
 	chat3History     *chat3History
-	comfyRecipes     atomic.Pointer[comfyRecipeSet]
 	cfg              Config
 	hostedHTTP       *http.Client
 	hostedSingleSend bool
@@ -497,6 +516,8 @@ type Provider struct {
 	// forgotten advances each time the watch forgets an operation
 	// (AwaitBindingOperations).
 	forgotten *watch.Gate
+	// speeds is how fast each setup ran on the requests this provider served.
+	speeds *SpeedBook
 }
 
 // admittedHTTP fixes the transport before features, rights, and effect checks.
@@ -543,9 +564,6 @@ func New(cfg Config) (*Provider, error) {
 	case hostedHTTP == nil:
 		hostedHTTP = &http.Client{}
 	}
-	if err := validateComfyRecipes(&cfg); err != nil {
-		return nil, err
-	}
 	if err := validateEngineHosts(&cfg); err != nil {
 		return nil, err
 	}
@@ -566,6 +584,9 @@ func New(cfg Config) (*Provider, error) {
 	}
 	if cfg.MaxImageOutputBytes <= 0 {
 		cfg.MaxImageOutputBytes = 64 << 20
+	}
+	if cfg.MaxVideoOutputBytes <= 0 {
+		cfg.MaxVideoOutputBytes = 512 << 20
 	}
 	if cfg.Retention <= 0 {
 		cfg.Retention = time.Minute
@@ -590,7 +611,7 @@ func New(cfg Config) (*Provider, error) {
 		cfg.Now = time.Now
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	p := &Provider{cfg: cfg, hostedHTTP: hostedHTTP, hostedSingleSend: cfg.SingleSend, ops: map[string]*operation{},
+	p := &Provider{speeds: OpenSpeedBook(cfg.SpeedsPath), cfg: cfg, hostedHTTP: hostedHTTP, hostedSingleSend: cfg.SingleSend, ops: map[string]*operation{},
 		pendingStarts: map[*operation]struct{}{},
 		pendingModels: map[string]int{}, pendingSubjects: map[Subject]int{}, ctx: ctx, stop: stop, done: make(chan struct{}), watchKick: make(chan struct{}, 1),
 		forgotten: watch.NewGate(forgottenWaiters)}
@@ -640,13 +661,14 @@ func validateEngineHosts(cfg *Config) error {
 }
 
 // Close cancels every unended operation, waits for their upstream requests to
-// close, and stops the watchdog.
+// close, stops the watchdog, and waits for the speed file's last write.
 func (p *Provider) Close() error {
 	p.mu.Lock()
 	p.stop()
 	p.mu.Unlock()
 	<-p.done
 	p.runs.Wait()
+	p.speeds.Flush()
 	return nil
 }
 
@@ -657,6 +679,7 @@ func (p *Provider) report(err error) {
 }
 
 func (p *Provider) record(r Record) {
+	p.noteSpeed(r)
 	if p.cfg.Record != nil {
 		p.cfg.Record(r)
 	}
@@ -744,10 +767,14 @@ type selectedRoute struct {
 	hostVoice bool
 }
 
-// noteOf is the selection a route carries; an explicit request carries none.
-func noteOf(selected *selectedRoute) selectionNote {
+// noteOf is the selection a route carries. An explicit request records the
+// model it asked for as preferred, with the explicit_model reason.
+func noteOf(selected *selectedRoute, asked string) selectionNote {
 	if selected == nil {
-		return selectionNote{}
+		if asked == "" {
+			return selectionNote{}
+		}
+		return selectionNote{preferred: asked, reason: wire.SelectionReasonExplicitModel}
 	}
 	return selected.note
 }
@@ -763,7 +790,7 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 		if state, _ := ctx.Value(chat3RunKey{}).(*chat3Run); state != nil {
 			r.ChatVersion = 3
 		}
-		noteOf(selected).apply(&r)
+		noteOf(selected, req.Model).apply(&r)
 		if host != nil {
 			r.Host, r.Model, r.Placement = host.Name, model, servedPlace(host)
 			if host.Wire == router.WireRemote {
@@ -880,7 +907,7 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 			return refuse(wire.StartOutcomeUnavailable, "capacity", host, model)
 		}
 		op := newOperation(id, subject, host, model, "", p.cfg.RetainedDeltas, started)
-		op.chat3, op.cache, op.route, op.selection = chat3, cacheBinding, via, noteOf(selected)
+		op.chat3, op.cache, op.route, op.selection = chat3, cacheBinding, via, noteOf(selected, req.Model)
 		if activate {
 			chat3.activation = activation
 		}
@@ -952,7 +979,7 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 	op.http = upstream
 	op.chat3 = chat3
 	op.cache = cacheBinding
-	op.route, op.remote, op.selection = via, remote, noteOf(selected)
+	op.route, op.remote, op.selection = via, remote, noteOf(selected, req.Model)
 	op.inputs = imagePartDigests(req)
 	runCtx := p.prepareStart(ctx, &start, op)
 	if outcome, reason := p.admitStart(ctx, &start); outcome != wire.StartOutcomeAccepted {
@@ -1118,6 +1145,20 @@ func (p *Provider) InFlightForModel(model string) int {
 	return n
 }
 
+// PairedConsent is the sending side's answer for one paired runtime: whether
+// requests from here may run there by default.
+type PairedConsent int
+
+const (
+	// PairedRefused admits no request without hosted-allowed@1.
+	PairedRefused PairedConsent = iota
+	// PairedAllowed admits requests without local-only@1.
+	PairedAllowed
+	// PairedUnasked is a pairing made before the consent existed; the first
+	// request that would go there asks.
+	PairedUnasked
+)
+
 // pick selects a host serving profile through the router within the request's
 // guarantees and credential. The router ranks competing hosted servers by the
 // standing of the caller ctx carries (router.RouteFor).
@@ -1147,6 +1188,7 @@ func (p *Provider) pickAmong(ctx context.Context, model string, guarantees []str
 	hosts := p.cfg.Router.Hosts()
 	allowed := []string{}
 	byName := map[string]*router.Host{}
+	unasked := map[string]bool{}
 	for _, h := range hosts {
 		if !h.Servable() {
 			continue
@@ -1163,9 +1205,21 @@ func (p *Provider) pickAmong(ctx context.Context, model string, guarantees []str
 		if eligible != nil && !eligible(h) {
 			continue
 		}
-		if !h.Hosted || hosted && (h.Credential == credential || credential == "" && declared) {
+		switch {
+		case !h.Hosted, hosted && (h.Credential == credential || credential == "" && declared):
 			allowed = append(allowed, h.Name)
 			byName[h.Name] = h
+		case h.Wire == router.WireRemote && !localOnly && p.cfg.PairedReach != nil:
+			// The person's paired runtime serves after this machine.
+			switch p.cfg.PairedReach(ctx, h, false) {
+			case PairedAllowed:
+				allowed = append(allowed, h.Name)
+				byName[h.Name] = h
+			case PairedUnasked:
+				allowed = append(allowed, h.Name)
+				byName[h.Name] = h
+				unasked[h.Name] = true
+			}
 		}
 	}
 	fresh := false
@@ -1182,6 +1236,22 @@ func (p *Provider) pickAmong(ctx context.Context, model string, guarantees []str
 	p.survey.Unlock()
 	if err != nil {
 		return nil, "", "router:unavailable"
+	}
+	// A pairing made before the sending side's consent asks once, at the
+	// first request that would go there; a refusal routes again without it.
+	for unasked[d.Host] {
+		delete(unasked, d.Host)
+		if p.cfg.PairedReach(ctx, byName[d.Host], true) == PairedAllowed {
+			break
+		}
+		delete(byName, d.Host)
+		allowed = slices.DeleteFunc(allowed, func(name string) bool { return name == d.Host })
+		if len(allowed) == 0 {
+			ctx = p.cfg.Router.CommittedReadContext(ctx)
+		}
+		if d, states, err = p.cfg.Router.RouteWithHostStates(ctx, router.Request{Model: model, Hosts: &allowed, Profile: profile}); err != nil {
+			return nil, "", "router:unavailable"
+		}
 	}
 	switch d.Verdict {
 	case router.Resident, router.WouldLoad, router.Hosted:

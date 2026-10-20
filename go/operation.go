@@ -78,6 +78,7 @@ type operation struct {
 	stopReason string
 	generation generationProgress
 	timing     requestClock // operation.mu owns all timing facts
+	resources  []string     // the resource-table names the engine's lease held
 	cancel     context.CancelFunc
 	finished   chan struct{}
 }
@@ -432,6 +433,7 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 		reason, ready = prepared.Reason, prepared.Ready
 		op.mu.Lock()
 		op.timing.prepare(prepared.Timing)
+		op.resources = append([]string(nil), prepared.Resources...)
 		op.mu.Unlock()
 	}
 	window, input, over := int64(0), int64(0), false
@@ -505,6 +507,8 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 		Model: op.model, Placement: op.placement, Family: familyOf(op.model), Credential: op.credential, Outcome: end.Outcome.String(),
 		Reason: end.Reason, TokensIn: end.Usage.Input, TokensOut: end.Usage.Output, WallMS: now.Sub(op.started).Milliseconds(),
 		Domain: op.route.domain, Claim: op.route.claim, Timing: &timing}
+	r.setupOf(op.host)
+	r.Resources = op.resources
 	if op.chat3 != nil {
 		r.ChatVersion = 3
 		r.ChatInputSize = op.chat3.inputSize()

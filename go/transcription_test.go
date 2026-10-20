@@ -280,6 +280,7 @@ func TestTranscriptionAudioSecondsCeilingRefusesNextRequest(t *testing.T) {
 }
 
 func TestWhisperCPPRefusesNonWAVBeforeContent(t *testing.T) {
+	useCoreHostKinds(t)
 	h := router.WhisperCPP("http://127.0.0.1:1")
 	r := router.New(h)
 	r.Survey()

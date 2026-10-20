@@ -1748,9 +1748,9 @@ struct Options {
 // host ignores a key it does not know unless required_extensions names it, and
 // then refuses unsupported_feature with reason extension:<key>. guarantees
 // holds RequestGuarantee members. credential names an abstraction.credentials
-// entry of the caller's account that a hosted host may spend under. The request
-// carries no base URL, key, header or host name, and the encoded request fits
-// one 1 MiB control frame.
+// entry of the caller's account that a hosted server may spend under. The
+// request carries no base URL, key, header or host name, and the encoded
+// request fits one 1 MiB control frame.
 struct Request {
     std::string model;
     std::vector<Message> messages;
@@ -2085,10 +2085,10 @@ struct ChatToolChoice {
 
 // A function the model may request. name uses A-Z a-z 0-9 _ - under the
 // existing tool grammar. parameters is a JSON Schema object as JSON text.
-// Description/schema byte ceilings derive from the one-frame request governor;
-// the encoded record also fits IPC-F1. A true strict requirement is admitted
-// only when the chosen server declares the supported schema subset. OA executes
-// no tool.
+// Description/schema byte ceilings derive from the one-frame request limit; the
+// encoded record also fits IPC-F1. A true strict requirement is admitted only
+// when the chosen server declares the supported schema subset. OA executes no
+// tool.
 struct ChatTool {
     std::string name;
     std::string description;
@@ -2127,11 +2127,10 @@ struct ChatOptions {
 
 // Byte-preserved replay material for its originating wire family, never display
 // text. The 512 KiB raw byte bound is the largest power of two whose base64
-// leaves at least one quarter of IPC-F1's 1 MiB frame for envelope/block fields
-// (Architect Codex 260). Whole events also enforce their encoded ceiling.
-// Oversized or incompatible material is omitted whole, audited and named by
-// SealOmission; the answer still completes. OA never truncates or reconstructs
-// a seal.
+// leaves at least one quarter of IPC-F1's 1 MiB frame for envelope/block
+// fields. Whole events also enforce their encoded ceiling. Oversized or
+// incompatible material is omitted whole, audited and named by SealOmission;
+// the answer still completes. OA never truncates or reconstructs a seal.
 struct ReasoningSeal {
     std::string origin;
     std::vector<std::uint8_t> bytes;
@@ -2165,11 +2164,17 @@ struct ChatBlockEnd {
 // server name. Scalar ceilings derive from IPC-F1 and the whole observation
 // must fit one frame. This display observation is distinct from Placement's
 // local/hosted/any request filter and from content trust-domain location. A
-// relayed remote terminal passes through unchanged.
+// relayed remote terminal passes through unchanged. engine is the engine
+// package that ran the request and engine_version its build; resources are the
+// resource-table names the engine's lease held, such as card:0. Each is absent
+// when the server does not report it.
 struct ServedBy {
     std::string place;
     std::string server;
     std::string machine;
+    std::string engine;
+    std::string engine_version;
+    std::vector<std::string> resources;
 };
 
 // Input content under the existing text/image/tool_call/tool_result grammar,
@@ -2198,7 +2203,7 @@ struct ChatReplay {
     ReasoningSeal seal;
 };
 
-// One conversation message. The existing 64-part governor includes any replay
+// One conversation message. The existing 64-part limit includes any replay
 // blocks; reasoning replay is allowed only on an assistant turn and is separate
 // from visible content. Provider-public display reasoning never becomes answer
 // or ordinary request history.
@@ -2216,20 +2221,20 @@ struct ChatTarget {
     std::string selection_policy;
 };
 
-// Chat content with existing message/tool/name governors and new supported
+// Chat content with existing message/tool/name limits and new supported
 // controls. Extensions retain <owner>/<name> keys up to 128 bytes; their value
-// and entry-count ceilings derive from the one-frame input governor,
-// independently enforced over the whole request. Guarantees are distinct and
-// required extensions must name present keys. For selection_policy, credential
-// stays empty and guarantees contains only distinct local_only and
-// free_capacity caller restrictions; duplicate, hosted_allowed or any other
-// inline policy guarantee is invalid. Free_capacity is retained through native
-// and remote relays and a model server without enforcement refuses before
-// effects. This restriction intersects the stored candidate and the endpoint
-// placement through the existing caller-guarantee owner. A hosted candidate
-// refuses before survey, credential or admission and never falls back to
-// another candidate. Facade service scope alone never protects model placement.
-// Stored candidates retain authority, subject to live rights and budget checks.
+// and entry-count ceilings derive from the one-frame input limit, independently
+// enforced over the whole request. Guarantees are distinct and required
+// extensions must name present keys. For selection_policy, credential stays
+// empty and guarantees contains only distinct local_only and free_capacity
+// caller restrictions; duplicate, hosted_allowed or any other inline policy
+// guarantee is invalid. Free_capacity is retained through native and remote
+// relays and a model server without enforcement refuses before effects. This
+// restriction intersects the stored candidate and the endpoint placement
+// through the existing caller-guarantee owner. A hosted candidate refuses
+// before survey, credential or admission and never falls back to another
+// candidate. Facade service scope alone never protects model placement. Stored
+// candidates retain authority, subject to live rights and budget checks.
 struct ChatContent {
     std::vector<ChatMessage> messages;
     std::vector<ChatTool> tools;
@@ -2642,7 +2647,7 @@ struct CeilingLimit {
 // name is 1..64 bytes of a-z 0-9 _ - and unique. A local host (hosted false)
 // names a local_host_kinds member as both name and kind, and the base URL of
 // that runtime on this machine, and carries no credential or ceiling. A hosted
-// host names a wire kind (router wire_kinds or <owner>/<name>@<n>), its https
+// server names a wire kind (router wire_kinds or <owner>/<name>@<n>), its https
 // or loopback http API root, the abstraction.credentials name the service
 // applies to it, and optionally that credential's ceiling. base carries no user
 // information, query or fragment.
@@ -2671,7 +2676,7 @@ struct Spend {
 };
 
 // A configured host and the router's latest reading of it: up, or why not.
-// spend is present for a hosted host that names a credential.
+// spend is present for a hosted server that names a credential.
 struct HostState {
     HostEntry entry;
     bool up = false;
@@ -2699,17 +2704,18 @@ struct HostChange {
     std::string reason;
 };
 
-// A local key minted for one program. program is the normalized absolute
-// executable path the window requires of the bound peer presenting the key, or
+// A gateway key minted for one program. program is the normalized absolute
+// executable path the gateway requires of the bound peer presenting the key, or
 // msix:<package family> for a program inside an installed package, which the
-// window compares with the family of the packaged peer presenting the key. name
-// is the abstraction.credentials record holding it as kind
+// gateway compares with the family of the packaged peer presenting the key.
+// name is the abstraction.credentials record holding it as kind
 // openabstractions/local-key@1. credential, when present, is the hosted
-// credential name the window's requests may spend under; without it the
-// window's requests are local-only. issued_unix_ms is when it was minted, in
-// milliseconds since the Unix epoch. issued_by is the operator program that
-// issued it. lost means the platform store no longer holds the key. Metadata
-// only; no field derives from the key.
+// credential name the gateway's requests may spend under; without it the
+// gateway's chat, messages and embed requests reach this machine and the
+// person's paired runtimes, and its other requests are local-only.
+// issued_unix_ms is when it was minted, in milliseconds since the Unix epoch.
+// issued_by is the operator program that issued it. lost means the platform
+// store no longer holds the key. Metadata only; no field derives from the key.
 struct LocalKey {
     std::string program;
     std::string name;
@@ -2719,8 +2725,8 @@ struct LocalKey {
     KeyState state{};
 };
 
-// page carries every retained local key of the receiving account, at most 256,
-// revoked ones included. Refusals carry no keys.
+// page carries every retained gateway key of the receiving account, at most
+// 256, revoked ones included. Refusals carry no keys.
 struct KeyList {
     ListOutcome outcome{};
     std::vector<LocalKey> keys;
@@ -2742,7 +2748,7 @@ struct KeyIssued {
     std::optional<LocalKey> record;
 };
 
-// applied destroys the key in the platform store; the window refuses it from
+// applied destroys the key in the platform store; the gateway refuses it from
 // the next request. unknown means the program holds no active key.
 struct KeyRevoked {
     EditOutcome outcome{};
@@ -2757,7 +2763,7 @@ struct KeyRevoked {
 // asked, attributed to domain; it decides nothing. route remote is a call that
 // arrived over the remote transport, whose rung names that transport. One
 // decision in journal order, at unix_ms milliseconds since the Unix epoch: an
-// ended operation, an admission refusal, or a window refusal before admission.
+// ended operation, an admission refusal, or a gateway refusal before admission.
 // Entries carry names and counts, never headers, credentials or content.
 struct AuditEntry {
     std::int64_t sequence = 0;
@@ -2818,14 +2824,14 @@ struct RequestPage {
     bool at_end = false;
 };
 
-// page carries the gateway window setting kept in the runtime state at
-// revision, and the window in this runtime now. open and address are the
-// setting; it is off by default and address is empty until one is set.
-// listening is true when the window accepts connections at listening_address. A
-// window opened for this process by serve runtime --gateway reads listening
-// with the setting unchanged. why names the failure when open is set and the
-// window is not listening, as listen:<detail>. Refusals carry an empty
-// revision, addresses and why, and open and listening false.
+// page carries the gateway setting kept in the runtime state at revision, and
+// the gateway in this runtime now. open and address are the setting; it is off
+// by default and address is empty until one is set. listening is true when the
+// gateway accepts connections at listening_address. A window opened for this
+// process by serve runtime --gateway reads listening with the setting
+// unchanged. why names the failure when open is set and the gateway is not
+// listening, as listen:<detail>. Refusals carry an empty revision, addresses
+// and why, and open and listening false.
 struct GatewayState {
     ListOutcome outcome{};
     std::string revision;
@@ -2837,11 +2843,11 @@ struct GatewayState {
 };
 
 // applied carries the new setting revision; the runtime has opened or closed
-// the window before replying. conflict means expected_revision is not current
+// the gateway before replying. conflict means expected_revision is not current
 // and carries the current revision. invalid carries the field in reason:
 // address when it is not 127.0.0.1:<port>. unavailable carries listen:<detail>
-// in reason when the setting was written and the window could not listen. Other
-// outcomes carry an empty revision.
+// in reason when the setting was written and the gateway could not listen.
+// Other outcomes carry an empty revision.
 struct GatewayChange {
     EditOutcome outcome{};
     std::string revision;
@@ -3001,9 +3007,10 @@ struct SelectionReadV2 {
 // <owner>/<name>; question the pending question's id; credential the
 // credential's name; retry_after_ms the earliest useful retry in milliseconds,
 // omitted when zero. Stop asking is denied with ask none. Current carriers
-// include config@2, messages@1, registry@3, endpoint@2 and chat@3, declared in
-// config.thrift, messages.thrift, registration.thrift and inference.thrift.
-// Other services adopt it in their scheduled versions.
+// include config@2, messages@1, registry@3, endpoint@2, chat@3 and models@1,
+// declared in config.thrift, messages.thrift, registration.thrift,
+// inference.thrift and models.thrift. Other services adopt it in their
+// scheduled versions.
 struct EndpointRefusalDetail {
     std::string source;
     EndpointRefusalDecision decision{};
@@ -5134,6 +5141,17 @@ inline void enc_served_by(std::string& out, const ServedBy& v, int depth) {
     for (std::size_t i = 0; i < v.server.size(); ++i) { const auto c = static_cast<unsigned char>(v.server[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.server.size() && static_cast<unsigned char>(v.server[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
     if (const auto n = static_cast<std::uint64_t>(v.machine.size()); n != 0 && (n < 1ULL || n > 1048576ULL)) throw Refusal("bad_value",0);
     for (std::size_t i = 0; i < v.machine.size(); ++i) { const auto c = static_cast<unsigned char>(v.machine[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.machine.size() && static_cast<unsigned char>(v.machine[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    if (const auto n = static_cast<std::uint64_t>(v.engine.size()); n != 0 && (n < 1ULL || n > 128ULL)) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.engine.size(); ++i) { const auto c = static_cast<unsigned char>(v.engine[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.engine.size() && static_cast<unsigned char>(v.engine[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    if (const auto n = static_cast<std::uint64_t>(v.engine_version.size()); n != 0 && (n < 1ULL || n > 128ULL)) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.engine_version.size(); ++i) { const auto c = static_cast<unsigned char>(v.engine_version[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.engine_version.size() && static_cast<unsigned char>(v.engine_version[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    if (const auto n = static_cast<std::uint64_t>(v.resources.size()); n > 16ULL) throw Refusal("bad_value",0);
+    for (const auto& oaElement : v.resources) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
+    }
+    for (const auto& oaElement : v.resources) {
+    for (std::size_t i = 0; i < oaElement.size(); ++i) { const auto c = static_cast<unsigned char>(oaElement[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < oaElement.size() && static_cast<unsigned char>(oaElement[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    }
     out += '{';
     out += '\n';
     pad(out, depth + 1);
@@ -5155,6 +5173,33 @@ inline void enc_served_by(std::string& out, const ServedBy& v, int depth) {
         esc(out, "machine");
         out += ": ";
         esc(out, v.machine);
+    }
+    encoded_counter.check(out, 1048576);
+    if (!v.engine.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "engine");
+        out += ": ";
+        esc(out, v.engine);
+    }
+    encoded_counter.check(out, 1048576);
+    if (!v.engine_version.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "engine_version");
+        out += ": ";
+        esc(out, v.engine_version);
+    }
+    encoded_counter.check(out, 1048576);
+    if (!v.resources.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "resources");
+        out += ": ";
+        strs(out, v.resources, depth + 1);
     }
     encoded_counter.check(out, 1048576);
     out += '\n';
@@ -12444,6 +12489,18 @@ inline ServedBy decode_served_by(Reader& r) {
                 if (seen & 4u) r.refuse("duplicate_field");
                 seen |= 4u;
                 v.machine = r.str();
+            } else if (key == "engine") {
+                if (seen & 8u) r.refuse("duplicate_field");
+                seen |= 8u;
+                v.engine = r.str();
+            } else if (key == "engine_version") {
+                if (seen & 16u) r.refuse("duplicate_field");
+                seen |= 16u;
+                v.engine_version = r.str();
+            } else if (key == "resources") {
+                if (seen & 32u) r.refuse("duplicate_field");
+                seen |= 32u;
+                v.resources = r.str_list();
             } else {
                 if (!unknown_keys.emplace(key, true).second) r.refuse("duplicate_key");
                 r.skip_value();
@@ -12461,6 +12518,17 @@ inline ServedBy decode_served_by(Reader& r) {
     for (std::size_t i = 0; i < v.server.size(); ++i) { const auto c = static_cast<unsigned char>(v.server[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.server.size() && static_cast<unsigned char>(v.server[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
     if (const auto n = static_cast<std::uint64_t>(v.machine.size()); n != 0 && (n < 1ULL || n > 1048576ULL)) r.refuse("bad_value");
     for (std::size_t i = 0; i < v.machine.size(); ++i) { const auto c = static_cast<unsigned char>(v.machine[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.machine.size() && static_cast<unsigned char>(v.machine[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    if (const auto n = static_cast<std::uint64_t>(v.engine.size()); n != 0 && (n < 1ULL || n > 128ULL)) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.engine.size(); ++i) { const auto c = static_cast<unsigned char>(v.engine[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.engine.size() && static_cast<unsigned char>(v.engine[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    if (const auto n = static_cast<std::uint64_t>(v.engine_version.size()); n != 0 && (n < 1ULL || n > 128ULL)) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.engine_version.size(); ++i) { const auto c = static_cast<unsigned char>(v.engine_version[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.engine_version.size() && static_cast<unsigned char>(v.engine_version[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    if (const auto n = static_cast<std::uint64_t>(v.resources.size()); n > 16ULL) r.refuse("bad_value");
+    for (const auto& oaElement : v.resources) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
+    }
+    for (const auto& oaElement : v.resources) {
+    for (std::size_t i = 0; i < oaElement.size(); ++i) { const auto c = static_cast<unsigned char>(oaElement[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < oaElement.size() && static_cast<unsigned char>(oaElement[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    }
     return v;
 }
 
@@ -22960,7 +23028,7 @@ struct ChatV3Dispatcher:FrameWriter,FrameExchanger{ChatV3&handler;explicit ChatV
 template<class H,class=decltype(static_cast<ChatV3&>(*static_cast<H*>(nullptr)))>explicit ChatV3Dispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
 // This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
 DescribedService describe_service()const{DescribedService s{"abstraction.inference/chat@3",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
-std::string describe_service_definition_hash()const{return "sha256:429e94a3490eebdd0838af6a6c256e73236e788b6bc18cfe196c84caaed684f6";}
+std::string describe_service_definition_hash()const{return "sha256:bdf89faeb759ccccfb869294c76e2372ade6e57944050af67caab167fb039c29";}
 std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
 void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.inference/chat@3")throw DispatchError("unknown_service");
 if(v.method=="GetHistoryWindow"){

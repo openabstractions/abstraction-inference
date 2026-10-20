@@ -11,7 +11,10 @@ require (
 	github.com/openabstractions/abstraction-storage/go v0.9.0
 )
 
-require github.com/openabstractions/abstraction-rights/go v0.9.0
+require (
+	github.com/openabstractions/abstraction-rights/go v0.9.0
+	github.com/openabstractions/abstraction-rights/go/abstraction/rights/refusal v0.9.0
+)
 
 require (
 	github.com/openabstractions/abstraction-logging/go v0.9.0 // indirect

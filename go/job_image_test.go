@@ -36,17 +36,21 @@ type fakeImageProvider struct {
 	store            *storage.ContentStore
 	images           [][]byte
 	hold             bool
+	stall            <-chan struct{}
 	loadFinished     <-chan struct{}
 	stopUnconfirmed  bool
 	stopEndReady     <-chan struct{}
 	endedUnavailable bool
 	resultBeforeStop bool
 	pagedResults     bool
-	starts           []wire.ImageRequest
-	cancels          []string
-	observed         map[string]int
-	counts           map[string]int64
-	cancelled        map[string]bool
+	// failedClaim ends unavailable with output:unavailable, counting the
+	// requested pictures without delivering any.
+	failedClaim bool
+	starts      []wire.ImageRequest
+	cancels     []string
+	observed    map[string]int
+	counts      map[string]int64
+	cancelled   map[string]bool
 }
 
 func (f *fakeImageProvider) Start(request wire.ImageRequest) (wire.Admission, error) {
@@ -59,6 +63,9 @@ func (f *fakeImageProvider) Start(request wire.ImageRequest) (wire.Admission, er
 }
 
 func (f *fakeImageProvider) Observe(operation string, cursor, maxDeltas, _, _ int64) (wire.DeltaPage, error) {
+	if f.stall != nil {
+		<-f.stall
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	count, known := f.counts[operation]
@@ -106,6 +113,8 @@ func (f *fakeImageProvider) Observe(operation string, cursor, maxDeltas, _, _ in
 		end(wire.ImageReply{Outcome: wire.ReplyOutcomeUnavailable, Reason: "native:unreachable", Deliveries: []wire.Delivery{}})
 	case f.cancelled[operation]:
 		end(wire.ImageReply{Outcome: wire.ReplyOutcomeCancelled, Reason: "cancel", Deliveries: []wire.Delivery{}})
+	case f.failedClaim:
+		end(wire.ImageReply{Outcome: wire.ReplyOutcomeUnavailable, Reason: "output:unavailable", Images: count, Deliveries: []wire.Delivery{}})
 	case !f.hold:
 		var deliveries []wire.Delivery
 		for i := int64(0); i < count; i++ {
@@ -512,6 +521,37 @@ func checkNativeImageJobCancel(t *testing.T, fake *fakeImageProvider) {
 	}
 }
 
+// TestNativeImageJobPollEndsWithinItsLease: a native image provider that
+// takes a poll and never answers holds it for one lease. The job then waits
+// as for any unanswered upstream.
+func TestNativeImageJobPollEndsWithinItsLease(t *testing.T) {
+	stall := make(chan struct{})
+	fake := &fakeImageProvider{hold: true, stall: stall}
+	endpoint := serveFakeImageProvider(t, fake)
+	t.Cleanup(func() { close(stall) })
+	v := newNativeJobRuntime(t, "image-provider", endpoint, testImageModel, router.ProfileImage, nil, nil)
+	v.execution.leaseTTL = time.Second
+	submission, accepted := submitImageBatch(t, v, "image-stalled-poll", 1)
+	if accepted.Receipt == nil {
+		t.Fatalf("submit %+v", accepted)
+	}
+	v.run(t)
+	operations := v.jobs.BindOperations("caller-scope")
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		observed, err := operations.ObserveWork(submission.Identity)
+		if err == nil && observed.Snapshot != nil && observed.Snapshot.Waiting == "upstream:unavailable" {
+			return
+		}
+		select {
+		case <-t.Context().Done():
+			t.Fatalf("the stalled poll never ended: %+v %v", observed.Snapshot, err)
+		case <-poll.C:
+		}
+	}
+}
+
 func TestNativeImageJobPollRejectsUnconfirmedStopAfterResult(t *testing.T) {
 	for _, paged := range []bool{false, true} {
 		name := "same page"
@@ -535,6 +575,25 @@ func TestNativeImageJobPollRejectsUnconfirmedStopAfterResult(t *testing.T) {
 				t.Fatalf("inconsistent image end was accepted: status=%+v err=%v", status, err)
 			}
 		})
+	}
+}
+
+// A provider's failed reply that also counts pictures it never delivered
+// fails with the provider's own reason.
+func TestNativeImageFailureKeepsTheProviderReason(t *testing.T) {
+	fake := &fakeImageProvider{failedClaim: true}
+	v := newNativeJobRuntime(t, "image-provider", serveFakeImageProvider(t, fake), testImageModel, router.ProfileImage, nil, nil)
+	a, err := fake.Start(wire.ImageRequest{Count: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := nativeImageJobBackend{}.Poll(t.Context(), v.execution.pinnedHost("image-provider"), a.Operation, jobwire.Request{Image: jobwire.ImageRequest{Count: 1}}, nil)
+	if err != nil || status.State != durableJobFailed || !strings.Contains(status.Reason, "output:unavailable") || len(status.Outputs) != 0 {
+		t.Fatalf("failed reply: status=%+v err=%v", status, err)
+	}
+	direct, ok := providerFailure(wire.ImageReply{Outcome: wire.ReplyOutcomeUnavailable, Reason: "output:unavailable", Images: 1}, false)
+	if !ok || direct.Reason != "output:unavailable" || direct.Images != 0 {
+		t.Fatalf("synchronous failed reply = %+v %v", direct, ok)
 	}
 }
 

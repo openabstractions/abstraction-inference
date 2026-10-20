@@ -133,7 +133,7 @@ func speechAdapterFor(host *router.Host) string {
 		return "native"
 	case host.Wire == router.WireElevenLabsStream:
 		return "elevenlabs"
-	case host.Name == "piper":
+	case host.Wire == router.WirePiperHTTP:
 		return "piper"
 	case host.Wire == "" || host.Wire == router.WireOpenAICompatible:
 		return "openai"
@@ -156,7 +156,7 @@ func (p *Provider) startSpeech(ctx context.Context, subject Subject, req wire.Sp
 	refuse := func(outcome wire.StartOutcome, reason string, host *router.Host, model string) wire.Admission {
 		r := Record{Profile: router.ProfileSpeech, Route: via.name, Rung: via.rung, Account: subject.Account, Program: subject.Program, Model: req.Model,
 			Family: familyOf(req.Model), Credential: req.Credential, Outcome: outcome.String(), Reason: reason, WallMS: p.cfg.Now().Sub(started).Milliseconds(), Domain: via.domain, Claim: via.claim}
-		noteOf(selected).apply(&r)
+		noteOf(selected, req.Model).apply(&r)
 		if host != nil {
 			r.Host, r.Model, r.Placement = host.Name, model, servedPlace(host)
 			if host.Wire == router.WireRemote {
@@ -275,7 +275,7 @@ func (p *Provider) startSpeech(ctx context.Context, subject Subject, req wire.Sp
 	}
 	op := newOperation(id, subject, host, model, credential, p.cfg.RetainedDeltas, started)
 	op.http = upstream
-	op.profile, op.route, op.remote, op.selection = router.ProfileSpeech, via, remote, noteOf(selected)
+	op.profile, op.route, op.remote, op.selection = router.ProfileSpeech, via, remote, noteOf(selected, req.Model)
 	runCtx := p.prepareStart(ctx, &start, op)
 	if outcome, reason := p.admitStart(ctx, &start); outcome != wire.StartOutcomeAccepted {
 		return refuse(outcome, reason, host, model)
@@ -309,7 +309,9 @@ func (p *Provider) runSpeech(ctx context.Context, op *operation, kind string, re
 		}
 	}
 	index := int64(0)
+	audio := speechAudio{format: req.Format}
 	emit := func(chunk []byte) {
+		audio.add(chunk, p.cfg.Now())
 		copied := append([]byte(nil), chunk...)
 		op.emit(wire.Delta{Kind: wire.DeltaKindAudio, Audio: &wire.AudioChunk{Index: index, Data: copied}}, p.cfg.Now())
 		index++
@@ -347,6 +349,8 @@ func (p *Provider) runSpeech(ctx context.Context, op *operation, kind string, re
 	r := Record{Operation: op.id, Profile: router.ProfileSpeech, Route: op.route.name, Rung: op.route.rung, Account: op.subject.Account, Program: op.subject.Program,
 		Host: op.host.Name, Model: op.model, Placement: op.placement, Family: familyOf(op.model), Credential: op.credential, Outcome: end.Outcome.String(), Reason: end.Reason, Characters: characters,
 		WallMS: now.Sub(op.started).Milliseconds(), Domain: op.route.domain, Claim: op.route.claim}
+	r.setupOf(op.host)
+	r.MediaMS, r.FirstOutputMS = audio.ms(), observedMS(op.started, audio.first)
 	if op.remote {
 		r.Domain = op.host.Domain
 	}

@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenAbstractions — schema</title>
+<link rel="stylesheet" href="style.css">
+
+<main>
+<nav class="site" aria-label="Primary navigation"><a class="name" href="index.html">OpenAbstractions</a>
+<a href="adopt.html">Adopt</a><a href="cases.html">Cases</a><a href="whats-new.html">What's new</a><span class="nav-devs-label">for developers</span><a href="reference.html">Reference</a><a href="coverage.html">Coverage</a><a href="catalogue.html">Catalogue</a><a href="https://github.com/openabstractions">GitHub</a></nav>
+
+
+<h1>Schema</h1>
+<p class="lead">Use this reference to inspect fields, methods, accepted values and failure outcomes. For setup and working examples, start with the <a href="reference.html">API guide</a>.</p>
+<p>Definition: <code>abstraction.inference.engine</code></p>
+<nav aria-label="Schema sections" class="meta"><a href="#service-ChatEngine">ChatEngine</a> · <a href="#types">Types</a> · <a href="#structs">Fields</a> · <a href="#enums">Enumerations</a> · <a href="#constants">Constants</a> · <a href="#encoding">Encoding</a></nav>
+<h2 id="service-ChatEngine">Service <code>ChatEngine</code> <span class="tag">[DEF-S1]</span></h2>
+<p>The chat engine type, the engine side of chat@3: messages stay messages, and the engine applies the model&#39;s own chat template and tokenizer.</p>
+<p>Wire identity: <code>abstraction.inference/chat-engine@1</code></p>
+<p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
+<p>Request-response methods use ExchangeFrame. Replies carry version, service, method, ok and payload; success payload contains typed value (or an empty object for void). Error payload contains nonempty code and message, which may be empty. ServiceError preserves unknown codes. Unexpected handler failures become internal without private details; invalid results become invalid_result. Clients validate reply identity and result before exposing it. A malformed frame or transport failure remains a local error; the transport must associate each response with its exchange. C++ dispatchers are pure protocol bindings, not listening servers.</p>
+<p>Generate from a loaded model. messages arrive one record at a time, oldest first. texts holds, in order, each tool&#39;s description and parameters, then each message&#39;s text and reasoning, each as many bytes as its record names. media are the requests&#39; images and audio as read-only views, which Media names by index. The answer leaves through text and the reasoning the model&#39;s template separates from it through reasoning; each flush is one event, and the engine flushes at most once per engine step. TokenIds carry the ids of the flushed text. The handler returns Generated; a cancelled or failed call ends with the SDK&#39;s Done.</p>
+<h3><code>generate</code></h3><p><code>request-response</code> <code>Generated</code></p><ul>
+<li>Argument 1: <code>Generate</code> <code>request</code> (required, including zero/false/empty)</li>
+<li>Argument 2: <code>list&lt;Message&gt;</code> <code>messages</code> (required, including zero/false/empty)</li>
+<li>Argument 3: <code>binary</code> <code>texts</code> (required, including zero/false/empty)</li>
+<li>Argument 4: <code>list&lt;binary&gt;</code> <code>media</code> (required, including zero/false/empty)</li>
+<li>Argument 5: <code>binary</code> <code>text</code> (required, including zero/false/empty)</li>
+<li>Argument 6: <code>binary</code> <code>reasoning</code> (required, including zero/false/empty)</li>
+</ul>
+<p>Write the KV cache held for cache to saved, so a restarted engine can restore it (CC-L3 encrypts the saved bytes).</p>
+<h3><code>save_cache</code></h3><p><code>request-response</code> <code>void</code></p><ul>
+<li>Argument 1: <code>CacheKey</code> <code>cache</code> (required, including zero/false/empty)</li>
+<li>Argument 2: <code>binary</code> <code>saved</code> (required, including zero/false/empty)</li>
+</ul>
+<p>Restore a saved KV cache for cache from a read-only view of the saved bytes.</p>
+<h3><code>restore_cache</code></h3><p><code>request-response</code> <code>void</code></p><ul>
+<li>Argument 1: <code>CacheKey</code> <code>cache</code> (required, including zero/false/empty)</li>
+<li>Argument 2: <code>binary</code> <code>saved</code> (required, including zero/false/empty)</li>
+</ul>
+<h2 id="encoding">Encoding <span class="tag">[DEF-E1]</span></h2>
+<div class="wrap"><table>
+<thead><tr><th>setting</th><th>value</th><th>rule</th></tr></thead>
+<tbody>
+<tr><td><code>encoding</code></td><td><code>thrift_compact</code></td><td><span class="tag">[DEF-E10]</span></td></tr>
+<tr><td><code>frame</code></td><td><code>IPC-F1</code></td><td><span class="tag">[DEF-E10]</span></td></tr>
+<tr><td><code>depth_limit</code></td><td><code>64</code></td><td><span class="tag">[DEF-E10]</span></td></tr>
+</tbody></table></div>
+<h2 id="types">Types</h2>
+<div class="wrap"><table>
+<thead><tr><th>kind</th><th>types</th></tr></thead>
+<tbody>
+<tr><td>built in</td><td><code>Finish</code> <code>GrammarKind</code> <code>MediaKind</code> <code>Role</code> <code>binary</code> <code>i32</code> <code>i64</code> <code>string</code></td></tr>
+<tr><td>declared below</td><td><code>CacheKey</code> <code>Draft</code> <code>Grammar</code> <code>Sampling</code> <code>Usage</code></td></tr>
+<tr><td>container <span class="tag">[DEF-T3]</span></td><td><code>list&lt;i32&gt;</code> <code>list&lt;string&gt;</code></td></tr>
+<tr><td>repeated record <span class="tag">[DEF-A9]</span></td><td><code>list&lt;AdapterUse&gt;</code> <code>list&lt;Media&gt;</code> <code>list&lt;Tool&gt;</code> <code>list&lt;ToolCall&gt;</code></td></tr>
+</tbody></table></div>
+<h3 id="named-types">Named types <span class="tag">[DEF-T2]</span></h3>
+<p class="meta">One spelling is written <span class="tag">[DEF-G2]</span> and a wider set is read <span class="tag">[DEF-G1]</span>; the width between them is the interoperability guarantee.</p>
+<div class="wrap"><table>
+<thead><tr><th>name</th><th>is</th><th>written</th><th>read</th><th>constraints</th></tr></thead>
+<tbody>
+<tr><td><code>StopSequence</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..256 UTF-8 bytes</code></td></tr>
+</tbody></table></div>
+<h2 id="structs">Structs <span class="tag">[DEF-T1]</span></h2>
+<p class="meta">A field is required, or says when it is omitted <span class="tag">[DEF-A4]</span>. Each struct says on its own what it does with a field name it has never heard of <span class="tag">[DEF-A7]</span>. A wire name never moves; where a language must spell it differently the field says so <span class="tag">[DEF-A2]</span>.</p>
+<h3 id="struct-Media"><code>Media</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>kind</code></td><td><code>MediaKind</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>format</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>3</td><td><code>view</code></td><td><code>i32</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-ToolCall"><code>ToolCall</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>id</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>name</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>3</td><td><code>arguments</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Message"><code>Message</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>role</code></td><td><code>Role</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>text_bytes</code></td><td><code>i32</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>3</td><td><code>media</code></td><td><code>list&lt;Media&gt;</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>4</td><td><code>tool_calls</code></td><td><code>list&lt;ToolCall&gt;</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>5</td><td><code>tool_call_id</code></td><td><code>string</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>6</td><td><code>reasoning_bytes</code></td><td><code>i32</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Tool"><code>Tool</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>name</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>description_bytes</code></td><td><code>i32</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>3</td><td><code>parameters_bytes</code></td><td><code>i32</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Sampling"><code>Sampling</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>temperature_milli</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>2</td><td><code>top_p_milli</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>3</td><td><code>top_k</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>4</td><td><code>min_p_milli</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>5</td><td><code>repeat_penalty_milli</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>6</td><td><code>presence_penalty_milli</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>7</td><td><code>frequency_penalty_milli</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>8</td><td><code>seed</code></td><td><code>i64</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Grammar"><code>Grammar</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>kind</code></td><td><code>GrammarKind</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>text</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-CacheKey"><code>CacheKey</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>key</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>salt</code></td><td><code>binary</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Draft"><code>Draft</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>model</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>max_tokens</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-AdapterUse"><code>AdapterUse</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>adapter</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>scale_milli</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Generate"><code>Generate</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>model</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>tools</code></td><td><code>list&lt;Tool&gt;</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>3</td><td><code>sampling</code></td><td><code>Sampling</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>4</td><td><code>grammar</code></td><td><code>Grammar</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>5</td><td><code>max_tokens</code></td><td><code>i32</code></td><td>required</td><td>—</td></tr>
+<tr><td>6</td><td><code>stop</code></td><td><code>list&lt;string&gt;</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>7</td><td><code>cache</code></td><td><code>CacheKey</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>8</td><td><code>draft</code></td><td><code>Draft</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>9</td><td><code>adapters</code></td><td><code>list&lt;AdapterUse&gt;</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>10</td><td><code>priority</code></td><td><code>i32</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-TokenIds"><code>TokenIds</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>ids</code></td><td><code>list&lt;i32&gt;</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Usage"><code>Usage</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>prompt_tokens</code></td><td><code>i64</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>completion_tokens</code></td><td><code>i64</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Generated"><code>Generated</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>finish</code></td><td><code>Finish</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>usage</code></td><td><code>Usage</code></td><td>required</td><td>—</td></tr>
+<tr><td>3</td><td><code>prefill_ms</code></td><td><code>i64</code></td><td>required</td><td>—</td></tr>
+<tr><td>4</td><td><code>cached_tokens</code></td><td><code>i64</code></td><td>required</td><td>—</td></tr>
+<tr><td>5</td><td><code>tool_calls</code></td><td><code>list&lt;ToolCall&gt;</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+</tbody></table></div>
+<h2 id="enums">Enumerations <span class="tag">[DEF-T5]</span></h2>
+<p>Enum fields carry JSON strings containing exact member wire spellings, never numeric IDs. Unknown names are preserved with grant and refused as bad_enum with refuse on read and write. Optional absent fields preserve presence separately from an empty string.</p>
+<p class="meta">An enumeration is a closed vocabulary of wire names, and each one says on its own what a reader does with a member it has never heard of <span class="tag">[DEF-A5]</span>.</p>
+<h3 id="enum-Role"><code>Role</code></h3>
+<p class="meta">a member this reader does not know is <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>system</code></td><td><code>system</code></td></tr>
+<tr><td>2</td><td><code>user</code></td><td><code>user</code></td></tr>
+<tr><td>3</td><td><code>assistant</code></td><td><code>assistant</code></td></tr>
+<tr><td>4</td><td><code>tool</code></td><td><code>tool</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-MediaKind"><code>MediaKind</code></h3>
+<p class="meta">a member this reader does not know is <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>image</code></td><td><code>image</code></td></tr>
+<tr><td>2</td><td><code>audio</code></td><td><code>audio</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-GrammarKind"><code>GrammarKind</code></h3>
+<p class="meta">a member this reader does not know is <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>gbnf</code></td><td><code>gbnf</code></td></tr>
+<tr><td>2</td><td><code>json_schema</code></td><td><code>json_schema</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-Finish"><code>Finish</code></h3>
+<p class="meta">a member this reader does not know is <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>stop</code></td><td><code>stop</code></td></tr>
+<tr><td>2</td><td><code>length</code></td><td><code>length</code></td></tr>
+<tr><td>3</td><td><code>tool_calls</code></td><td><code>tool_calls</code></td></tr>
+</tbody></table></div>
+<h2 id="constants">Constants <span class="tag">[DEF-A6]</span></h2>
+<div class="wrap"><table>
+<thead><tr><th>name</th><th>type</th><th>value</th></tr></thead>
+<tbody>
+<tr><td><code>chat_engine_service</code></td><td><code>string</code></td><td><code>abstraction.inference/chat-engine@1</code></td></tr>
+</tbody></table></div>
+
+<footer>
+<p><a href="index.html">Overview</a> · <a href="cases.html">Cases</a> · <a href="reference.html">Reference</a> · <a href="evidence.html">Evidence</a> · <a href="coverage.html">Coverage</a> · <a href="adopt.html">Adopt</a> ·
+<a href="https://github.com/openabstractions">github.com/openabstractions</a></p>
+<a href="threat-model.html">Security</a></footer>
+</main>
+</html>

@@ -23,6 +23,8 @@ type grantRefusal struct {
 	reasons []string
 	// complete reports that complete on the host was refused.
 	complete bool
+	// tooLarge reports that the content store cannot hold the output.
+	tooLarge bool
 	// final reports a refusal no answer can lift (complete denied, or an
 	// unknown action): the request is refused at once and nothing more is
 	// decided or asked.
@@ -137,6 +139,9 @@ func (p *Provider) prepareOutputs(ctx context.Context, subject Subject, profile,
 			p.askOutput(ctx, subject, profile)
 			g.add("output:forbidden")
 			return nil, true
+		}
+		if outcome == ContentTooLarge {
+			g.tooLarge = true
 		}
 		if outcome != ContentResolved || commit == nil {
 			return nil, false

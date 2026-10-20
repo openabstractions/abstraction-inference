@@ -27,7 +27,7 @@ func TestAwaitBindingOperationsEndsWhenTheLastOperationIsForgotten(t *testing.T)
 	if !f.provider.HasBindingOperations("withdrawn") {
 		t.Fatal("the ended operation was not retained")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), comfyTestWait(t))
+	ctx, cancel := context.WithTimeout(context.Background(), testWait(t))
 	defer cancel()
 	if err := f.provider.AwaitBindingOperations(ctx, "withdrawn"); err != nil {
 		t.Fatal(err)
