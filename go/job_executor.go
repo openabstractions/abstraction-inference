@@ -917,7 +917,9 @@ func (e *JobExecution) sweep(ctx context.Context, store job.Store, running *sync
 		}
 		e.forgetSubmitters(active)
 		e.forgetResends(active)
-		if e.provider.cfg.Ceilings != nil {
+		// An execution without a provider plans every job as
+		// provider:unavailable and keeps no accounting to prune.
+		if e.provider != nil && e.provider.cfg.Ceilings != nil {
 			if err := e.provider.cfg.Ceilings.PruneDurable(active); err != nil && e.onError != nil {
 				e.onError(fmt.Errorf("inference job accounting prune: %w", err))
 			}
@@ -1541,6 +1543,10 @@ func (e *JobExecution) finishRecorded(store job.Store, held *job.Record, state j
 // names the job's account and program; a job whose caller cannot be resolved
 // gets no record, and the error names the operation and the outcome.
 func (e *JobExecution) recordJobAttempt(ctx context.Context, held *job.Record, work inferenceJobWork, plan inferenceJobPlan, outcome, reason string, images int64) error {
+	// An execution without a provider keeps no usage records.
+	if e.provider == nil {
+		return nil
+	}
 	subject := plan.subject
 	if subject.Account == "" {
 		resolved := ContentResolved

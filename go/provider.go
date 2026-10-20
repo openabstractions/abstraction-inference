@@ -494,6 +494,9 @@ type Provider struct {
 	runs             sync.WaitGroup
 	// watchKick wakes the watch when an operation is admitted (wakeWatch).
 	watchKick chan struct{}
+	// forgotten advances each time the watch forgets an operation
+	// (AwaitBindingOperations).
+	forgotten *watch.Gate
 }
 
 // admittedHTTP fixes the transport before features, rights, and effect checks.
@@ -589,7 +592,8 @@ func New(cfg Config) (*Provider, error) {
 	ctx, stop := context.WithCancel(context.Background())
 	p := &Provider{cfg: cfg, hostedHTTP: hostedHTTP, hostedSingleSend: cfg.SingleSend, ops: map[string]*operation{},
 		pendingStarts: map[*operation]struct{}{},
-		pendingModels: map[string]int{}, pendingSubjects: map[Subject]int{}, ctx: ctx, stop: stop, done: make(chan struct{}), watchKick: make(chan struct{}, 1)}
+		pendingModels: map[string]int{}, pendingSubjects: map[Subject]int{}, ctx: ctx, stop: stop, done: make(chan struct{}), watchKick: make(chan struct{}, 1),
+		forgotten: watch.NewGate(forgottenWaiters)}
 	var err error
 	p.chat3History, err = newChat3History(cfg.Retention, cfg.MaxOperations, cfg.RetainedDeltas)
 	if err != nil {
@@ -1025,6 +1029,47 @@ func (p *Provider) HasBindingOperations(bindingID string) bool {
 	return false
 }
 
+// forgottenWaiters bounds AwaitBindingOperations waits; a service endpoint
+// lifecycle holds at most one per withdrawn binding.
+const forgottenWaiters = 256
+
+// forgottenGate is the gate AwaitBindingOperations waits on; a Provider made
+// without New gets one on first use.
+func (p *Provider) forgottenGate() *watch.Gate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.forgotten == nil {
+		p.forgotten = watch.NewGate(forgottenWaiters)
+	}
+	return p.forgotten
+}
+
+// ErrProviderClosed ends a wait the provider's Close cut short.
+var ErrProviderClosed = errors.New("inference: the provider is closed")
+
+// AwaitBindingOperations waits until no operation selected from bindingID is
+// active or retained for observation (HasBindingOperations), or ctx ends. It
+// reads again each time the provider forgets an operation, and at no other
+// moment.
+func (p *Provider) AwaitBindingOperations(ctx context.Context, bindingID string) error {
+	for {
+		outcome, err := p.forgottenGate().Wait(ctx, watch.MaxWait, watch.Probe{
+			Read:    func() (bool, error) { return !p.HasBindingOperations(bindingID), nil },
+			Recheck: func() error { return nil },
+		})
+		switch {
+		case err != nil:
+			return err
+		case outcome == watch.Answered:
+			return nil
+		case outcome == watch.Failed:
+			return ErrProviderClosed
+		case outcome == watch.Busy:
+			return errors.New("inference: too many waits for withdrawn bindings")
+		}
+	}
+}
+
 // ActiveForModel reports whether a model admission is in progress or an
 // operation for model is still active or retained for observation. A provider
 // whose Admit hook loads model as an object uses it to protect the resident
@@ -1316,6 +1361,7 @@ func (p *Provider) wakeWatch() {
 // ended meanwhile onto its retention.
 func (p *Provider) watch() {
 	defer close(p.done)
+	defer func() { p.forgottenGate().Fail(ErrProviderClosed) }()
 	var timer *time.Timer
 	var wake <-chan time.Time
 	defer func() {
@@ -1335,6 +1381,7 @@ func (p *Provider) watch() {
 		now := p.cfg.Now()
 		p.mu.Lock()
 		running := len(p.pendingStarts) > 0
+		forgot := false
 		var idle []*operation
 		ids := make([]string, 0, len(p.ops))
 		for id := range p.ops {
@@ -1349,6 +1396,7 @@ func (p *Provider) watch() {
 					soon(left)
 				} else {
 					delete(p.ops, id)
+					forgot = true
 				}
 				continue
 			}
@@ -1360,6 +1408,9 @@ func (p *Provider) watch() {
 			}
 		}
 		p.mu.Unlock()
+		if forgot {
+			p.forgottenGate().Advance()
+		}
 		for _, op := range idle {
 			idleLimit, _ := p.limits(op)
 			op.stopIdle(now, idleLimit)

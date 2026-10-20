@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1061,6 +1062,79 @@ func TestInferenceJobResultReadClampsOverflowingPage(t *testing.T) {
 	if err != nil || int64(len(data)) != total-1 {
 		t.Fatalf("len=%d total=%d err=%v", len(data), total, err)
 	}
+}
+
+// sweptStore signals each sweep that has listed the jobs and pruned their
+// accounting: Orphans follows both.
+type sweptStore struct {
+	job.Store
+	swept chan struct{}
+}
+
+func (s sweptStore) Orphans() ([]*job.Record, error) {
+	select {
+	case s.swept <- struct{}{}:
+	default:
+	}
+	return s.Store.Orphans()
+}
+
+// An execution without a provider serves its store: a sweep lists the jobs
+// and reaches the orphans with no accounting to prune. The serve package's
+// composed executor serves one when another worker returns first.
+func TestInferenceJobSweepWithoutProvider(t *testing.T) {
+	store, err := job.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	swept := sweptStore{Store: store, swept: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	served := make(chan error, 1)
+	go func() { served <- NewJobExecution(nil, nil, nil).Serve(ctx, swept) }()
+	select {
+	case <-swept.swept:
+	case err := <-served:
+		t.Fatal("Serve returned before its first sweep", err)
+	}
+	cancel()
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A job cancelled before it was sent ends cancelled on an execution without
+// a provider, which keeps no usage record of the attempt.
+func TestInferenceJobCancelledUnsentWithoutProvider(t *testing.T) {
+	work := inferenceJobWork{Scope: "caller-scope", Request: jobwire.Request{Profile: jobwire.ProfileImageBatch, Image: jobwire.ImageRequest{
+		Model: "black-forest-labs/flux-schnell", Mode: jobwire.ModeGenerate, Prompt: "a lighthouse", Size: "1024x1024", Count: 1,
+		Guarantees: []jobwire.RequestGuarantee{jobwire.RequestGuaranteeLocalOnly}, Extensions: map[string]string{},
+	}}}
+	if err := validateInferenceJob(work.Request); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := json.Marshal(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := job.NewMemoryStore()
+	id, err := store.Submit(job.Record{ID: "unsent", Kind: InferenceJobKind, State: job.StatePending, Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetIntent(id, job.WantCancel, "caller"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- NewJobExecution(nil, nil, nil).Serve(ctx, store) }()
+	defer func() {
+		cancel()
+		if err := <-served; err != nil {
+			t.Error(err)
+		}
+	}()
+	waitRecord(t, store, id, "cancellation", func(r *job.Record, _ inferenceJobCheckpoint) bool { return r.State == job.StateCancelled })
 }
 
 func TestReplicateDurableBackendUsesAsyncHandle(t *testing.T) {
