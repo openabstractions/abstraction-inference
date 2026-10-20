@@ -50,11 +50,13 @@ func TestARecordingPastTheShareStreamsToTheHost(t *testing.T) {
 	var sampled int64
 	f.up.fileDigest = true
 	f.up.seen = func(received int64) {
-		// Every 8 MiB the host has received, the process's heap in use.
+		// Every 8 MiB the host has received, the heap still in use after a
+		// collection: freed buffers don't count.
 		if received-sampled < 8<<20 {
 			return
 		}
 		sampled = received
+		runtime.GC()
 		var now runtime.MemStats
 		runtime.ReadMemStats(&now)
 		mu.Lock()

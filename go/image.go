@@ -162,8 +162,6 @@ func imageAdapterFor(host *router.Host) string {
 		return "native"
 	case host.Wire == router.WireRemote:
 		return "remote"
-	case host.Name == "swarmui":
-		return "swarmui"
 	case host.Wire == router.WireStabilityV2Beta:
 		return "stability"
 	case host.Wire == router.WireFalQueue:
@@ -189,8 +187,6 @@ func unsupportedImageFor(kind string, host *router.Host, req wire.ImageRequest, 
 	}
 	known := map[string]bool{}
 	switch kind {
-	case "swarmui":
-		known = map[string]bool{"swarmui/negative-prompt": true}
 	case "replicate":
 		known = map[string]bool{"replicate/version": true}
 	case "native", "remote":
@@ -215,7 +211,7 @@ func unsupportedImageFor(kind string, host *router.Host, req wire.ImageRequest, 
 		if req.Count != 1 || req.Size != "auto" || req.Mode == wire.ImageModeEdit && req.MaskDigest == "" {
 			return "image:request"
 		}
-	case "fal", "replicate", "swarmui":
+	case "fal", "replicate":
 		if req.Mode != wire.ImageModeGenerate {
 			return "mode:edit"
 		}

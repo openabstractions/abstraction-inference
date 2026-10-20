@@ -36,7 +36,7 @@ for the operations your application needs.
 
 ## Set up a model server
 
-On Windows, ComfyUI and SwarmUI can report their local image servers over an
+On Windows, ComfyUI can report its local image server over an
 authenticated OpenAbstractions connection. Keep the application when its
 registration asks, then leave its connector running. OpenAbstractions checks
 the listener belongs to that kept application and retires its report when the

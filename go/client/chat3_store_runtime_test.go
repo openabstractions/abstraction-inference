@@ -25,9 +25,17 @@ import (
 // proof through serve, until the test ends.
 func serveFrames(t *testing.T, name string, serve func([]byte) ([]byte, error)) string {
 	t.Helper()
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS proves a caller's program over XPC only; go/service runs these answers there")
+	}
 	endpoint := `\\.\pipe\oa-chat-store-` + name + "-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(chatStoreSeq.Add(1), 36)
 	if runtime.GOOS != "windows" {
-		endpoint = t.TempDir() + "/" + name + ".sock"
+		// A caller refuses an endpoint in a folder others can enter.
+		folder := t.TempDir()
+		if err := os.Chmod(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		endpoint = folder + "/" + name + ".sock"
 	}
 	l, err := listen.ListenFramed(endpoint, listen.Program)
 	if err != nil {

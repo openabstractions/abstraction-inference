@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,8 +43,6 @@ func runImageBackend(ctx context.Context, client *http.Client, host *router.Host
 		return runReplicateImage(ctx, client, host, model, req, headers, bounds, progress)
 	case "fal":
 		return runFalImage(ctx, client, host, model, req, headers, bounds, progress)
-	case "swarmui":
-		return runSwarmImage(ctx, client, host, model, req, bounds)
 	default:
 		return imageBackendReply{outcome: wire.ReplyOutcomeUnsupportedFeature, reason: "wire:" + host.Wire}
 	}
@@ -525,87 +522,6 @@ func fetchQueuedImages(ctx context.Context, client *http.Client, urls []string, 
 		}
 		result.images = append(result.images, image)
 		remaining -= int64(len(image.data))
-	}
-	return result
-}
-
-func runSwarmImage(ctx context.Context, client *http.Client, host *router.Host, model string, req wire.ImageRequest, bounds imageOutputBounds) imageBackendReply {
-	base := strings.TrimRight(host.Base, "/")
-	sessionResp, failed := jsonImageRequest(ctx, client, http.MethodPost, base+"/API/GetNewSession", map[string]any{}, nil)
-	if sessionResp == nil {
-		return failed
-	}
-	var session struct {
-		SessionID string `json:"session_id"`
-	}
-	if json.NewDecoder(io.LimitReader(sessionResp.Body, 1<<20)).Decode(&session) != nil || session.SessionID == "" {
-		//unchecked: cleanup before returning the more specific decode-failure error
-		sessionResp.Body.Close()
-		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:response")
-	}
-	//unchecked: closing a response body already fully read; a Close error here carries nothing actionable beyond what decoding already determined
-	sessionResp.Body.Close()
-	width, height, _ := imageDimensions(req.Size)
-	body := map[string]any{"session_id": session.SessionID, "model": model, "prompt": req.Prompt, "images": req.Count}
-	if width > 0 {
-		body["width"], body["height"] = width, height
-	}
-	if negative := req.Extensions["swarmui/negative-prompt"]; negative != "" {
-		body["negativeprompt"] = negative
-	}
-	resp, failed := jsonImageRequest(ctx, client, http.MethodPost, base+"/API/GenerateText2Image", body, nil)
-	if resp == nil {
-		return failed
-	}
-	var payload struct {
-		Images []string `json:"images"`
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&payload) != nil {
-		//unchecked: cleanup before returning the more specific decode-failure error
-		resp.Body.Close()
-		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:response")
-	}
-	//unchecked: closing a response body already fully read; a Close error here carries nothing actionable beyond what decoding already determined
-	resp.Body.Close()
-	if int64(len(payload.Images)) != req.Count {
-		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:count")
-	}
-	result := imageBackendReply{outcome: wire.ReplyOutcomeCompleted, images: make([]generatedImage, 0, len(payload.Images))}
-	remaining := bounds.total
-	for _, item := range payload.Images {
-		var data []byte
-		limit := min(bounds.each, remaining)
-		if limit < 1 {
-			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:image")
-		}
-		if strings.HasPrefix(item, "data:image/") {
-			_, encoded, ok := strings.Cut(item, ",")
-			if !ok {
-				return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:image")
-			}
-			data, ok = readBoundedImage(base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(encoded)), limit)
-			if !ok {
-				return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:image")
-			}
-		} else {
-			u, err := url.Parse(item)
-			if err != nil || u.IsAbs() || strings.Contains(item, "..") {
-				return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:image-url")
-			}
-			view, failed := imageRequest(ctx, client, http.MethodGet, base+"/"+strings.TrimLeft(path.Clean("/"+item), "/"), "", nil, nil)
-			if view == nil {
-				return failed
-			}
-			var ok bool
-			data, ok = readBoundedImage(view.Body, limit)
-			//unchecked: closing a response body already fully read via readBoundedImage; whether the read was valid is reported through ok, not through Close
-			view.Body.Close()
-			if !ok {
-				return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:image")
-			}
-		}
-		result.images = append(result.images, generatedImage{data: data, mediaType: http.DetectContentType(data)})
-		remaining -= int64(len(data))
 	}
 	return result
 }

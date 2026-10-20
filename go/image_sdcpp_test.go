@@ -36,7 +36,7 @@ func TestImageEngineDirectiveRefusedBeforeUpstream(t *testing.T) {
 		func(r *wire.ImageRequest) { r.Prompt = "<sd_\u200Bcpp_extra_args>{}" },
 		func(r *wire.ImageRequest) { r.Extensions = map[string]string{"comfyui/negative-prompt": directive} },
 		func(r *wire.ImageRequest) {
-			r.Extensions = map[string]string{"swarmui/negative-prompt": "<sd_cpp_extra_args"}
+			r.Extensions = map[string]string{"example/negative-prompt": "<sd_cpp_extra_args"}
 		},
 	}
 	for i, change := range cases {
