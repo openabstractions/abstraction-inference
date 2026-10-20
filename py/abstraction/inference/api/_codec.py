@@ -234,6 +234,8 @@ class ChatProgressPhase(_StrEnum):
     QUEUED = "queued"
     LOADING = "loading"
     WARMING = "warming"
+    ACTIVATING = "activating"
+    AUTHORIZING = "authorizing"
 
 
 class ChatPartKind(_StrEnum):
@@ -479,6 +481,15 @@ class ProgramBudgetEditOutcome(_StrEnum):
     UNSUPPORTED = "unsupported"
 
 
+class OperatorObservationOutcome(_StrEnum):
+    CHANGED = "changed"
+    UNCHANGED = "unchanged"
+    GAP = "gap"
+    FORBIDDEN = "forbidden"
+    UNAVAILABLE = "unavailable"
+    INVALID = "invalid"
+
+
 class CandidatePlacement(_StrEnum):
     LOCAL = "local"
     HOSTED = "hosted"
@@ -499,6 +510,7 @@ class ServiceErrorCode(_StrEnum):
     UNKNOWN_SERVICE = "unknown_service"
     UNKNOWN_METHOD = "unknown_method"
     WRONG_MODE = "wrong_mode"
+    INTERNAL = "internal"
 
 
 FEATURES = ["abstraction.inference/tools@1", "abstraction.inference/json-schema@1", "abstraction.inference/vision@1"]
@@ -800,14 +812,19 @@ class Cancellation:
 class ChatProgress:
     """Provider-reported progress for one accepted chat request. done and total are
     absent when unreported; reported zero stays zero. unit is the provider's
-    display label and is present with numeric progress. Its byte ceiling derives
-    from IPC-F1's one control frame; the whole encoded record must fit that
-    frame. Numbers and heartbeats are never synthesized."""
+    display label and is present with numeric progress. waiting is a word from
+    abstraction-job's waiting-word catalogue (JOB-A15) naming what holds this
+    request, such as card:held_by:another-app. It is present only while that
+    wait lasts; the provider sends the next progress record without it when the
+    wait ends. Its byte ceiling derives from IPC-F1's one control frame; the
+    whole encoded record must fit that frame. Numbers and heartbeats are never
+    synthesized."""
 
     phase: ChatProgressPhase | str = ""
     done: int | None = None
     total: int | None = None
     unit: str = ""
+    waiting: str = ""
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -1671,7 +1688,9 @@ class HostChange:
 @dataclasses.dataclass(kw_only=True)
 class LocalKey:
     """A local key minted for one program. program is the normalized absolute
-    executable path the window requires of the bound peer presenting the key.
+    executable path the window requires of the bound peer presenting the key, or
+    msix:<package family> for a program inside an installed package, which the
+    window compares with the family of the packaged peer presenting the key.
     name is the abstraction.credentials record holding it as kind
     openabstractions/local-key@1. credential, when present, is the hosted
     credential name the window's requests may spend under; without it the
@@ -1702,10 +1721,12 @@ class KeyIssued:
     """applied carries the key, once, and its record. The key is the only secret
     operator@1 ever returns: the runtime minted it, it authorizes nothing by
     itself, and no later call reads it back. The operator gives it to the
-    program, for example as that program's API key setting. conflict means the
-    program holds an active key; revoke it first. invalid carries the field in
-    reason. no_secure_store means the runtime has no platform store to hold it.
-    Other outcomes carry no key and no record."""
+    program, for example as that program's API key setting. On applied, reason
+    is empty, or for a key minted for a script host it is the script-host
+    warning the person reads beside the key. conflict means the program holds an
+    active key; revoke it first. invalid carries the field in reason.
+    no_secure_store means the runtime has no platform store to hold it. Other
+    outcomes carry no key and no record."""
 
     outcome: EditOutcome | None = None
     reason: str = ""
@@ -1835,6 +1856,42 @@ class GatewayChange:
 
 
 @dataclasses.dataclass(kw_only=True)
+class OllamaState:
+    """page carries the Ollama surface setting kept in the runtime state at
+    revision, and the port in this runtime now. standard_port is the person's
+    switch: the gateway also answers Ollama's API on 127.0.0.1:11434. port_free
+    is true when nothing else listens on 11434; listening is true when OA holds
+    it now. extension_origins are the browser extension origins the /api routes
+    answer, each exactly chrome-extension://<id> or moz-extension://<uuid>. why
+    names the failure when standard_port is set and the port is not held, as
+    listen:<detail>. Refusals carry an empty revision, origins and why, and
+    every flag false."""
+
+    outcome: ListOutcome | None = None
+    revision: str = ""
+    standard_port: bool = False
+    port_free: bool = False
+    listening: bool = False
+    extension_origins: list[str] = dataclasses.field(default_factory=list)
+    why: str = ""
+
+
+@dataclasses.dataclass(kw_only=True)
+class OllamaChange:
+    """applied carries the new setting revision; the runtime has opened or closed
+    the standard port before replying. conflict means expected_revision is not
+    current and carries the current revision. invalid carries the field in
+    reason: extension_origins when an entry is not exactly one
+    chrome-extension://<id> or moz-extension://<uuid>. unavailable carries
+    listen:<detail> in reason when the setting was written and the port could
+    not be held. Other outcomes carry an empty revision."""
+
+    outcome: EditOutcome | None = None
+    revision: str = ""
+    reason: str = ""
+
+
+@dataclasses.dataclass(kw_only=True)
 class ProgramBudget:
     """One program's budget for a credential per UTC day: observed input plus
     output tokens, currency millionths rounded up per reported cost, requests,
@@ -1907,6 +1964,19 @@ class ProgramBudgetChange:
     credential: str = ""
     program: str = ""
     budget: ProgramBudget | None = None
+
+
+@dataclasses.dataclass(kw_only=True)
+class OperatorObservation:
+    """Signal-only invalidation of operator@1 Hosts, Keys, Requests, Gateway and
+    the standard-port read (INF-P6). Changed and unchanged carry the next
+    cursor; an empty after answers changed at once with the current cursor. Gap
+    carries the supplied cursor; restart with an empty after. Forbidden,
+    unavailable and invalid carry an empty next. It carries no records: the
+    caller reads again through the reads it invalidates."""
+
+    outcome: OperatorObservationOutcome | None = None
+    next: str = ""
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -2038,6 +2108,12 @@ class _TranscriptionStartArguments:
 
 
 @dataclasses.dataclass(kw_only=True)
+class _TranscriptionStartByPolicyArguments:
+    selection_policy: str = ""
+    request: TranscriptionRequest = dataclasses.field(default_factory=TranscriptionRequest)
+
+
+@dataclasses.dataclass(kw_only=True)
 class _TranscriptionObserveArguments:
     operation: str = ""
     cursor: int = 0
@@ -2053,6 +2129,12 @@ class _TranscriptionCancelArguments:
 
 @dataclasses.dataclass(kw_only=True)
 class _SpeechStartArguments:
+    request: SpeechRequest = dataclasses.field(default_factory=SpeechRequest)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _SpeechStartByPolicyArguments:
+    selection_policy: str = ""
     request: SpeechRequest = dataclasses.field(default_factory=SpeechRequest)
 
 
@@ -2218,6 +2300,24 @@ class _OperatorSetGatewayArguments:
 
 
 @dataclasses.dataclass(kw_only=True)
+class _OperatorOllamaArguments:
+    pass
+
+
+@dataclasses.dataclass(kw_only=True)
+class _OperatorObserveOperatorArguments:
+    after: str = ""
+    wait_ms: int = 0
+
+
+@dataclasses.dataclass(kw_only=True)
+class _OperatorSetOllamaArguments:
+    expected_revision: str = ""
+    standard_port: bool = False
+    extension_origins: list[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(kw_only=True)
 class _OperatorProgramBudgetsArguments:
     credential: str = ""
 
@@ -2275,6 +2375,7 @@ class _ServiceFrame:
     service: str = ""
     method: str = ""
     arguments: bytes | str = ""
+    timeout_ms: int | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -2363,6 +2464,11 @@ class _TranscriptionStartResult:
 
 
 @dataclasses.dataclass(kw_only=True)
+class _TranscriptionStartByPolicyResult:
+    value: Admission = dataclasses.field(default_factory=Admission)
+
+
+@dataclasses.dataclass(kw_only=True)
 class _TranscriptionObserveResult:
     value: DeltaPage = dataclasses.field(default_factory=DeltaPage)
 
@@ -2374,6 +2480,11 @@ class _TranscriptionCancelResult:
 
 @dataclasses.dataclass(kw_only=True)
 class _SpeechStartResult:
+    value: Admission = dataclasses.field(default_factory=Admission)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _SpeechStartByPolicyResult:
     value: Admission = dataclasses.field(default_factory=Admission)
 
 
@@ -2510,6 +2621,21 @@ class _OperatorGatewayResult:
 @dataclasses.dataclass(kw_only=True)
 class _OperatorSetGatewayResult:
     value: GatewayChange = dataclasses.field(default_factory=GatewayChange)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _OperatorOllamaResult:
+    value: OllamaState = dataclasses.field(default_factory=OllamaState)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _OperatorObserveOperatorResult:
+    value: OperatorObservation = dataclasses.field(default_factory=OperatorObservation)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _OperatorSetOllamaResult:
+    value: OllamaChange = dataclasses.field(default_factory=OllamaChange)
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -3275,6 +3401,10 @@ def _write_chat_progress(out, v, depth):
         _size = len(v.unit.encode("utf-8", "surrogatepass"))
         if _size != 0 and (_size < 1 or _size > 1048576): raise Refusal("bad_value", 0)
     if isinstance(v.unit, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.unit): raise Refusal("bad_value", 0)
+    if isinstance(v.waiting, str):
+        _size = len(v.waiting.encode("utf-8", "surrogatepass"))
+        if _size != 0 and (_size < 1 or _size > 128): raise Refusal("bad_value", 0)
+    if isinstance(v.waiting, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.waiting): raise Refusal("bad_value", 0)
     if not isinstance(v.phase, str):
         raise Refusal("wrong_type", 0)
     out += b"{"
@@ -3307,6 +3437,14 @@ def _write_chat_progress(out, v, depth):
         _esc(out, "unit")
         out += b": "
         _esc(out, v.unit)
+    encoded_counter.check(out, 1048576)
+    if v.waiting:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "waiting")
+        out += b": "
+        _esc(out, v.waiting)
     encoded_counter.check(out, 1048576)
     out += b"\n"
     _pad(out, depth)
@@ -6446,6 +6584,100 @@ def _write_gateway_change(out, v, depth):
     out += b"}"
 
 
+def _write_ollama_state(out, v, depth):
+    if isinstance(v.revision, str):
+        _size = len(v.revision.encode("utf-8", "surrogatepass"))
+        if _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.extension_origins, list):
+        _size = len(v.extension_origins)
+        if _size > 16: raise Refusal("bad_value", 0)
+    if isinstance(v.extension_origins, list):
+        for oa_element in v.extension_origins:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 1 or _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.why, str):
+        _size = len(v.why.encode("utf-8", "surrogatepass"))
+        if _size > 1024: raise Refusal("bad_value", 0)
+    _closed_enum(ListOutcome, v.outcome)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "outcome")
+    out += b": "
+    _esc(out, v.outcome)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "revision")
+    out += b": "
+    _esc(out, v.revision)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "standard_port")
+    out += b": "
+    out += b"true" if v.standard_port else b"false"
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "port_free")
+    out += b": "
+    out += b"true" if v.port_free else b"false"
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "listening")
+    out += b": "
+    out += b"true" if v.listening else b"false"
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "extension_origins")
+    out += b": "
+    _strs(out, v.extension_origins, depth + 1)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "why")
+    out += b": "
+    _esc(out, v.why)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_ollama_change(out, v, depth):
+    if isinstance(v.revision, str):
+        _size = len(v.revision.encode("utf-8", "surrogatepass"))
+        if _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.reason, str):
+        _size = len(v.reason.encode("utf-8", "surrogatepass"))
+        if _size > 1024: raise Refusal("bad_value", 0)
+    _closed_enum(EditOutcome, v.outcome)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "outcome")
+    out += b": "
+    _esc(out, v.outcome)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "revision")
+    out += b": "
+    _esc(out, v.revision)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "reason")
+    out += b": "
+    _esc(out, v.reason)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
 def _write_program_budget(out, v, depth):
     if type(v.tokens_per_day) is not int: raise Refusal("wrong_type", 0)
     if v.tokens_per_day < 0 or v.tokens_per_day > 9223372036854775807: raise Refusal("bad_value", 0)
@@ -6674,6 +6906,29 @@ def _write_program_budget_change(out, v, depth):
         _esc(out, "budget")
         out += b": "
         _write_program_budget(out, v.budget, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_operator_observation(out, v, depth):
+    if isinstance(v.next, str):
+        _size = len(v.next.encode("utf-8", "surrogatepass"))
+        if _size > 256: raise Refusal("bad_value", 0)
+    if isinstance(v.next, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.next): raise Refusal("bad_value", 0)
+    _closed_enum(OperatorObservationOutcome, v.outcome)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "outcome")
+    out += b": "
+    _esc(out, v.outcome)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "next")
+    out += b": "
+    _esc(out, v.next)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
@@ -7042,6 +7297,28 @@ def _write_oa_transcription_start_arguments(out, v, depth):
     out += b"}"
 
 
+def _write_oa_transcription_start_by_policy_arguments(out, v, depth):
+    if isinstance(v.selection_policy, str):
+        _size = len(v.selection_policy.encode("utf-8", "surrogatepass"))
+        if _size < 1 or _size > 64: raise Refusal("bad_value", 0)
+    if isinstance(v.selection_policy, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.selection_policy): raise Refusal("bad_value", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "selection_policy")
+    out += b": "
+    _esc(out, v.selection_policy)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "request")
+    out += b": "
+    _write_transcription_request(out, v.request, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
 def _write_oa_transcription_observe_arguments(out, v, depth):
     out += b"{"
     out += b"\n"
@@ -7092,6 +7369,28 @@ def _write_oa_transcription_cancel_arguments(out, v, depth):
 
 def _write_oa_speech_start_arguments(out, v, depth):
     out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "request")
+    out += b": "
+    _write_speech_request(out, v.request, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_speech_start_by_policy_arguments(out, v, depth):
+    if isinstance(v.selection_policy, str):
+        _size = len(v.selection_policy.encode("utf-8", "surrogatepass"))
+        if _size < 1 or _size > 64: raise Refusal("bad_value", 0)
+    if isinstance(v.selection_policy, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.selection_policy): raise Refusal("bad_value", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "selection_policy")
+    out += b": "
+    _esc(out, v.selection_policy)
+    out += b","
     out += b"\n"
     _pad(out, depth + 1)
     _esc(out, "request")
@@ -7567,6 +7866,70 @@ def _write_oa_operator_set_gateway_arguments(out, v, depth):
     out += b"}"
 
 
+def _write_oa_operator_ollama_arguments(out, v, depth):
+    out += b"{"
+    out += b"}"
+
+
+def _write_oa_operator_observe_operator_arguments(out, v, depth):
+    if isinstance(v.after, str):
+        _size = len(v.after.encode("utf-8", "surrogatepass"))
+        if _size > 256: raise Refusal("bad_value", 0)
+    if isinstance(v.after, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.after): raise Refusal("bad_value", 0)
+    if type(v.wait_ms) is not int: raise Refusal("wrong_type", 0)
+    if v.wait_ms < 0 or v.wait_ms > 30000: raise Refusal("bad_value", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "after")
+    out += b": "
+    _esc(out, v.after)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "wait_ms")
+    out += b": "
+    _num(out, v.wait_ms)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_operator_set_ollama_arguments(out, v, depth):
+    if isinstance(v.expected_revision, str):
+        _size = len(v.expected_revision.encode("utf-8", "surrogatepass"))
+        if _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.extension_origins, list):
+        _size = len(v.extension_origins)
+        if _size > 16: raise Refusal("bad_value", 0)
+    if isinstance(v.extension_origins, list):
+        for oa_element in v.extension_origins:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 1 or _size > 128: raise Refusal("bad_value", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "expected_revision")
+    out += b": "
+    _esc(out, v.expected_revision)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "standard_port")
+    out += b": "
+    out += b"true" if v.standard_port else b"false"
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "extension_origins")
+    out += b": "
+    _strs(out, v.extension_origins, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
 def _write_oa_operator_program_budgets_arguments(out, v, depth):
     if isinstance(v.credential, str):
         _size = len(v.credential.encode("utf-8", "surrogatepass"))
@@ -7736,6 +8099,8 @@ def _write_oa_selection_operator_v2_delete_account_default_arguments(out, v, dep
 
 
 def _write_oa_service_frame(out, v, depth):
+    if v.timeout_ms is not None and type(v.timeout_ms) is not int: raise Refusal("wrong_type", 0)
+    if v.timeout_ms is not None and not (-9223372036854775808 <= v.timeout_ms <= 9223372036854775807): raise Refusal("number_spelling", 0)
     out += b"{"
     out += b"\n"
     _pad(out, depth + 1)
@@ -7760,6 +8125,13 @@ def _write_oa_service_frame(out, v, depth):
     _esc(out, "arguments")
     out += b": "
     out += v.arguments.encode("utf-8") if isinstance(v.arguments, str) else v.arguments
+    if v.timeout_ms is not None:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "timeout_ms")
+        out += b": "
+        _num(out, v.timeout_ms)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
@@ -7987,6 +8359,18 @@ def _write_oa_transcription_start_result(out, v, depth):
     out += b"}"
 
 
+def _write_oa_transcription_start_by_policy_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_admission(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
 def _write_oa_transcription_observe_result(out, v, depth):
     out += b"{"
     out += b"\n"
@@ -8012,6 +8396,18 @@ def _write_oa_transcription_cancel_result(out, v, depth):
 
 
 def _write_oa_speech_start_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_admission(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_speech_start_by_policy_result(out, v, depth):
     out += b"{"
     out += b"\n"
     _pad(out, depth + 1)
@@ -8342,6 +8738,42 @@ def _write_oa_operator_set_gateway_result(out, v, depth):
     _esc(out, "value")
     out += b": "
     _write_gateway_change(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_operator_ollama_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_ollama_state(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_operator_observe_operator_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_operator_observation(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_operator_set_ollama_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_ollama_change(out, v.value, depth + 1)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
@@ -9963,6 +10395,11 @@ def _read_chat_progress(r):
                     raise r.refuse("duplicate_field")
                 seen |= 8
                 v.unit = r.string()
+            elif key == "waiting":
+                if seen & 16:
+                    raise r.refuse("duplicate_field")
+                seen |= 16
+                v.waiting = r.string()
             else:
                 if key in unknown_keys:
                     raise r.refuse("duplicate_key")
@@ -9985,6 +10422,9 @@ def _read_chat_progress(r):
     _size = len(v.unit.encode("utf-8", "surrogatepass"))
     if _size != 0 and (_size < 1 or _size > 1048576): raise r.refuse("bad_value")
     if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.unit): raise r.refuse("bad_value")
+    _size = len(v.waiting.encode("utf-8", "surrogatepass"))
+    if _size != 0 and (_size < 1 or _size > 128): raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.waiting): raise r.refuse("bad_value")
     v.phase = _open_enum(ChatProgressPhase, v.phase)
     return v
 
@@ -14227,6 +14667,150 @@ def _read_gateway_change(r):
     return v
 
 
+def _read_ollama_state(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = OllamaState()
+    seen = 0
+    r.ws()
+    unknown_keys = set()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "outcome":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.outcome = r.string()
+            elif key == "revision":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.revision = r.string()
+            elif key == "standard_port":
+                if seen & 4:
+                    raise r.refuse("duplicate_field")
+                seen |= 4
+                v.standard_port = r.boolean()
+            elif key == "port_free":
+                if seen & 8:
+                    raise r.refuse("duplicate_field")
+                seen |= 8
+                v.port_free = r.boolean()
+            elif key == "listening":
+                if seen & 16:
+                    raise r.refuse("duplicate_field")
+                seen |= 16
+                v.listening = r.boolean()
+            elif key == "extension_origins":
+                if seen & 32:
+                    raise r.refuse("duplicate_field")
+                seen |= 32
+                v.extension_origins = r.str_list()
+            elif key == "why":
+                if seen & 64:
+                    raise r.refuse("duplicate_field")
+                seen |= 64
+                v.why = r.string()
+            else:
+                if key in unknown_keys:
+                    raise r.refuse("duplicate_key")
+                unknown_keys.add(key)
+                r.skip_value()
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 127 != 127:
+        raise r.refuse("missing_field")
+    _size = len(v.revision.encode("utf-8", "surrogatepass"))
+    if _size > 128: raise r.refuse("bad_value")
+    _size = len(v.extension_origins)
+    if _size > 16: raise r.refuse("bad_value")
+    if isinstance(v.extension_origins, list):
+        for oa_element in v.extension_origins:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 1 or _size > 128: raise r.refuse("bad_value")
+    _size = len(v.why.encode("utf-8", "surrogatepass"))
+    if _size > 1024: raise r.refuse("bad_value")
+    try:
+        v.outcome = ListOutcome(v.outcome)
+    except ValueError:
+        raise r.refuse("bad_enum") from None
+    return v
+
+
+def _read_ollama_change(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = OllamaChange()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "outcome":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.outcome = r.string()
+            elif key == "revision":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.revision = r.string()
+            elif key == "reason":
+                if seen & 4:
+                    raise r.refuse("duplicate_field")
+                seen |= 4
+                v.reason = r.string()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 7 != 7:
+        raise r.refuse("missing_field")
+    _size = len(v.revision.encode("utf-8", "surrogatepass"))
+    if _size > 128: raise r.refuse("bad_value")
+    _size = len(v.reason.encode("utf-8", "surrogatepass"))
+    if _size > 1024: raise r.refuse("bad_value")
+    try:
+        v.outcome = EditOutcome(v.outcome)
+    except ValueError:
+        raise r.refuse("bad_enum") from None
+    return v
+
+
 def _read_program_budget(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -14537,6 +15121,57 @@ def _read_program_budget_change(r):
     if _size > 64: raise r.refuse("bad_value")
     _size = len(v.program.encode("utf-8", "surrogatepass"))
     if _size > 4096: raise r.refuse("bad_value")
+    return v
+
+
+def _read_operator_observation(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = OperatorObservation()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "outcome":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.outcome = r.string()
+            elif key == "next":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.next = r.string()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 3 != 3:
+        raise r.refuse("missing_field")
+    _size = len(v.next.encode("utf-8", "surrogatepass"))
+    if _size > 256: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.next): raise r.refuse("bad_value")
+    try:
+        v.outcome = OperatorObservationOutcome(v.outcome)
+    except ValueError:
+        raise r.refuse("bad_enum") from None
     return v
 
 
@@ -15367,6 +16002,53 @@ def _read_oa_transcription_start_arguments(r):
     return v
 
 
+def _read_oa_transcription_start_by_policy_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _TranscriptionStartByPolicyArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "selection_policy":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.selection_policy = r.string()
+            elif key == "request":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.request = _read_transcription_request(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 3 != 3:
+        raise r.refuse("missing_field")
+    _size = len(v.selection_policy.encode("utf-8", "surrogatepass"))
+    if _size < 1 or _size > 64: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.selection_policy): raise r.refuse("bad_value")
+    return v
+
+
 def _read_oa_transcription_observe_arguments(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -15501,6 +16183,53 @@ def _read_oa_speech_start_arguments(r):
     r.depth -= 1
     if seen & 1 != 1:
         raise r.refuse("missing_field")
+    return v
+
+
+def _read_oa_speech_start_by_policy_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _SpeechStartByPolicyArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "selection_policy":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.selection_policy = r.string()
+            elif key == "request":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.request = _read_speech_request(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 3 != 3:
+        raise r.refuse("missing_field")
+    _size = len(v.selection_policy.encode("utf-8", "surrogatepass"))
+    if _size < 1 or _size > 64: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.selection_policy): raise r.refuse("bad_value")
     return v
 
 
@@ -16675,6 +17404,145 @@ def _read_oa_operator_set_gateway_arguments(r):
     return v
 
 
+def _read_oa_operator_ollama_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _OperatorOllamaArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if False:
+                pass
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    return v
+
+
+def _read_oa_operator_observe_operator_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _OperatorObserveOperatorArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "after":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.after = r.string()
+            elif key == "wait_ms":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.wait_ms = r.integer(-9223372036854775808, 9223372036854775807)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 3 != 3:
+        raise r.refuse("missing_field")
+    _size = len(v.after.encode("utf-8", "surrogatepass"))
+    if _size > 256: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.after): raise r.refuse("bad_value")
+    if v.wait_ms < 0 or v.wait_ms > 30000: raise r.refuse("bad_value")
+    return v
+
+
+def _read_oa_operator_set_ollama_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _OperatorSetOllamaArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "expected_revision":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.expected_revision = r.string()
+            elif key == "standard_port":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.standard_port = r.boolean()
+            elif key == "extension_origins":
+                if seen & 4:
+                    raise r.refuse("duplicate_field")
+                seen |= 4
+                v.extension_origins = r.str_list()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 7 != 7:
+        raise r.refuse("missing_field")
+    _size = len(v.expected_revision.encode("utf-8", "surrogatepass"))
+    if _size > 128: raise r.refuse("bad_value")
+    _size = len(v.extension_origins)
+    if _size > 16: raise r.refuse("bad_value")
+    if isinstance(v.extension_origins, list):
+        for oa_element in v.extension_origins:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 1 or _size > 128: raise r.refuse("bad_value")
+    return v
+
+
 def _read_oa_operator_program_budgets_arguments(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -17112,6 +17980,11 @@ def _read_oa_service_frame(r):
                     raise r.refuse("duplicate_field")
                 seen |= 8
                 v.arguments = r.raw_value()
+            elif key == "timeout_ms":
+                if seen & 16:
+                    raise r.refuse("duplicate_field")
+                seen |= 16
+                v.timeout_ms = r.integer(-9223372036854775808, 9223372036854775807)
             else:
                 raise r.refuse("unknown_field")
             r.ws()
@@ -17776,6 +18649,45 @@ def _read_oa_transcription_start_result(r):
     return v
 
 
+def _read_oa_transcription_start_by_policy_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _TranscriptionStartByPolicyResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_admission(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
 def _read_oa_transcription_observe_result(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -17860,6 +18772,45 @@ def _read_oa_speech_start_result(r):
     r.enter()
     r.pos += 1
     v = _SpeechStartResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_admission(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
+def _read_oa_speech_start_by_policy_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _SpeechStartByPolicyResult()
     seen = 0
     r.ws()
     if r.at() != _RBRACE:
@@ -18946,6 +19897,123 @@ def _read_oa_operator_set_gateway_result(r):
     return v
 
 
+def _read_oa_operator_ollama_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _OperatorOllamaResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_ollama_state(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
+def _read_oa_operator_observe_operator_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _OperatorObserveOperatorResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_operator_observation(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
+def _read_oa_operator_set_ollama_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _OperatorSetOllamaResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_ollama_change(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
 def _read_oa_operator_program_budgets_result(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -19388,11 +20456,14 @@ _JSON_RECORDS = {
     RequestPage: (_write_request_page, _read_request_page),
     GatewayState: (_write_gateway_state, _read_gateway_state),
     GatewayChange: (_write_gateway_change, _read_gateway_change),
+    OllamaState: (_write_ollama_state, _read_ollama_state),
+    OllamaChange: (_write_ollama_change, _read_ollama_change),
     ProgramBudget: (_write_program_budget, _read_program_budget),
     ProgramBudgetEntry: (_write_program_budget_entry, _read_program_budget_entry),
     ProgramBudgetPage: (_write_program_budget_page, _read_program_budget_page),
     ProgramBudgetResult: (_write_program_budget_result, _read_program_budget_result),
     ProgramBudgetChange: (_write_program_budget_change, _read_program_budget_change),
+    OperatorObservation: (_write_operator_observation, _read_operator_observation),
     SelectionChange: (_write_selection_change, _read_selection_change),
     SelectionCandidateV2: (_write_selection_candidate_v2, _read_selection_candidate_v2),
     SelectionPolicyV2: (_write_selection_policy_v2, _read_selection_policy_v2),
@@ -19482,11 +20553,30 @@ def _service_encode(encoder, value, depth):
     return bytes(out)
 
 
-def _service_request(service, method, arguments):
-    v = _ServiceFrame(version=1, service=service, method=method, arguments=arguments)
+def _service_payload(frame):
+    value = _service_decode(_read_oa_service_frame, frame)
+    if value.version != 1:
+        raise DispatchError("unknown_version")
+    return value
+
+
+def _service_request(service, method, arguments, timeout_ms=None):
+    v = _ServiceFrame(version=1, service=service, method=method, arguments=arguments, timeout_ms=timeout_ms)
     frame = _service_encode(_write_oa_service_frame, v, 0)
     _service_decode(_read_oa_service_frame, frame)
     return frame
+
+
+def _service_exchange(transport, service, method, arguments):
+    frame = _service_request(service, method, arguments)
+    exchange = getattr(transport, "_exchange_frame_timed", None)
+    if exchange is None:
+        return transport.exchange_frame(frame)
+    timed = _service_request(service, method, arguments, timeout_ms=0)
+    # The encoder writes timeout_ms last. Split its known final zero only.
+    if not timed.endswith(b'"timeout_ms": 0\n}'):
+        raise Refusal("missing_field", 0)
+    return exchange(frame, timed[:-3], timed[-2:])
 
 
 def _service_check(kind, value, depth=0):
@@ -19570,6 +20660,180 @@ def _service_response(frame, service, method):
         raise ServiceError(error.code, error.message)
     return reply.payload
 
+
+import contextvars as _contextvars
+
+
+class CallContext:
+    """The context a handler call runs under (abstraction-ipc IPC-A1, IPC-D5).
+
+    deadline is a time.monotonic() value, the caller's remaining time the frame
+    carried as timeout_ms, or None when it carried none. closed is a
+    threading.Event the receiver sets when the caller's connection closes."""
+
+    def __init__(self, deadline=None, closed=None):
+        import threading
+        self.deadline = deadline
+        self.closed = closed if closed is not None else threading.Event()
+
+    def remaining(self):
+        """Seconds until the deadline, never below zero, or None without one."""
+        if self.deadline is None:
+            return None
+        import time
+        return max(0.0, self.deadline - time.monotonic())
+
+    def done(self):
+        """Whether the caller's deadline passed or its connection closed."""
+        left = self.remaining()
+        return self.closed.is_set() or (left is not None and left <= 0)
+
+    def wait(self, timeout=None):
+        """Blocks until done() or timeout seconds pass, and answers done()."""
+        import threading
+        left = self.remaining()
+        if left is not None and (timeout is None or left < timeout):
+            timeout = left
+        if timeout is not None:
+            timeout = min(timeout, threading.TIMEOUT_MAX)
+        self.closed.wait(timeout)
+        return self.done()
+
+
+_CALL = _contextvars.ContextVar("call")
+
+
+def call_context():
+    """The CallContext of the handler call running now; outside one, a context
+    with no deadline that never closes."""
+    return _CALL.get(None) or CallContext()
+
+
+def _call_context(request, closed):
+    # A timeout_ms above 100 years reads as absent (abstraction-ipc IPC-A1).
+    deadline = None
+    if request.timeout_ms is not None and request.timeout_ms <= 100 * 365 * 24 * 3600 * 1000:
+        import time
+        deadline = time.monotonic() + max(0, request.timeout_ms) / 1000.0
+    return CallContext(deadline, closed)
+
+
+def _service_reply(request, payload, error=None):
+    # The reply to request: payload on success, else error's code. Even an
+    # error's diagnostic is validated before it reaches the wire.
+    reply = _ServiceReply(version=1, service=request.service, method=request.method,
+                          ok=error is None, payload=payload)
+    if error is not None:
+        if isinstance(error, ServiceError):
+            if error.code:
+                failure = _ServiceError(code=error.code, message=error.message or "")
+            else:
+                failure = _ServiceError(code="internal", message="handler failed")
+        elif isinstance(error, Refusal):
+            failure = _ServiceError(code=error.word)
+        else:
+            failure = _ServiceError(code=error.code)
+        reply.payload = _service_encode(_write_oa_service_error, failure, 1)
+    frame = _service_encode(_write_oa_service_reply, reply, 0)
+    _service_decode(_read_oa_service_reply, frame)
+    return frame
+
+
+def _service_result(cls, writer, reader, kind, result):
+    # A handler's result as the reply payload; a result the contract refuses
+    # reads invalid_result.
+    try:
+        if kind is None:
+            value = cls()
+        else:
+            _service_check(kind, result)
+            value = cls(value=result)
+        payload = _service_encode(writer, value, 1)
+        _service_decode(reader, payload, 1)
+    except Exception:
+        raise ServiceError("invalid_result", "") from None
+    return payload
+
+
+def _handler_failed(service, method):
+    # The reply stays internal; the exception goes to standard error,
+    # which the runtime keeps as the process log.
+    import sys
+    import traceback
+    try:
+        sys.stderr.write("%s %s: handler failed\n%s" % (service, method, traceback.format_exc()))
+    except Exception:
+        pass
+
+
+def _describe_endpoint(request, program, version, services):
+    if request.method != "Describe":
+        return _service_reply(request, "", DispatchError("unknown_method"))
+    arguments = request.arguments.encode("utf-8") if isinstance(request.arguments, str) else bytes(request.arguments)
+    inner = arguments.strip(bytes(_WS))
+    if inner[:1] != b"{" or inner[-1:] != b"}" or inner[1:-1].strip(bytes(_WS)):
+        return _service_reply(request, "", Refusal("unknown_field", 0))
+    out = bytearray(b'{"value":{"outcome":"described","program":')
+    _esc(out, program)
+    out += b',"version":'
+    _esc(out, version)
+    out += b',"services":['
+    for i, service in enumerate(services):
+        contract, ready, why = service.describe_service()
+        guarantees, capabilities = service.describe_service_metadata()
+        if i:
+            out += b","
+        out += b'{"contract":'
+        _esc(out, contract)
+        out += b',"readiness":"ready","why":' if ready else b',"readiness":"not_ready","why":'
+        _esc(out, "" if ready else why)
+        out += b',"guarantees":['
+        for j, guarantee in enumerate(guarantees or []):
+            if j:
+                out += b","
+            _esc(out, guarantee)
+        out += b'],"capabilities":{'
+        for j, key in enumerate(sorted(capabilities or {}, key=lambda k: k.encode("utf-8"))):
+            if j:
+                out += b","
+            _esc(out, key)
+            out += b":"
+            _esc(out, capabilities[key])
+        out += b"}}"
+    out += b"]}}"
+    return _service_reply(request, bytes(out))
+
+
+def serve_endpoint(frame, program, version, *services, closed=None):
+    """Answer one request-response frame for an endpoint hosting services,
+    each a generated dispatcher of any package. An abstraction.facade/endpoint@1
+    Describe frame lists them in the order given, with program and version as
+    the provider's own display name and version, never authority. Any other
+    frame goes to the dispatcher of the service it names; a frame naming none
+    reads unknown_service, and a service that takes only one-way frames reads
+    wrong_mode. A malformed envelope raises Refusal or DispatchError. closed,
+    a threading.Event the receiver sets when the caller's connection closes,
+    reaches each dispatcher that takes it (CallContext)."""
+    request = _service_payload(frame)
+    if request.service == "abstraction.facade/endpoint@1":
+        return _describe_endpoint(request, program, version, services)
+    for service in services:
+        if service.service_contract() != request.service:
+            continue
+        exchange = getattr(service, "exchange_frame", None)
+        if exchange is None:
+            return _service_reply(request, "", DispatchError("wrong_mode"))
+        if closed is not None:
+            import inspect
+            try:
+                takes = "closed" in inspect.signature(exchange).parameters
+            except (TypeError, ValueError):
+                takes = False
+            if takes:
+                return exchange(frame, closed=closed)
+        return exchange(frame)
+    return _service_reply(request, "", DispatchError("unknown_service"))
+
 _SERVICE_RECORDS = {
     "Part": (Part, [("kind", "enum", "never"), ("text", "string", "zero"), ("digest", "string", "zero"), ("media_type", "string", "zero"), ("call_id", "string", "zero"), ("name", "string", "zero"), ("arguments", "string", "zero"), ]),
     "Message": (Message, [("role", "enum", "never"), ("parts", "list<Part>", "never"), ]),
@@ -19588,7 +20852,7 @@ _SERVICE_RECORDS = {
     "AdmissionV2": (AdmissionV2, [("outcome", "enum", "never"), ("reason", "string", "never"), ("operation", "string", "never"), ("host", "string", "never"), ("model", "string", "never"), ("retention_ms", "i64", "never"), ("idle_ms", "i64", "never"), ("retained_deltas", "i64", "never"), ("preferred_model", "string", "zero"), ("selection_reason", "enum", "absent"), ]),
     "DeltaPage": (DeltaPage, [("outcome", "enum", "never"), ("deltas", "list<Delta>", "never"), ("next", "i64", "never"), ("at_end", "bool", "never"), ]),
     "Cancellation": (Cancellation, [("outcome", "enum", "never"), ("reply_outcome", "enum", "absent"), ]),
-    "ChatProgress": (ChatProgress, [("phase", "enum", "never"), ("done", "i64", "absent"), ("total", "i64", "absent"), ("unit", "string", "absent"), ]),
+    "ChatProgress": (ChatProgress, [("phase", "enum", "never"), ("done", "i64", "absent"), ("total", "i64", "absent"), ("unit", "string", "absent"), ("waiting", "string", "absent"), ]),
     "ChatUsage": (ChatUsage, [("input", "i64", "absent"), ("output", "i64", "absent"), ("cache_read", "i64", "absent"), ("cache_write", "i64", "absent"), ("reasoning", "i64", "absent"), ]),
     "ChatToolChoice": (ChatToolChoice, [("kind", "enum", "never"), ("name", "string", "zero"), ]),
     "ChatTool": (ChatTool, [("name", "string", "never"), ("description", "string", "never"), ("parameters", "string", "never"), ("strict", "bool", "absent"), ]),
@@ -19651,11 +20915,14 @@ _SERVICE_RECORDS = {
     "RequestPage": (RequestPage, [("outcome", "enum", "never"), ("entries", "list<RequestEntry>", "never"), ("next", "i64", "never"), ("at_end", "bool", "never"), ]),
     "GatewayState": (GatewayState, [("outcome", "enum", "never"), ("revision", "string", "never"), ("open", "bool", "never"), ("address", "string", "never"), ("listening", "bool", "never"), ("listening_address", "string", "never"), ("why", "string", "never"), ]),
     "GatewayChange": (GatewayChange, [("outcome", "enum", "never"), ("revision", "string", "never"), ("reason", "string", "never"), ]),
+    "OllamaState": (OllamaState, [("outcome", "enum", "never"), ("revision", "string", "never"), ("standard_port", "bool", "never"), ("port_free", "bool", "never"), ("listening", "bool", "never"), ("extension_origins", "list<string>", "never"), ("why", "string", "never"), ]),
+    "OllamaChange": (OllamaChange, [("outcome", "enum", "never"), ("revision", "string", "never"), ("reason", "string", "never"), ]),
     "ProgramBudget": (ProgramBudget, [("tokens_per_day", "i64", "zero"), ("micros_per_day", "i64", "zero"), ("requests_per_day", "i64", "zero"), ("images_per_day", "i64", "zero"), ("audio_seconds_per_day", "i64", "zero"), ("characters_per_day", "i64", "zero"), ]),
     "ProgramBudgetEntry": (ProgramBudgetEntry, [("program", "string", "never"), ("budget", "ProgramBudget", "absent"), ("spend", "Spend", "never"), ("cost_unreported", "bool", "zero"), ]),
     "ProgramBudgetPage": (ProgramBudgetPage, [("outcome", "enum", "never"), ("revision", "string", "never"), ("entries", "list<ProgramBudgetEntry>", "never"), ("profiles", "list<string>", "never"), ]),
     "ProgramBudgetResult": (ProgramBudgetResult, [("outcome", "enum", "never"), ("revision", "string", "never"), ("reason", "string", "never"), ]),
     "ProgramBudgetChange": (ProgramBudgetChange, [("expected_revision", "string", "never"), ("credential", "string", "never"), ("program", "string", "never"), ("budget", "ProgramBudget", "absent"), ]),
+    "OperatorObservation": (OperatorObservation, [("outcome", "enum", "never"), ("next", "string", "never"), ]),
     "SelectionChange": (SelectionChange, [("outcome", "enum", "never"), ("revision", "string", "never"), ("reason", "string", "never"), ]),
     "SelectionCandidateV2": (SelectionCandidateV2, [("model", "string", "never"), ("placement", "enum", "never"), ("credential", "string", "zero"), ("provider", "string", "zero"), ]),
     "SelectionPolicyV2": (SelectionPolicyV2, [("name", "string", "never"), ("candidates", "list<SelectionCandidateV2>", "never"), ]),
@@ -19674,9 +20941,11 @@ _SERVICE_RECORDS = {
     "OAPreloaderPreloadArguments": (_PreloaderPreloadArguments, [("request", "Request", "never"), ]),
     "OAEmbedderEmbedArguments": (_EmbedderEmbedArguments, [("request", "EmbedRequest", "never"), ]),
     "OATranscriptionStartArguments": (_TranscriptionStartArguments, [("request", "TranscriptionRequest", "never"), ]),
+    "OATranscriptionStartByPolicyArguments": (_TranscriptionStartByPolicyArguments, [("selection_policy", "string", "never"), ("request", "TranscriptionRequest", "never"), ]),
     "OATranscriptionObserveArguments": (_TranscriptionObserveArguments, [("operation", "string", "never"), ("cursor", "i64", "never"), ("max_deltas", "i64", "never"), ("max_bytes", "i64", "never"), ("wait_ms", "i64", "never"), ]),
     "OATranscriptionCancelArguments": (_TranscriptionCancelArguments, [("operation", "string", "never"), ]),
     "OASpeechStartArguments": (_SpeechStartArguments, [("request", "SpeechRequest", "never"), ]),
+    "OASpeechStartByPolicyArguments": (_SpeechStartByPolicyArguments, [("selection_policy", "string", "never"), ("request", "SpeechRequest", "never"), ]),
     "OASpeechObserveArguments": (_SpeechObserveArguments, [("operation", "string", "never"), ("cursor", "i64", "never"), ("max_deltas", "i64", "never"), ("max_bytes", "i64", "never"), ("wait_ms", "i64", "never"), ]),
     "OASpeechCancelArguments": (_SpeechCancelArguments, [("operation", "string", "never"), ]),
     "OALiveStartArguments": (_LiveStartArguments, [("request", "LiveRequest", "never"), ]),
@@ -19704,6 +20973,9 @@ _SERVICE_RECORDS = {
     "OAOperatorRequestsArguments": (_OperatorRequestsArguments, [("cursor", "i64", "never"), ("max_entries", "i64", "never"), ]),
     "OAOperatorGatewayArguments": (_OperatorGatewayArguments, []),
     "OAOperatorSetGatewayArguments": (_OperatorSetGatewayArguments, [("expected_revision", "string", "never"), ("open", "bool", "never"), ("address", "string", "never"), ]),
+    "OAOperatorOllamaArguments": (_OperatorOllamaArguments, []),
+    "OAOperatorObserveOperatorArguments": (_OperatorObserveOperatorArguments, [("after", "string", "never"), ("wait_ms", "i64", "never"), ]),
+    "OAOperatorSetOllamaArguments": (_OperatorSetOllamaArguments, [("expected_revision", "string", "never"), ("standard_port", "bool", "never"), ("extension_origins", "list<string>", "never"), ]),
     "OAOperatorProgramBudgetsArguments": (_OperatorProgramBudgetsArguments, [("credential", "string", "never"), ]),
     "OAOperatorSetProgramBudgetArguments": (_OperatorSetProgramBudgetArguments, [("request", "ProgramBudgetChange", "never"), ]),
     "OASelectionOperatorV2ReadEffectiveArguments": (_SelectionOperatorV2ReadEffectiveArguments, [("name", "string", "never"), ]),
@@ -19713,7 +20985,7 @@ _SERVICE_RECORDS = {
     "OASelectionOperatorV2ReadAccountDefaultArguments": (_SelectionOperatorV2ReadAccountDefaultArguments, [("name", "string", "never"), ]),
     "OASelectionOperatorV2PutAccountDefaultArguments": (_SelectionOperatorV2PutAccountDefaultArguments, [("expected_revision", "string", "never"), ("policy", "SelectionPolicyV2", "never"), ]),
     "OASelectionOperatorV2DeleteAccountDefaultArguments": (_SelectionOperatorV2DeleteAccountDefaultArguments, [("expected_revision", "string", "never"), ("name", "string", "never"), ]),
-    "OAServiceFrame": (_ServiceFrame, [("version", "i32", "never"), ("service", "string", "never"), ("method", "string", "never"), ("arguments", "json", "never"), ]),
+    "OAServiceFrame": (_ServiceFrame, [("version", "i32", "never"), ("service", "string", "never"), ("method", "string", "never"), ("arguments", "json", "never"), ("timeout_ms", "i64", "absent"), ]),
     "OAServiceReply": (_ServiceReply, [("version", "i32", "never"), ("service", "string", "never"), ("method", "string", "never"), ("ok", "bool", "never"), ("payload", "json", "never"), ]),
     "OAServiceError": (_ServiceError, [("code", "string", "never"), ("message", "string", "never"), ]),
     "OAChatStartResult": (_ChatStartResult, [("value", "Admission", "never"), ]),
@@ -19730,9 +21002,11 @@ _SERVICE_RECORDS = {
     "OAPreloaderPreloadResult": (_PreloaderPreloadResult, [("value", "PreloadReply", "never"), ]),
     "OAEmbedderEmbedResult": (_EmbedderEmbedResult, [("value", "Embeddings", "never"), ]),
     "OATranscriptionStartResult": (_TranscriptionStartResult, [("value", "Admission", "never"), ]),
+    "OATranscriptionStartByPolicyResult": (_TranscriptionStartByPolicyResult, [("value", "Admission", "never"), ]),
     "OATranscriptionObserveResult": (_TranscriptionObserveResult, [("value", "DeltaPage", "never"), ]),
     "OATranscriptionCancelResult": (_TranscriptionCancelResult, [("value", "Cancellation", "never"), ]),
     "OASpeechStartResult": (_SpeechStartResult, [("value", "Admission", "never"), ]),
+    "OASpeechStartByPolicyResult": (_SpeechStartByPolicyResult, [("value", "Admission", "never"), ]),
     "OASpeechObserveResult": (_SpeechObserveResult, [("value", "DeltaPage", "never"), ]),
     "OASpeechCancelResult": (_SpeechCancelResult, [("value", "Cancellation", "never"), ]),
     "OALiveStartResult": (_LiveStartResult, [("value", "Admission", "never"), ]),
@@ -19760,6 +21034,9 @@ _SERVICE_RECORDS = {
     "OAOperatorRequestsResult": (_OperatorRequestsResult, [("value", "RequestPage", "never"), ]),
     "OAOperatorGatewayResult": (_OperatorGatewayResult, [("value", "GatewayState", "never"), ]),
     "OAOperatorSetGatewayResult": (_OperatorSetGatewayResult, [("value", "GatewayChange", "never"), ]),
+    "OAOperatorOllamaResult": (_OperatorOllamaResult, [("value", "OllamaState", "never"), ]),
+    "OAOperatorObserveOperatorResult": (_OperatorObserveOperatorResult, [("value", "OperatorObservation", "never"), ]),
+    "OAOperatorSetOllamaResult": (_OperatorSetOllamaResult, [("value", "OllamaChange", "never"), ]),
     "OAOperatorProgramBudgetsResult": (_OperatorProgramBudgetsResult, [("value", "ProgramBudgetPage", "never"), ]),
     "OAOperatorSetProgramBudgetResult": (_OperatorSetProgramBudgetResult, [("value", "ProgramBudgetResult", "never"), ]),
     "OASelectionOperatorV2ReadEffectiveResult": (_SelectionOperatorV2ReadEffectiveResult, [("value", "SelectionReadV2", "never"), ]),
@@ -19822,8 +21099,7 @@ class ChatClient(Chat):
         _args.request = request
         _arguments = _service_encode(_write_oa_chat_start_arguments, _args, 1)
         _service_decode(_read_oa_chat_start_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@1", "Start", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@1", "Start")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@1", "Start", _arguments), "abstraction.inference/chat@1", "Start")
         _result = _service_decode(_read_oa_chat_start_result, _payload, 1)
         return _result.value
 
@@ -19841,8 +21117,7 @@ class ChatClient(Chat):
         _args.wait_ms = wait_ms
         _arguments = _service_encode(_write_oa_chat_observe_arguments, _args, 1)
         _service_decode(_read_oa_chat_observe_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@1", "Observe", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@1", "Observe")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@1", "Observe", _arguments), "abstraction.inference/chat@1", "Observe")
         _result = _service_decode(_read_oa_chat_observe_result, _payload, 1)
         return _result.value
 
@@ -19852,10 +21127,113 @@ class ChatClient(Chat):
         _args.operation = operation
         _arguments = _service_encode(_write_oa_chat_cancel_arguments, _args, 1)
         _service_decode(_read_oa_chat_cancel_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@1", "Cancel", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@1", "Cancel")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@1", "Cancel", _arguments), "abstraction.inference/chat@1", "Cancel")
         _result = _service_decode(_read_oa_chat_cancel_result, _payload, 1)
         return _result.value
+
+
+class ChatDispatcher:
+    """Answers abstraction.inference/chat@1 frames with handler, an object with Chat's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/chat@1"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/chat@1", True, ""
+        ok, why = ready()
+        return "abstraction.inference/chat@1", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/chat@1":
+            raise DispatchError("unknown_service")
+        if request.method == "Start":
+            raise DispatchError("wrong_mode")
+        if request.method == "Observe":
+            raise DispatchError("wrong_mode")
+        if request.method == "Cancel":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/chat@1":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "Start":
+                args = _service_decode(_read_oa_chat_start_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start(args))
+            if request.method == "Observe":
+                args = _service_decode(_read_oa_chat_observe_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe(args))
+            if request.method == "Cancel":
+                args = _service_decode(_read_oa_chat_cancel_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_cancel(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_start(self, args):
+        try:
+            result = self.handler.start(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@1", "Start")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatStartResult, _write_oa_chat_start_result, _read_oa_chat_start_result, "Admission", result)
+        return payload
+
+    def _invoke_observe(self, args):
+        try:
+            result = self.handler.observe(args.operation, args.cursor, args.max_deltas, args.max_bytes, args.wait_ms)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@1", "Observe")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatObserveResult, _write_oa_chat_observe_result, _read_oa_chat_observe_result, "DeltaPage", result)
+        return payload
+
+    def _invoke_cancel(self, args):
+        try:
+            result = self.handler.cancel(args.operation)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@1", "Cancel")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatCancelResult, _write_oa_chat_cancel_result, _read_oa_chat_cancel_result, "Cancellation", result)
+        return payload
 
 
 class ChatV2:
@@ -19906,8 +21284,7 @@ class ChatV2Client(ChatV2):
         _args.guarantees = guarantees
         _arguments = _service_encode(_write_oa_chat_v2_start_with_guarantees_arguments, _args, 1)
         _service_decode(_read_oa_chat_v2_start_with_guarantees_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@2", "StartWithGuarantees", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@2", "StartWithGuarantees")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@2", "StartWithGuarantees", _arguments), "abstraction.inference/chat@2", "StartWithGuarantees")
         _result = _service_decode(_read_oa_chat_v2_start_with_guarantees_result, _payload, 1)
         return _result.value
 
@@ -19917,8 +21294,7 @@ class ChatV2Client(ChatV2):
         _args.request = request
         _arguments = _service_encode(_write_oa_chat_v2_start_arguments, _args, 1)
         _service_decode(_read_oa_chat_v2_start_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@2", "Start", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@2", "Start")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@2", "Start", _arguments), "abstraction.inference/chat@2", "Start")
         _result = _service_decode(_read_oa_chat_v2_start_result, _payload, 1)
         return _result.value
 
@@ -19936,8 +21312,7 @@ class ChatV2Client(ChatV2):
         _args.wait_ms = wait_ms
         _arguments = _service_encode(_write_oa_chat_v2_observe_arguments, _args, 1)
         _service_decode(_read_oa_chat_v2_observe_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@2", "Observe", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@2", "Observe")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@2", "Observe", _arguments), "abstraction.inference/chat@2", "Observe")
         _result = _service_decode(_read_oa_chat_v2_observe_result, _payload, 1)
         return _result.value
 
@@ -19947,10 +21322,129 @@ class ChatV2Client(ChatV2):
         _args.operation = operation
         _arguments = _service_encode(_write_oa_chat_v2_cancel_arguments, _args, 1)
         _service_decode(_read_oa_chat_v2_cancel_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@2", "Cancel", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@2", "Cancel")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@2", "Cancel", _arguments), "abstraction.inference/chat@2", "Cancel")
         _result = _service_decode(_read_oa_chat_v2_cancel_result, _payload, 1)
         return _result.value
+
+
+class ChatV2Dispatcher:
+    """Answers abstraction.inference/chat@2 frames with handler, an object with ChatV2's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/chat@2"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/chat@2", True, ""
+        ok, why = ready()
+        return "abstraction.inference/chat@2", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/chat@2":
+            raise DispatchError("unknown_service")
+        if request.method == "StartWithGuarantees":
+            raise DispatchError("wrong_mode")
+        if request.method == "Start":
+            raise DispatchError("wrong_mode")
+        if request.method == "Observe":
+            raise DispatchError("wrong_mode")
+        if request.method == "Cancel":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/chat@2":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "StartWithGuarantees":
+                args = _service_decode(_read_oa_chat_v2_start_with_guarantees_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start_with_guarantees(args))
+            if request.method == "Start":
+                args = _service_decode(_read_oa_chat_v2_start_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start(args))
+            if request.method == "Observe":
+                args = _service_decode(_read_oa_chat_v2_observe_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe(args))
+            if request.method == "Cancel":
+                args = _service_decode(_read_oa_chat_v2_cancel_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_cancel(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_start_with_guarantees(self, args):
+        try:
+            result = self.handler.start_with_guarantees(args.request, args.guarantees)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@2", "StartWithGuarantees")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV2StartWithGuaranteesResult, _write_oa_chat_v2_start_with_guarantees_result, _read_oa_chat_v2_start_with_guarantees_result, "AdmissionV2", result)
+        return payload
+
+    def _invoke_start(self, args):
+        try:
+            result = self.handler.start(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@2", "Start")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV2StartResult, _write_oa_chat_v2_start_result, _read_oa_chat_v2_start_result, "AdmissionV2", result)
+        return payload
+
+    def _invoke_observe(self, args):
+        try:
+            result = self.handler.observe(args.operation, args.cursor, args.max_deltas, args.max_bytes, args.wait_ms)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@2", "Observe")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV2ObserveResult, _write_oa_chat_v2_observe_result, _read_oa_chat_v2_observe_result, "DeltaPage", result)
+        return payload
+
+    def _invoke_cancel(self, args):
+        try:
+            result = self.handler.cancel(args.operation)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@2", "Cancel")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV2CancelResult, _write_oa_chat_v2_cancel_result, _read_oa_chat_v2_cancel_result, "Cancellation", result)
+        return payload
 
 
 class ChatV3:
@@ -19978,7 +21472,11 @@ class ChatV3:
         resubmitted automatically. An explicit attempt is eligible only after
         its predecessor failed terminally. The relay derives a T3 key from local
         subject, caller key and caller epoch, retains the remote epoch and never
-        resubmits on remote unknown."""
+        resubmits on remote unknown. `accepted` names an operation and grants
+        nothing. A valid request whose provider is activating, or whose Rights
+        decision is unavailable, is accepted. The request waits inside the
+        operation (`activating`, `authorizing`), and nothing runs before the
+        final decision."""
         raise NotImplementedError
 
     def observe(self, request: str, cursor: int, max_deltas: int, max_bytes: int, wait_ms: int) -> ChatPage:
@@ -20007,8 +21505,7 @@ class ChatV3Client(ChatV3):
         _args = _ChatV3GetHistoryWindowArguments()
         _arguments = _service_encode(_write_oa_chat_v3_get_history_window_arguments, _args, 1)
         _service_decode(_read_oa_chat_v3_get_history_window_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@3", "GetHistoryWindow", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@3", "GetHistoryWindow")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@3", "GetHistoryWindow", _arguments), "abstraction.inference/chat@3", "GetHistoryWindow")
         _result = _service_decode(_read_oa_chat_v3_get_history_window_result, _payload, 1)
         if (_result.value.outcome == "available") != (_result.value.window is not None):
             raise ServiceError("invalid_result", "")
@@ -20020,8 +21517,7 @@ class ChatV3Client(ChatV3):
         _args.request = request
         _arguments = _service_encode(_write_oa_chat_v3_start_arguments, _args, 1)
         _service_decode(_read_oa_chat_v3_start_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@3", "Start", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@3", "Start")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@3", "Start", _arguments), "abstraction.inference/chat@3", "Start")
         _result = _service_decode(_read_oa_chat_v3_start_result, _payload, 1)
         return _result.value
 
@@ -20039,8 +21535,7 @@ class ChatV3Client(ChatV3):
         _args.wait_ms = wait_ms
         _arguments = _service_encode(_write_oa_chat_v3_observe_arguments, _args, 1)
         _service_decode(_read_oa_chat_v3_observe_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@3", "Observe", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@3", "Observe")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@3", "Observe", _arguments), "abstraction.inference/chat@3", "Observe")
         _result = _service_decode(_read_oa_chat_v3_observe_result, _payload, 1)
         return _result.value
 
@@ -20050,10 +21545,131 @@ class ChatV3Client(ChatV3):
         _args.request = request
         _arguments = _service_encode(_write_oa_chat_v3_cancel_arguments, _args, 1)
         _service_decode(_read_oa_chat_v3_cancel_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/chat@3", "Cancel", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/chat@3", "Cancel")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/chat@3", "Cancel", _arguments), "abstraction.inference/chat@3", "Cancel")
         _result = _service_decode(_read_oa_chat_v3_cancel_result, _payload, 1)
         return _result.value
+
+
+class ChatV3Dispatcher:
+    """Answers abstraction.inference/chat@3 frames with handler, an object with ChatV3's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/chat@3"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/chat@3", True, ""
+        ok, why = ready()
+        return "abstraction.inference/chat@3", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/chat@3":
+            raise DispatchError("unknown_service")
+        if request.method == "GetHistoryWindow":
+            raise DispatchError("wrong_mode")
+        if request.method == "Start":
+            raise DispatchError("wrong_mode")
+        if request.method == "Observe":
+            raise DispatchError("wrong_mode")
+        if request.method == "Cancel":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/chat@3":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "GetHistoryWindow":
+                args = _service_decode(_read_oa_chat_v3_get_history_window_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_get_history_window(args))
+            if request.method == "Start":
+                args = _service_decode(_read_oa_chat_v3_start_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start(args))
+            if request.method == "Observe":
+                args = _service_decode(_read_oa_chat_v3_observe_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe(args))
+            if request.method == "Cancel":
+                args = _service_decode(_read_oa_chat_v3_cancel_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_cancel(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_get_history_window(self, args):
+        try:
+            result = self.handler.get_history_window()
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@3", "GetHistoryWindow")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV3GetHistoryWindowResult, _write_oa_chat_v3_get_history_window_result, _read_oa_chat_v3_get_history_window_result, "ChatHistoryRead", result)
+        if (result.outcome == "available") != (result.window is not None):
+            raise ServiceError("invalid_result", "")
+        return payload
+
+    def _invoke_start(self, args):
+        try:
+            result = self.handler.start(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@3", "Start")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV3StartResult, _write_oa_chat_v3_start_result, _read_oa_chat_v3_start_result, "ChatAdmission", result)
+        return payload
+
+    def _invoke_observe(self, args):
+        try:
+            result = self.handler.observe(args.request, args.cursor, args.max_deltas, args.max_bytes, args.wait_ms)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@3", "Observe")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV3ObserveResult, _write_oa_chat_v3_observe_result, _read_oa_chat_v3_observe_result, "ChatPage", result)
+        return payload
+
+    def _invoke_cancel(self, args):
+        try:
+            result = self.handler.cancel(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/chat@3", "Cancel")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ChatV3CancelResult, _write_oa_chat_v3_cancel_result, _read_oa_chat_v3_cancel_result, "ChatCancellation", result)
+        return payload
 
 
 class Preloader:
@@ -20094,10 +21710,81 @@ class PreloaderClient(Preloader):
         _args.request = request
         _arguments = _service_encode(_write_oa_preloader_preload_arguments, _args, 1)
         _service_decode(_read_oa_preloader_preload_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/preload@1", "Preload", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/preload@1", "Preload")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/preload@1", "Preload", _arguments), "abstraction.inference/preload@1", "Preload")
         _result = _service_decode(_read_oa_preloader_preload_result, _payload, 1)
         return _result.value
+
+
+class PreloaderDispatcher:
+    """Answers abstraction.inference/preload@1 frames with handler, an object with Preloader's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/preload@1"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/preload@1", True, ""
+        ok, why = ready()
+        return "abstraction.inference/preload@1", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/preload@1":
+            raise DispatchError("unknown_service")
+        if request.method == "Preload":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/preload@1":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "Preload":
+                args = _service_decode(_read_oa_preloader_preload_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_preload(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_preload(self, args):
+        try:
+            result = self.handler.preload(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/preload@1", "Preload")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_PreloaderPreloadResult, _write_oa_preloader_preload_result, _read_oa_preloader_preload_result, "PreloadReply", result)
+        return payload
 
 
 class Embedder:
@@ -20132,10 +21819,81 @@ class EmbedderClient(Embedder):
         _args.request = request
         _arguments = _service_encode(_write_oa_embedder_embed_arguments, _args, 1)
         _service_decode(_read_oa_embedder_embed_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/embed@1", "Embed", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/embed@1", "Embed")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/embed@1", "Embed", _arguments), "abstraction.inference/embed@1", "Embed")
         _result = _service_decode(_read_oa_embedder_embed_result, _payload, 1)
         return _result.value
+
+
+class EmbedderDispatcher:
+    """Answers abstraction.inference/embed@1 frames with handler, an object with Embedder's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/embed@1"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/embed@1", True, ""
+        ok, why = ready()
+        return "abstraction.inference/embed@1", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/embed@1":
+            raise DispatchError("unknown_service")
+        if request.method == "Embed":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/embed@1":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "Embed":
+                args = _service_decode(_read_oa_embedder_embed_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_embed(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_embed(self, args):
+        try:
+            result = self.handler.embed(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/embed@1", "Embed")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_EmbedderEmbedResult, _write_oa_embedder_embed_result, _read_oa_embedder_embed_result, "Embeddings", result)
+        return payload
 
 
 class Transcription:
@@ -20149,6 +21907,17 @@ class Transcription:
         wire/format support, complete rights, authorized bounded content
         resolution and verification, ceiling, capacity, then the profile-scoped
         hosted credential. Nothing leaves the service before all checks pass."""
+        raise NotImplementedError
+
+    def start_by_policy(self, selection_policy: str, request: TranscriptionRequest) -> Admission:
+        """Admit one prerecorded transcription on the model the caller's stored
+        selection policy chooses. selection_policy names a Chooser of modality
+        transcription in the caller's kept declaration; any other name refuses
+        invalid with reason selection:undeclared. request.model is empty, and a
+        nonempty one refuses invalid with reason model. The policy resolves as
+        chat@2's Target selection_policy does, then admission follows Start's
+        order. The reply's host and model name what served. An earlier
+        transcription@1 service answers unknown_method."""
         raise NotImplementedError
 
     def observe(self, operation: str, cursor: int, max_deltas: int, max_bytes: int, wait_ms: int) -> DeltaPage:
@@ -20174,9 +21943,20 @@ class TranscriptionClient(Transcription):
         _args.request = request
         _arguments = _service_encode(_write_oa_transcription_start_arguments, _args, 1)
         _service_decode(_read_oa_transcription_start_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/transcription@1", "Start", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/transcription@1", "Start")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/transcription@1", "Start", _arguments), "abstraction.inference/transcription@1", "Start")
         _result = _service_decode(_read_oa_transcription_start_result, _payload, 1)
+        return _result.value
+
+    def start_by_policy(self, selection_policy: str, request: TranscriptionRequest) -> Admission:
+        _service_check("string", selection_policy)
+        _service_check("TranscriptionRequest", request)
+        _args = _TranscriptionStartByPolicyArguments()
+        _args.selection_policy = selection_policy
+        _args.request = request
+        _arguments = _service_encode(_write_oa_transcription_start_by_policy_arguments, _args, 1)
+        _service_decode(_read_oa_transcription_start_by_policy_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/transcription@1", "StartByPolicy", _arguments), "abstraction.inference/transcription@1", "StartByPolicy")
+        _result = _service_decode(_read_oa_transcription_start_by_policy_result, _payload, 1)
         return _result.value
 
     def observe(self, operation: str, cursor: int, max_deltas: int, max_bytes: int, wait_ms: int) -> DeltaPage:
@@ -20193,8 +21973,7 @@ class TranscriptionClient(Transcription):
         _args.wait_ms = wait_ms
         _arguments = _service_encode(_write_oa_transcription_observe_arguments, _args, 1)
         _service_decode(_read_oa_transcription_observe_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/transcription@1", "Observe", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/transcription@1", "Observe")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/transcription@1", "Observe", _arguments), "abstraction.inference/transcription@1", "Observe")
         _result = _service_decode(_read_oa_transcription_observe_result, _payload, 1)
         return _result.value
 
@@ -20204,10 +21983,129 @@ class TranscriptionClient(Transcription):
         _args.operation = operation
         _arguments = _service_encode(_write_oa_transcription_cancel_arguments, _args, 1)
         _service_decode(_read_oa_transcription_cancel_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/transcription@1", "Cancel", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/transcription@1", "Cancel")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/transcription@1", "Cancel", _arguments), "abstraction.inference/transcription@1", "Cancel")
         _result = _service_decode(_read_oa_transcription_cancel_result, _payload, 1)
         return _result.value
+
+
+class TranscriptionDispatcher:
+    """Answers abstraction.inference/transcription@1 frames with handler, an object with Transcription's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/transcription@1"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/transcription@1", True, ""
+        ok, why = ready()
+        return "abstraction.inference/transcription@1", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/transcription@1":
+            raise DispatchError("unknown_service")
+        if request.method == "Start":
+            raise DispatchError("wrong_mode")
+        if request.method == "StartByPolicy":
+            raise DispatchError("wrong_mode")
+        if request.method == "Observe":
+            raise DispatchError("wrong_mode")
+        if request.method == "Cancel":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/transcription@1":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "Start":
+                args = _service_decode(_read_oa_transcription_start_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start(args))
+            if request.method == "StartByPolicy":
+                args = _service_decode(_read_oa_transcription_start_by_policy_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start_by_policy(args))
+            if request.method == "Observe":
+                args = _service_decode(_read_oa_transcription_observe_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe(args))
+            if request.method == "Cancel":
+                args = _service_decode(_read_oa_transcription_cancel_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_cancel(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_start(self, args):
+        try:
+            result = self.handler.start(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/transcription@1", "Start")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_TranscriptionStartResult, _write_oa_transcription_start_result, _read_oa_transcription_start_result, "Admission", result)
+        return payload
+
+    def _invoke_start_by_policy(self, args):
+        try:
+            result = self.handler.start_by_policy(args.selection_policy, args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/transcription@1", "StartByPolicy")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_TranscriptionStartByPolicyResult, _write_oa_transcription_start_by_policy_result, _read_oa_transcription_start_by_policy_result, "Admission", result)
+        return payload
+
+    def _invoke_observe(self, args):
+        try:
+            result = self.handler.observe(args.operation, args.cursor, args.max_deltas, args.max_bytes, args.wait_ms)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/transcription@1", "Observe")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_TranscriptionObserveResult, _write_oa_transcription_observe_result, _read_oa_transcription_observe_result, "DeltaPage", result)
+        return payload
+
+    def _invoke_cancel(self, args):
+        try:
+            result = self.handler.cancel(args.operation)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/transcription@1", "Cancel")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_TranscriptionCancelResult, _write_oa_transcription_cancel_result, _read_oa_transcription_cancel_result, "Cancellation", result)
+        return payload
 
 
 class Speech:
@@ -20221,6 +22119,19 @@ class Speech:
         rights, authorized output-write preflight, ceiling, capacity, then the
         profile-scoped hosted credential. Nothing leaves the service before
         every check passes."""
+        raise NotImplementedError
+
+    def start_by_policy(self, selection_policy: str, request: SpeechRequest) -> Admission:
+        """Admit text-to-speech on the model the caller's stored selection policy
+        chooses. selection_policy names a Chooser of modality speech in the
+        caller's kept declaration; any other name refuses invalid with reason
+        selection:undeclared. request.model is empty, and a nonempty one refuses
+        invalid with reason model. The policy resolves as chat@2's Target
+        selection_policy does, then admission follows Start's order. An empty
+        voice takes the chosen alias's first listed voice, or the host's default
+        when the alias lists none. A voice missing from the alias's listed
+        voices refuses invalid with reason voice. The reply's host and model
+        name what served. An earlier speech@1 service answers unknown_method."""
         raise NotImplementedError
 
     def observe(self, operation: str, cursor: int, max_deltas: int, max_bytes: int, wait_ms: int) -> DeltaPage:
@@ -20246,9 +22157,20 @@ class SpeechClient(Speech):
         _args.request = request
         _arguments = _service_encode(_write_oa_speech_start_arguments, _args, 1)
         _service_decode(_read_oa_speech_start_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/speech@1", "Start", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/speech@1", "Start")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/speech@1", "Start", _arguments), "abstraction.inference/speech@1", "Start")
         _result = _service_decode(_read_oa_speech_start_result, _payload, 1)
+        return _result.value
+
+    def start_by_policy(self, selection_policy: str, request: SpeechRequest) -> Admission:
+        _service_check("string", selection_policy)
+        _service_check("SpeechRequest", request)
+        _args = _SpeechStartByPolicyArguments()
+        _args.selection_policy = selection_policy
+        _args.request = request
+        _arguments = _service_encode(_write_oa_speech_start_by_policy_arguments, _args, 1)
+        _service_decode(_read_oa_speech_start_by_policy_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/speech@1", "StartByPolicy", _arguments), "abstraction.inference/speech@1", "StartByPolicy")
+        _result = _service_decode(_read_oa_speech_start_by_policy_result, _payload, 1)
         return _result.value
 
     def observe(self, operation: str, cursor: int, max_deltas: int, max_bytes: int, wait_ms: int) -> DeltaPage:
@@ -20265,8 +22187,7 @@ class SpeechClient(Speech):
         _args.wait_ms = wait_ms
         _arguments = _service_encode(_write_oa_speech_observe_arguments, _args, 1)
         _service_decode(_read_oa_speech_observe_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/speech@1", "Observe", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/speech@1", "Observe")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/speech@1", "Observe", _arguments), "abstraction.inference/speech@1", "Observe")
         _result = _service_decode(_read_oa_speech_observe_result, _payload, 1)
         return _result.value
 
@@ -20276,10 +22197,129 @@ class SpeechClient(Speech):
         _args.operation = operation
         _arguments = _service_encode(_write_oa_speech_cancel_arguments, _args, 1)
         _service_decode(_read_oa_speech_cancel_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/speech@1", "Cancel", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/speech@1", "Cancel")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/speech@1", "Cancel", _arguments), "abstraction.inference/speech@1", "Cancel")
         _result = _service_decode(_read_oa_speech_cancel_result, _payload, 1)
         return _result.value
+
+
+class SpeechDispatcher:
+    """Answers abstraction.inference/speech@1 frames with handler, an object with Speech's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/speech@1"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/speech@1", True, ""
+        ok, why = ready()
+        return "abstraction.inference/speech@1", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/speech@1":
+            raise DispatchError("unknown_service")
+        if request.method == "Start":
+            raise DispatchError("wrong_mode")
+        if request.method == "StartByPolicy":
+            raise DispatchError("wrong_mode")
+        if request.method == "Observe":
+            raise DispatchError("wrong_mode")
+        if request.method == "Cancel":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/speech@1":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "Start":
+                args = _service_decode(_read_oa_speech_start_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start(args))
+            if request.method == "StartByPolicy":
+                args = _service_decode(_read_oa_speech_start_by_policy_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start_by_policy(args))
+            if request.method == "Observe":
+                args = _service_decode(_read_oa_speech_observe_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe(args))
+            if request.method == "Cancel":
+                args = _service_decode(_read_oa_speech_cancel_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_cancel(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_start(self, args):
+        try:
+            result = self.handler.start(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/speech@1", "Start")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SpeechStartResult, _write_oa_speech_start_result, _read_oa_speech_start_result, "Admission", result)
+        return payload
+
+    def _invoke_start_by_policy(self, args):
+        try:
+            result = self.handler.start_by_policy(args.selection_policy, args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/speech@1", "StartByPolicy")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SpeechStartByPolicyResult, _write_oa_speech_start_by_policy_result, _read_oa_speech_start_by_policy_result, "Admission", result)
+        return payload
+
+    def _invoke_observe(self, args):
+        try:
+            result = self.handler.observe(args.operation, args.cursor, args.max_deltas, args.max_bytes, args.wait_ms)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/speech@1", "Observe")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SpeechObserveResult, _write_oa_speech_observe_result, _read_oa_speech_observe_result, "DeltaPage", result)
+        return payload
+
+    def _invoke_cancel(self, args):
+        try:
+            result = self.handler.cancel(args.operation)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/speech@1", "Cancel")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SpeechCancelResult, _write_oa_speech_cancel_result, _read_oa_speech_cancel_result, "Cancellation", result)
+        return payload
 
 
 class Live:
@@ -20329,8 +22369,7 @@ class LiveClient(Live):
         _args.request = request
         _arguments = _service_encode(_write_oa_live_start_arguments, _args, 1)
         _service_decode(_read_oa_live_start_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/live@1", "Start", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/live@1", "Start")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/live@1", "Start", _arguments), "abstraction.inference/live@1", "Start")
         _result = _service_decode(_read_oa_live_start_result, _payload, 1)
         return _result.value
 
@@ -20344,8 +22383,7 @@ class LiveClient(Live):
         _args.audio = audio
         _arguments = _service_encode(_write_oa_live_append_arguments, _args, 1)
         _service_decode(_read_oa_live_append_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/live@1", "Append", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/live@1", "Append")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/live@1", "Append", _arguments), "abstraction.inference/live@1", "Append")
         _result = _service_decode(_read_oa_live_append_result, _payload, 1)
         return _result.value
 
@@ -20363,8 +22401,7 @@ class LiveClient(Live):
         _args.wait_ms = wait_ms
         _arguments = _service_encode(_write_oa_live_observe_arguments, _args, 1)
         _service_decode(_read_oa_live_observe_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/live@1", "Observe", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/live@1", "Observe")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/live@1", "Observe", _arguments), "abstraction.inference/live@1", "Observe")
         _result = _service_decode(_read_oa_live_observe_result, _payload, 1)
         return _result.value
 
@@ -20374,8 +22411,7 @@ class LiveClient(Live):
         _args.operation = operation
         _arguments = _service_encode(_write_oa_live_commit_arguments, _args, 1)
         _service_decode(_read_oa_live_commit_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/live@1", "Commit", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/live@1", "Commit")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/live@1", "Commit", _arguments), "abstraction.inference/live@1", "Commit")
         _result = _service_decode(_read_oa_live_commit_result, _payload, 1)
         return _result.value
 
@@ -20385,10 +22421,145 @@ class LiveClient(Live):
         _args.operation = operation
         _arguments = _service_encode(_write_oa_live_cancel_arguments, _args, 1)
         _service_decode(_read_oa_live_cancel_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/live@1", "Cancel", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/live@1", "Cancel")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/live@1", "Cancel", _arguments), "abstraction.inference/live@1", "Cancel")
         _result = _service_decode(_read_oa_live_cancel_result, _payload, 1)
         return _result.value
+
+
+class LiveDispatcher:
+    """Answers abstraction.inference/live@1 frames with handler, an object with Live's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/live@1"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/live@1", True, ""
+        ok, why = ready()
+        return "abstraction.inference/live@1", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/live@1":
+            raise DispatchError("unknown_service")
+        if request.method == "Start":
+            raise DispatchError("wrong_mode")
+        if request.method == "Append":
+            raise DispatchError("wrong_mode")
+        if request.method == "Observe":
+            raise DispatchError("wrong_mode")
+        if request.method == "Commit":
+            raise DispatchError("wrong_mode")
+        if request.method == "Cancel":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/live@1":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "Start":
+                args = _service_decode(_read_oa_live_start_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start(args))
+            if request.method == "Append":
+                args = _service_decode(_read_oa_live_append_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_append(args))
+            if request.method == "Observe":
+                args = _service_decode(_read_oa_live_observe_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe(args))
+            if request.method == "Commit":
+                args = _service_decode(_read_oa_live_commit_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_commit(args))
+            if request.method == "Cancel":
+                args = _service_decode(_read_oa_live_cancel_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_cancel(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_start(self, args):
+        try:
+            result = self.handler.start(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/live@1", "Start")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_LiveStartResult, _write_oa_live_start_result, _read_oa_live_start_result, "Admission", result)
+        return payload
+
+    def _invoke_append(self, args):
+        try:
+            result = self.handler.append(args.operation, args.sequence, args.audio)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/live@1", "Append")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_LiveAppendResult, _write_oa_live_append_result, _read_oa_live_append_result, "LiveInputResult", result)
+        return payload
+
+    def _invoke_observe(self, args):
+        try:
+            result = self.handler.observe(args.operation, args.cursor, args.max_deltas, args.max_bytes, args.wait_ms)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/live@1", "Observe")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_LiveObserveResult, _write_oa_live_observe_result, _read_oa_live_observe_result, "DeltaPage", result)
+        return payload
+
+    def _invoke_commit(self, args):
+        try:
+            result = self.handler.commit(args.operation)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/live@1", "Commit")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_LiveCommitResult, _write_oa_live_commit_result, _read_oa_live_commit_result, "LiveInputResult", result)
+        return payload
+
+    def _invoke_cancel(self, args):
+        try:
+            result = self.handler.cancel(args.operation)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/live@1", "Cancel")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_LiveCancelResult, _write_oa_live_cancel_result, _read_oa_live_cancel_result, "Cancellation", result)
+        return payload
 
 
 class Image:
@@ -20426,8 +22597,7 @@ class ImageClient(Image):
         _args.request = request
         _arguments = _service_encode(_write_oa_image_start_arguments, _args, 1)
         _service_decode(_read_oa_image_start_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/image@1", "Start", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/image@1", "Start")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/image@1", "Start", _arguments), "abstraction.inference/image@1", "Start")
         _result = _service_decode(_read_oa_image_start_result, _payload, 1)
         return _result.value
 
@@ -20445,8 +22615,7 @@ class ImageClient(Image):
         _args.wait_ms = wait_ms
         _arguments = _service_encode(_write_oa_image_observe_arguments, _args, 1)
         _service_decode(_read_oa_image_observe_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/image@1", "Observe", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/image@1", "Observe")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/image@1", "Observe", _arguments), "abstraction.inference/image@1", "Observe")
         _result = _service_decode(_read_oa_image_observe_result, _payload, 1)
         return _result.value
 
@@ -20456,10 +22625,113 @@ class ImageClient(Image):
         _args.operation = operation
         _arguments = _service_encode(_write_oa_image_cancel_arguments, _args, 1)
         _service_decode(_read_oa_image_cancel_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/image@1", "Cancel", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/image@1", "Cancel")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/image@1", "Cancel", _arguments), "abstraction.inference/image@1", "Cancel")
         _result = _service_decode(_read_oa_image_cancel_result, _payload, 1)
         return _result.value
+
+
+class ImageDispatcher:
+    """Answers abstraction.inference/image@1 frames with handler, an object with Image's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/image@1"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/image@1", True, ""
+        ok, why = ready()
+        return "abstraction.inference/image@1", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/image@1":
+            raise DispatchError("unknown_service")
+        if request.method == "Start":
+            raise DispatchError("wrong_mode")
+        if request.method == "Observe":
+            raise DispatchError("wrong_mode")
+        if request.method == "Cancel":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/image@1":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "Start":
+                args = _service_decode(_read_oa_image_start_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start(args))
+            if request.method == "Observe":
+                args = _service_decode(_read_oa_image_observe_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe(args))
+            if request.method == "Cancel":
+                args = _service_decode(_read_oa_image_cancel_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_cancel(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_start(self, args):
+        try:
+            result = self.handler.start(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/image@1", "Start")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ImageStartResult, _write_oa_image_start_result, _read_oa_image_start_result, "Admission", result)
+        return payload
+
+    def _invoke_observe(self, args):
+        try:
+            result = self.handler.observe(args.operation, args.cursor, args.max_deltas, args.max_bytes, args.wait_ms)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/image@1", "Observe")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ImageObserveResult, _write_oa_image_observe_result, _read_oa_image_observe_result, "DeltaPage", result)
+        return payload
+
+    def _invoke_cancel(self, args):
+        try:
+            result = self.handler.cancel(args.operation)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/image@1", "Cancel")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ImageCancelResult, _write_oa_image_cancel_result, _read_oa_image_cancel_result, "Cancellation", result)
+        return payload
 
 
 class ImageV2:
@@ -20504,8 +22776,7 @@ class ImageV2Client(ImageV2):
         _args.guarantees = guarantees
         _arguments = _service_encode(_write_oa_image_v2_start_with_guarantees_arguments, _args, 1)
         _service_decode(_read_oa_image_v2_start_with_guarantees_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/image@2", "StartWithGuarantees", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/image@2", "StartWithGuarantees")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/image@2", "StartWithGuarantees", _arguments), "abstraction.inference/image@2", "StartWithGuarantees")
         _result = _service_decode(_read_oa_image_v2_start_with_guarantees_result, _payload, 1)
         return _result.value
 
@@ -20515,8 +22786,7 @@ class ImageV2Client(ImageV2):
         _args.request = request
         _arguments = _service_encode(_write_oa_image_v2_start_arguments, _args, 1)
         _service_decode(_read_oa_image_v2_start_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/image@2", "Start", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/image@2", "Start")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/image@2", "Start", _arguments), "abstraction.inference/image@2", "Start")
         _result = _service_decode(_read_oa_image_v2_start_result, _payload, 1)
         return _result.value
 
@@ -20534,8 +22804,7 @@ class ImageV2Client(ImageV2):
         _args.wait_ms = wait_ms
         _arguments = _service_encode(_write_oa_image_v2_observe_arguments, _args, 1)
         _service_decode(_read_oa_image_v2_observe_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/image@2", "Observe", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/image@2", "Observe")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/image@2", "Observe", _arguments), "abstraction.inference/image@2", "Observe")
         _result = _service_decode(_read_oa_image_v2_observe_result, _payload, 1)
         return _result.value
 
@@ -20545,10 +22814,129 @@ class ImageV2Client(ImageV2):
         _args.operation = operation
         _arguments = _service_encode(_write_oa_image_v2_cancel_arguments, _args, 1)
         _service_decode(_read_oa_image_v2_cancel_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/image@2", "Cancel", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/image@2", "Cancel")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/image@2", "Cancel", _arguments), "abstraction.inference/image@2", "Cancel")
         _result = _service_decode(_read_oa_image_v2_cancel_result, _payload, 1)
         return _result.value
+
+
+class ImageV2Dispatcher:
+    """Answers abstraction.inference/image@2 frames with handler, an object with ImageV2's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/image@2"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/image@2", True, ""
+        ok, why = ready()
+        return "abstraction.inference/image@2", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/image@2":
+            raise DispatchError("unknown_service")
+        if request.method == "StartWithGuarantees":
+            raise DispatchError("wrong_mode")
+        if request.method == "Start":
+            raise DispatchError("wrong_mode")
+        if request.method == "Observe":
+            raise DispatchError("wrong_mode")
+        if request.method == "Cancel":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/image@2":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "StartWithGuarantees":
+                args = _service_decode(_read_oa_image_v2_start_with_guarantees_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start_with_guarantees(args))
+            if request.method == "Start":
+                args = _service_decode(_read_oa_image_v2_start_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start(args))
+            if request.method == "Observe":
+                args = _service_decode(_read_oa_image_v2_observe_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe(args))
+            if request.method == "Cancel":
+                args = _service_decode(_read_oa_image_v2_cancel_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_cancel(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_start_with_guarantees(self, args):
+        try:
+            result = self.handler.start_with_guarantees(args.request, args.guarantees)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/image@2", "StartWithGuarantees")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ImageV2StartWithGuaranteesResult, _write_oa_image_v2_start_with_guarantees_result, _read_oa_image_v2_start_with_guarantees_result, "AdmissionV2", result)
+        return payload
+
+    def _invoke_start(self, args):
+        try:
+            result = self.handler.start(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/image@2", "Start")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ImageV2StartResult, _write_oa_image_v2_start_result, _read_oa_image_v2_start_result, "AdmissionV2", result)
+        return payload
+
+    def _invoke_observe(self, args):
+        try:
+            result = self.handler.observe(args.operation, args.cursor, args.max_deltas, args.max_bytes, args.wait_ms)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/image@2", "Observe")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ImageV2ObserveResult, _write_oa_image_v2_observe_result, _read_oa_image_v2_observe_result, "DeltaPage", result)
+        return payload
+
+    def _invoke_cancel(self, args):
+        try:
+            result = self.handler.cancel(args.operation)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/image@2", "Cancel")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_ImageV2CancelResult, _write_oa_image_v2_cancel_result, _read_oa_image_v2_cancel_result, "Cancellation", result)
+        return payload
 
 
 class Video:
@@ -20594,8 +22982,7 @@ class VideoClient(Video):
         _args.request = request
         _arguments = _service_encode(_write_oa_video_start_arguments, _args, 1)
         _service_decode(_read_oa_video_start_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/video@1", "Start", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/video@1", "Start")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/video@1", "Start", _arguments), "abstraction.inference/video@1", "Start")
         _result = _service_decode(_read_oa_video_start_result, _payload, 1)
         return _result.value
 
@@ -20605,8 +22992,7 @@ class VideoClient(Video):
         _args.operation = operation
         _arguments = _service_encode(_write_oa_video_observe_arguments, _args, 1)
         _service_decode(_read_oa_video_observe_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/video@1", "Observe", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/video@1", "Observe")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/video@1", "Observe", _arguments), "abstraction.inference/video@1", "Observe")
         _result = _service_decode(_read_oa_video_observe_result, _payload, 1)
         return _result.value
 
@@ -20616,10 +23002,113 @@ class VideoClient(Video):
         _args.operation = operation
         _arguments = _service_encode(_write_oa_video_cancel_arguments, _args, 1)
         _service_decode(_read_oa_video_cancel_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/video@1", "Cancel", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/video@1", "Cancel")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/video@1", "Cancel", _arguments), "abstraction.inference/video@1", "Cancel")
         _result = _service_decode(_read_oa_video_cancel_result, _payload, 1)
         return _result.value
+
+
+class VideoDispatcher:
+    """Answers abstraction.inference/video@1 frames with handler, an object with Video's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/video@1"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/video@1", True, ""
+        ok, why = ready()
+        return "abstraction.inference/video@1", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/video@1":
+            raise DispatchError("unknown_service")
+        if request.method == "Start":
+            raise DispatchError("wrong_mode")
+        if request.method == "Observe":
+            raise DispatchError("wrong_mode")
+        if request.method == "Cancel":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/video@1":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "Start":
+                args = _service_decode(_read_oa_video_start_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_start(args))
+            if request.method == "Observe":
+                args = _service_decode(_read_oa_video_observe_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe(args))
+            if request.method == "Cancel":
+                args = _service_decode(_read_oa_video_cancel_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_cancel(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_start(self, args):
+        try:
+            result = self.handler.start(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/video@1", "Start")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_VideoStartResult, _write_oa_video_start_result, _read_oa_video_start_result, "VideoAdmission", result)
+        return payload
+
+    def _invoke_observe(self, args):
+        try:
+            result = self.handler.observe(args.operation)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/video@1", "Observe")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_VideoObserveResult, _write_oa_video_observe_result, _read_oa_video_observe_result, "VideoObservation", result)
+        return payload
+
+    def _invoke_cancel(self, args):
+        try:
+            result = self.handler.cancel(args.operation)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/video@1", "Cancel")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_VideoCancelResult, _write_oa_video_cancel_result, _read_oa_video_cancel_result, "Cancellation", result)
+        return payload
 
 
 class Operator:
@@ -20695,6 +23184,31 @@ class Operator:
         Gated by host.manage."""
         raise NotImplementedError
 
+    def ollama(self) -> OllamaState:
+        """Read the Ollama surface setting, whether port 11434 is free and whether
+        OA holds it now. Gated by abstraction.inference/host.manage on resource
+        account."""
+        raise NotImplementedError
+
+    def observe_operator(self, after: str, wait_ms: int) -> OperatorObservation:
+        """Wait up to wait_ms milliseconds for anything the Hosts, Keys, Requests,
+        Gateway or standard-port read would answer differently: a key change, a
+        gateway or standard-port setting, a host reading or a new request record
+        (INF-P6). Each read counts only when the caller holds that read's rule,
+        rechecked after every read and wake; a caller holding none of them is
+        forbidden. Runtime restart or a foreign caller cursor gives gap. An
+        earlier operator@1 answers unknown_method."""
+        raise NotImplementedError
+
+    def set_ollama(self, expected_revision: str, standard_port: bool, extension_origins: list[str]) -> OllamaChange:
+        """Conditionally write the Ollama surface setting to the runtime state and
+        apply it to the running runtime: standard_port listens on
+        127.0.0.1:11434 for Ollama's API, and off stops that listener and its
+        connections. extension_origins replaces the list of browser extension
+        origins the /api routes answer; a web origin is never accepted. The
+        setting survives a restart. Gated by host.manage."""
+        raise NotImplementedError
+
     def program_budgets(self, credential: str) -> ProgramBudgetPage:
         """Read one credential's durable per-program budgets and observed usage in
         the existing ceiling owner. Gated by abstraction.inference/host.manage
@@ -20721,8 +23235,7 @@ class OperatorClient(Operator):
         _args = _OperatorHostsArguments()
         _arguments = _service_encode(_write_oa_operator_hosts_arguments, _args, 1)
         _service_decode(_read_oa_operator_hosts_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "Hosts", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "Hosts")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "Hosts", _arguments), "abstraction.inference/operator@1", "Hosts")
         _result = _service_decode(_read_oa_operator_hosts_result, _payload, 1)
         return _result.value
 
@@ -20734,8 +23247,7 @@ class OperatorClient(Operator):
         _args.host = host
         _arguments = _service_encode(_write_oa_operator_add_host_arguments, _args, 1)
         _service_decode(_read_oa_operator_add_host_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "AddHost", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "AddHost")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "AddHost", _arguments), "abstraction.inference/operator@1", "AddHost")
         _result = _service_decode(_read_oa_operator_add_host_result, _payload, 1)
         return _result.value
 
@@ -20747,8 +23259,7 @@ class OperatorClient(Operator):
         _args.name = name
         _arguments = _service_encode(_write_oa_operator_remove_host_arguments, _args, 1)
         _service_decode(_read_oa_operator_remove_host_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "RemoveHost", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "RemoveHost")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "RemoveHost", _arguments), "abstraction.inference/operator@1", "RemoveHost")
         _result = _service_decode(_read_oa_operator_remove_host_result, _payload, 1)
         return _result.value
 
@@ -20756,8 +23267,7 @@ class OperatorClient(Operator):
         _args = _OperatorKeysArguments()
         _arguments = _service_encode(_write_oa_operator_keys_arguments, _args, 1)
         _service_decode(_read_oa_operator_keys_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "Keys", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "Keys")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "Keys", _arguments), "abstraction.inference/operator@1", "Keys")
         _result = _service_decode(_read_oa_operator_keys_result, _payload, 1)
         return _result.value
 
@@ -20769,8 +23279,7 @@ class OperatorClient(Operator):
         _args.credential = credential
         _arguments = _service_encode(_write_oa_operator_issue_key_arguments, _args, 1)
         _service_decode(_read_oa_operator_issue_key_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "IssueKey", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "IssueKey")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "IssueKey", _arguments), "abstraction.inference/operator@1", "IssueKey")
         _result = _service_decode(_read_oa_operator_issue_key_result, _payload, 1)
         return _result.value
 
@@ -20780,8 +23289,7 @@ class OperatorClient(Operator):
         _args.program = program
         _arguments = _service_encode(_write_oa_operator_revoke_key_arguments, _args, 1)
         _service_decode(_read_oa_operator_revoke_key_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "RevokeKey", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "RevokeKey")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "RevokeKey", _arguments), "abstraction.inference/operator@1", "RevokeKey")
         _result = _service_decode(_read_oa_operator_revoke_key_result, _payload, 1)
         return _result.value
 
@@ -20793,8 +23301,7 @@ class OperatorClient(Operator):
         _args.max_entries = max_entries
         _arguments = _service_encode(_write_oa_operator_audit_arguments, _args, 1)
         _service_decode(_read_oa_operator_audit_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "Audit", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "Audit")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "Audit", _arguments), "abstraction.inference/operator@1", "Audit")
         _result = _service_decode(_read_oa_operator_audit_result, _payload, 1)
         return _result.value
 
@@ -20806,8 +23313,7 @@ class OperatorClient(Operator):
         _args.max_entries = max_entries
         _arguments = _service_encode(_write_oa_operator_requests_arguments, _args, 1)
         _service_decode(_read_oa_operator_requests_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "Requests", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "Requests")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "Requests", _arguments), "abstraction.inference/operator@1", "Requests")
         _result = _service_decode(_read_oa_operator_requests_result, _payload, 1)
         return _result.value
 
@@ -20815,8 +23321,7 @@ class OperatorClient(Operator):
         _args = _OperatorGatewayArguments()
         _arguments = _service_encode(_write_oa_operator_gateway_arguments, _args, 1)
         _service_decode(_read_oa_operator_gateway_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "Gateway", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "Gateway")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "Gateway", _arguments), "abstraction.inference/operator@1", "Gateway")
         _result = _service_decode(_read_oa_operator_gateway_result, _payload, 1)
         return _result.value
 
@@ -20830,9 +23335,55 @@ class OperatorClient(Operator):
         _args.address = address
         _arguments = _service_encode(_write_oa_operator_set_gateway_arguments, _args, 1)
         _service_decode(_read_oa_operator_set_gateway_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "SetGateway", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "SetGateway")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "SetGateway", _arguments), "abstraction.inference/operator@1", "SetGateway")
         _result = _service_decode(_read_oa_operator_set_gateway_result, _payload, 1)
+        return _result.value
+
+    def ollama(self) -> OllamaState:
+        _args = _OperatorOllamaArguments()
+        _arguments = _service_encode(_write_oa_operator_ollama_arguments, _args, 1)
+        _service_decode(_read_oa_operator_ollama_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "Ollama", _arguments), "abstraction.inference/operator@1", "Ollama")
+        _result = _service_decode(_read_oa_operator_ollama_result, _payload, 1)
+        return _result.value
+
+    def observe_operator(self, after: str, wait_ms: int) -> OperatorObservation:
+        _service_check("string", after)
+        _service_check("i64", wait_ms)
+        _args = _OperatorObserveOperatorArguments()
+        _args.after = after
+        _args.wait_ms = wait_ms
+        _arguments = _service_encode(_write_oa_operator_observe_operator_arguments, _args, 1)
+        _service_decode(_read_oa_operator_observe_operator_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "ObserveOperator", _arguments), "abstraction.inference/operator@1", "ObserveOperator")
+        _result = _service_decode(_read_oa_operator_observe_operator_result, _payload, 1)
+        return _result.value
+
+    def observe_operator_pages(self, after: str, wait_ms: int):
+        if type(wait_ms) is not int or not 0 <= wait_ms <= 30000:
+            raise ValueError("observe wait_ms is 0..30000")
+        _observe_client = self
+        class _ObservePages:
+            def __iter__(self): return self
+            def __next__(self):
+                nonlocal after
+                _observe_page = _observe_client.observe_operator(after, wait_ms)
+                after = _observe_page.next
+                return _observe_page
+        return _ObservePages()
+
+    def set_ollama(self, expected_revision: str, standard_port: bool, extension_origins: list[str]) -> OllamaChange:
+        _service_check("string", expected_revision)
+        _service_check("bool", standard_port)
+        _service_check("list<string>", extension_origins)
+        _args = _OperatorSetOllamaArguments()
+        _args.expected_revision = expected_revision
+        _args.standard_port = standard_port
+        _args.extension_origins = extension_origins
+        _arguments = _service_encode(_write_oa_operator_set_ollama_arguments, _args, 1)
+        _service_decode(_read_oa_operator_set_ollama_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "SetOllama", _arguments), "abstraction.inference/operator@1", "SetOllama")
+        _result = _service_decode(_read_oa_operator_set_ollama_result, _payload, 1)
         return _result.value
 
     def program_budgets(self, credential: str) -> ProgramBudgetPage:
@@ -20841,8 +23392,7 @@ class OperatorClient(Operator):
         _args.credential = credential
         _arguments = _service_encode(_write_oa_operator_program_budgets_arguments, _args, 1)
         _service_decode(_read_oa_operator_program_budgets_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "ProgramBudgets", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "ProgramBudgets")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "ProgramBudgets", _arguments), "abstraction.inference/operator@1", "ProgramBudgets")
         _result = _service_decode(_read_oa_operator_program_budgets_result, _payload, 1)
         return _result.value
 
@@ -20852,10 +23402,305 @@ class OperatorClient(Operator):
         _args.request = request
         _arguments = _service_encode(_write_oa_operator_set_program_budget_arguments, _args, 1)
         _service_decode(_read_oa_operator_set_program_budget_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/operator@1", "SetProgramBudget", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/operator@1", "SetProgramBudget")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/operator@1", "SetProgramBudget", _arguments), "abstraction.inference/operator@1", "SetProgramBudget")
         _result = _service_decode(_read_oa_operator_set_program_budget_result, _payload, 1)
         return _result.value
+
+
+class OperatorDispatcher:
+    """Answers abstraction.inference/operator@1 frames with handler, an object with Operator's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/operator@1"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/operator@1", True, ""
+        ok, why = ready()
+        return "abstraction.inference/operator@1", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/operator@1":
+            raise DispatchError("unknown_service")
+        if request.method == "Hosts":
+            raise DispatchError("wrong_mode")
+        if request.method == "AddHost":
+            raise DispatchError("wrong_mode")
+        if request.method == "RemoveHost":
+            raise DispatchError("wrong_mode")
+        if request.method == "Keys":
+            raise DispatchError("wrong_mode")
+        if request.method == "IssueKey":
+            raise DispatchError("wrong_mode")
+        if request.method == "RevokeKey":
+            raise DispatchError("wrong_mode")
+        if request.method == "Audit":
+            raise DispatchError("wrong_mode")
+        if request.method == "Requests":
+            raise DispatchError("wrong_mode")
+        if request.method == "Gateway":
+            raise DispatchError("wrong_mode")
+        if request.method == "SetGateway":
+            raise DispatchError("wrong_mode")
+        if request.method == "Ollama":
+            raise DispatchError("wrong_mode")
+        if request.method == "ObserveOperator":
+            raise DispatchError("wrong_mode")
+        if request.method == "SetOllama":
+            raise DispatchError("wrong_mode")
+        if request.method == "ProgramBudgets":
+            raise DispatchError("wrong_mode")
+        if request.method == "SetProgramBudget":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/operator@1":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "Hosts":
+                args = _service_decode(_read_oa_operator_hosts_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_hosts(args))
+            if request.method == "AddHost":
+                args = _service_decode(_read_oa_operator_add_host_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_add_host(args))
+            if request.method == "RemoveHost":
+                args = _service_decode(_read_oa_operator_remove_host_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_remove_host(args))
+            if request.method == "Keys":
+                args = _service_decode(_read_oa_operator_keys_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_keys(args))
+            if request.method == "IssueKey":
+                args = _service_decode(_read_oa_operator_issue_key_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_issue_key(args))
+            if request.method == "RevokeKey":
+                args = _service_decode(_read_oa_operator_revoke_key_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_revoke_key(args))
+            if request.method == "Audit":
+                args = _service_decode(_read_oa_operator_audit_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_audit(args))
+            if request.method == "Requests":
+                args = _service_decode(_read_oa_operator_requests_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_requests(args))
+            if request.method == "Gateway":
+                args = _service_decode(_read_oa_operator_gateway_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_gateway(args))
+            if request.method == "SetGateway":
+                args = _service_decode(_read_oa_operator_set_gateway_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_set_gateway(args))
+            if request.method == "Ollama":
+                args = _service_decode(_read_oa_operator_ollama_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_ollama(args))
+            if request.method == "ObserveOperator":
+                args = _service_decode(_read_oa_operator_observe_operator_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_observe_operator(args))
+            if request.method == "SetOllama":
+                args = _service_decode(_read_oa_operator_set_ollama_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_set_ollama(args))
+            if request.method == "ProgramBudgets":
+                args = _service_decode(_read_oa_operator_program_budgets_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_program_budgets(args))
+            if request.method == "SetProgramBudget":
+                args = _service_decode(_read_oa_operator_set_program_budget_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_set_program_budget(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_hosts(self, args):
+        try:
+            result = self.handler.hosts()
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "Hosts")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorHostsResult, _write_oa_operator_hosts_result, _read_oa_operator_hosts_result, "HostList", result)
+        return payload
+
+    def _invoke_add_host(self, args):
+        try:
+            result = self.handler.add_host(args.expected_revision, args.host)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "AddHost")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorAddHostResult, _write_oa_operator_add_host_result, _read_oa_operator_add_host_result, "HostChange", result)
+        return payload
+
+    def _invoke_remove_host(self, args):
+        try:
+            result = self.handler.remove_host(args.expected_revision, args.name)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "RemoveHost")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorRemoveHostResult, _write_oa_operator_remove_host_result, _read_oa_operator_remove_host_result, "HostChange", result)
+        return payload
+
+    def _invoke_keys(self, args):
+        try:
+            result = self.handler.keys()
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "Keys")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorKeysResult, _write_oa_operator_keys_result, _read_oa_operator_keys_result, "KeyList", result)
+        return payload
+
+    def _invoke_issue_key(self, args):
+        try:
+            result = self.handler.issue_key(args.program, args.credential)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "IssueKey")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorIssueKeyResult, _write_oa_operator_issue_key_result, _read_oa_operator_issue_key_result, "KeyIssued", result)
+        return payload
+
+    def _invoke_revoke_key(self, args):
+        try:
+            result = self.handler.revoke_key(args.program)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "RevokeKey")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorRevokeKeyResult, _write_oa_operator_revoke_key_result, _read_oa_operator_revoke_key_result, "KeyRevoked", result)
+        return payload
+
+    def _invoke_audit(self, args):
+        try:
+            result = self.handler.audit(args.cursor, args.max_entries)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "Audit")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorAuditResult, _write_oa_operator_audit_result, _read_oa_operator_audit_result, "AuditPage", result)
+        return payload
+
+    def _invoke_requests(self, args):
+        try:
+            result = self.handler.requests(args.cursor, args.max_entries)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "Requests")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorRequestsResult, _write_oa_operator_requests_result, _read_oa_operator_requests_result, "RequestPage", result)
+        return payload
+
+    def _invoke_gateway(self, args):
+        try:
+            result = self.handler.gateway()
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "Gateway")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorGatewayResult, _write_oa_operator_gateway_result, _read_oa_operator_gateway_result, "GatewayState", result)
+        return payload
+
+    def _invoke_set_gateway(self, args):
+        try:
+            result = self.handler.set_gateway(args.expected_revision, args.open, args.address)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "SetGateway")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorSetGatewayResult, _write_oa_operator_set_gateway_result, _read_oa_operator_set_gateway_result, "GatewayChange", result)
+        return payload
+
+    def _invoke_ollama(self, args):
+        try:
+            result = self.handler.ollama()
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "Ollama")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorOllamaResult, _write_oa_operator_ollama_result, _read_oa_operator_ollama_result, "OllamaState", result)
+        return payload
+
+    def _invoke_observe_operator(self, args):
+        try:
+            result = self.handler.observe_operator(args.after, args.wait_ms)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "ObserveOperator")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorObserveOperatorResult, _write_oa_operator_observe_operator_result, _read_oa_operator_observe_operator_result, "OperatorObservation", result)
+        return payload
+
+    def _invoke_set_ollama(self, args):
+        try:
+            result = self.handler.set_ollama(args.expected_revision, args.standard_port, args.extension_origins)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "SetOllama")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorSetOllamaResult, _write_oa_operator_set_ollama_result, _read_oa_operator_set_ollama_result, "OllamaChange", result)
+        return payload
+
+    def _invoke_program_budgets(self, args):
+        try:
+            result = self.handler.program_budgets(args.credential)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "ProgramBudgets")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorProgramBudgetsResult, _write_oa_operator_program_budgets_result, _read_oa_operator_program_budgets_result, "ProgramBudgetPage", result)
+        return payload
+
+    def _invoke_set_program_budget(self, args):
+        try:
+            result = self.handler.set_program_budget(args.request)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/operator@1", "SetProgramBudget")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_OperatorSetProgramBudgetResult, _write_oa_operator_set_program_budget_result, _read_oa_operator_set_program_budget_result, "ProgramBudgetResult", result)
+        return payload
 
 
 class SelectionOperatorV2:
@@ -20926,8 +23771,7 @@ class SelectionOperatorV2Client(SelectionOperatorV2):
         _args.name = name
         _arguments = _service_encode(_write_oa_selection_operator_v2_read_effective_arguments, _args, 1)
         _service_decode(_read_oa_selection_operator_v2_read_effective_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/selection-operator@2", "ReadEffective", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/selection-operator@2", "ReadEffective")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/selection-operator@2", "ReadEffective", _arguments), "abstraction.inference/selection-operator@2", "ReadEffective")
         _result = _service_decode(_read_oa_selection_operator_v2_read_effective_result, _payload, 1)
         return _result.value
 
@@ -20939,8 +23783,7 @@ class SelectionOperatorV2Client(SelectionOperatorV2):
         _args.name = name
         _arguments = _service_encode(_write_oa_selection_operator_v2_read_arguments, _args, 1)
         _service_decode(_read_oa_selection_operator_v2_read_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/selection-operator@2", "Read", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/selection-operator@2", "Read")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/selection-operator@2", "Read", _arguments), "abstraction.inference/selection-operator@2", "Read")
         _result = _service_decode(_read_oa_selection_operator_v2_read_result, _payload, 1)
         return _result.value
 
@@ -20954,8 +23797,7 @@ class SelectionOperatorV2Client(SelectionOperatorV2):
         _args.policy = policy
         _arguments = _service_encode(_write_oa_selection_operator_v2_put_arguments, _args, 1)
         _service_decode(_read_oa_selection_operator_v2_put_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/selection-operator@2", "Put", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/selection-operator@2", "Put")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/selection-operator@2", "Put", _arguments), "abstraction.inference/selection-operator@2", "Put")
         _result = _service_decode(_read_oa_selection_operator_v2_put_result, _payload, 1)
         return _result.value
 
@@ -20969,8 +23811,7 @@ class SelectionOperatorV2Client(SelectionOperatorV2):
         _args.name = name
         _arguments = _service_encode(_write_oa_selection_operator_v2_delete_policy_arguments, _args, 1)
         _service_decode(_read_oa_selection_operator_v2_delete_policy_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/selection-operator@2", "DeletePolicy", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/selection-operator@2", "DeletePolicy")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/selection-operator@2", "DeletePolicy", _arguments), "abstraction.inference/selection-operator@2", "DeletePolicy")
         _result = _service_decode(_read_oa_selection_operator_v2_delete_policy_result, _payload, 1)
         return _result.value
 
@@ -20980,8 +23821,7 @@ class SelectionOperatorV2Client(SelectionOperatorV2):
         _args.name = name
         _arguments = _service_encode(_write_oa_selection_operator_v2_read_account_default_arguments, _args, 1)
         _service_decode(_read_oa_selection_operator_v2_read_account_default_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/selection-operator@2", "ReadAccountDefault", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/selection-operator@2", "ReadAccountDefault")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/selection-operator@2", "ReadAccountDefault", _arguments), "abstraction.inference/selection-operator@2", "ReadAccountDefault")
         _result = _service_decode(_read_oa_selection_operator_v2_read_account_default_result, _payload, 1)
         return _result.value
 
@@ -20993,8 +23833,7 @@ class SelectionOperatorV2Client(SelectionOperatorV2):
         _args.policy = policy
         _arguments = _service_encode(_write_oa_selection_operator_v2_put_account_default_arguments, _args, 1)
         _service_decode(_read_oa_selection_operator_v2_put_account_default_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/selection-operator@2", "PutAccountDefault", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/selection-operator@2", "PutAccountDefault")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/selection-operator@2", "PutAccountDefault", _arguments), "abstraction.inference/selection-operator@2", "PutAccountDefault")
         _result = _service_decode(_read_oa_selection_operator_v2_put_account_default_result, _payload, 1)
         return _result.value
 
@@ -21006,10 +23845,187 @@ class SelectionOperatorV2Client(SelectionOperatorV2):
         _args.name = name
         _arguments = _service_encode(_write_oa_selection_operator_v2_delete_account_default_arguments, _args, 1)
         _service_decode(_read_oa_selection_operator_v2_delete_account_default_arguments, _arguments, 1)
-        _request = _service_request("abstraction.inference/selection-operator@2", "DeleteAccountDefault", _arguments)
-        _payload = _service_response(self._transport.exchange_frame(_request), "abstraction.inference/selection-operator@2", "DeleteAccountDefault")
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.inference/selection-operator@2", "DeleteAccountDefault", _arguments), "abstraction.inference/selection-operator@2", "DeleteAccountDefault")
         _result = _service_decode(_read_oa_selection_operator_v2_delete_account_default_result, _payload, 1)
         return _result.value
+
+
+class SelectionOperatorV2Dispatcher:
+    """Answers abstraction.inference/selection-operator@2 frames with handler, an object with SelectionOperatorV2's methods.
+
+    Every argument is decoded and validated before the handler is called.
+    A handler's ServiceError becomes the reply's code and message; any other
+    exception reads internal and is written to standard error, and a
+    result the contract refuses reads invalid_result. A handler method
+    ready() returning (bool, str), and describe_metadata() returning
+    (guarantees, capabilities), feed endpoint@1 Describe.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+
+    def service_contract(self):
+        """The wire name serve_endpoint routes this dispatcher's frames by."""
+        return "abstraction.inference/selection-operator@2"
+
+    def describe_service(self):
+        """(contract, ready, why) as abstraction.facade/endpoint@1 Describe lists it."""
+        ready = getattr(self.handler, "ready", None)
+        if ready is None:
+            return "abstraction.inference/selection-operator@2", True, ""
+        ok, why = ready()
+        return "abstraction.inference/selection-operator@2", bool(ok), "" if ok else why
+
+    def describe_service_metadata(self):
+        """The handler's optional (guarantees, capabilities) display facts."""
+        metadata = getattr(self.handler, "describe_metadata", None)
+        return metadata() if metadata is not None else ([], {})
+
+    def write_frame(self, frame):
+        request = _service_payload(frame)
+        if request.service != "abstraction.inference/selection-operator@2":
+            raise DispatchError("unknown_service")
+        if request.method == "ReadEffective":
+            raise DispatchError("wrong_mode")
+        if request.method == "Read":
+            raise DispatchError("wrong_mode")
+        if request.method == "Put":
+            raise DispatchError("wrong_mode")
+        if request.method == "DeletePolicy":
+            raise DispatchError("wrong_mode")
+        if request.method == "ReadAccountDefault":
+            raise DispatchError("wrong_mode")
+        if request.method == "PutAccountDefault":
+            raise DispatchError("wrong_mode")
+        if request.method == "DeleteAccountDefault":
+            raise DispatchError("wrong_mode")
+        raise DispatchError("unknown_method")
+
+    def exchange_frame(self, frame, closed=None):
+        """Answers frame. closed, a threading.Event the receiver sets when the
+        caller's connection closes, and the frame's timeout_ms make the
+        CallContext the handler reads through call_context()."""
+        request = _service_payload(frame)
+        if request.service == "abstraction.facade/endpoint@1":
+            return _describe_endpoint(request, "", "", (self,))
+        if request.service != "abstraction.inference/selection-operator@2":
+            return _service_reply(request, "", DispatchError("unknown_service"))
+        token = _CALL.set(_call_context(request, closed))
+        try:
+            if request.method == "ReadEffective":
+                args = _service_decode(_read_oa_selection_operator_v2_read_effective_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_read_effective(args))
+            if request.method == "Read":
+                args = _service_decode(_read_oa_selection_operator_v2_read_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_read(args))
+            if request.method == "Put":
+                args = _service_decode(_read_oa_selection_operator_v2_put_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_put(args))
+            if request.method == "DeletePolicy":
+                args = _service_decode(_read_oa_selection_operator_v2_delete_policy_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_delete_policy(args))
+            if request.method == "ReadAccountDefault":
+                args = _service_decode(_read_oa_selection_operator_v2_read_account_default_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_read_account_default(args))
+            if request.method == "PutAccountDefault":
+                args = _service_decode(_read_oa_selection_operator_v2_put_account_default_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_put_account_default(args))
+            if request.method == "DeleteAccountDefault":
+                args = _service_decode(_read_oa_selection_operator_v2_delete_account_default_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_delete_account_default(args))
+            raise DispatchError("unknown_method")
+        except (ServiceError, DispatchError, Refusal) as error:
+            failure = error
+        finally:
+            _CALL.reset(token)
+        return _service_reply(request, "", failure)
+
+    def _invoke_read_effective(self, args):
+        try:
+            result = self.handler.read_effective(args.name)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/selection-operator@2", "ReadEffective")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SelectionOperatorV2ReadEffectiveResult, _write_oa_selection_operator_v2_read_effective_result, _read_oa_selection_operator_v2_read_effective_result, "SelectionReadV2", result)
+        return payload
+
+    def _invoke_read(self, args):
+        try:
+            result = self.handler.read(args.target_program, args.name)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/selection-operator@2", "Read")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SelectionOperatorV2ReadResult, _write_oa_selection_operator_v2_read_result, _read_oa_selection_operator_v2_read_result, "SelectionReadV2", result)
+        return payload
+
+    def _invoke_put(self, args):
+        try:
+            result = self.handler.put(args.target_program, args.expected_revision, args.policy)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/selection-operator@2", "Put")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SelectionOperatorV2PutResult, _write_oa_selection_operator_v2_put_result, _read_oa_selection_operator_v2_put_result, "SelectionChange", result)
+        return payload
+
+    def _invoke_delete_policy(self, args):
+        try:
+            result = self.handler.delete_policy(args.target_program, args.expected_revision, args.name)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/selection-operator@2", "DeletePolicy")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SelectionOperatorV2DeletePolicyResult, _write_oa_selection_operator_v2_delete_policy_result, _read_oa_selection_operator_v2_delete_policy_result, "SelectionChange", result)
+        return payload
+
+    def _invoke_read_account_default(self, args):
+        try:
+            result = self.handler.read_account_default(args.name)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/selection-operator@2", "ReadAccountDefault")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SelectionOperatorV2ReadAccountDefaultResult, _write_oa_selection_operator_v2_read_account_default_result, _read_oa_selection_operator_v2_read_account_default_result, "SelectionReadV2", result)
+        return payload
+
+    def _invoke_put_account_default(self, args):
+        try:
+            result = self.handler.put_account_default(args.expected_revision, args.policy)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/selection-operator@2", "PutAccountDefault")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SelectionOperatorV2PutAccountDefaultResult, _write_oa_selection_operator_v2_put_account_default_result, _read_oa_selection_operator_v2_put_account_default_result, "SelectionChange", result)
+        return payload
+
+    def _invoke_delete_account_default(self, args):
+        try:
+            result = self.handler.delete_account_default(args.expected_revision, args.name)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.inference/selection-operator@2", "DeleteAccountDefault")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_SelectionOperatorV2DeleteAccountDefaultResult, _write_oa_selection_operator_v2_delete_account_default_result, _read_oa_selection_operator_v2_delete_account_default_result, "SelectionChange", result)
+        return payload
+
+
+def new_idempotency_key():
+    """A fresh key for the keyed methods of abstraction.inference/chat@3: 32 base64url characters from 24 random bytes.
+
+    Keep the key to retry the same request; a new operation needs a new key."""
+    import base64
+    import secrets
+    nonce = base64.urlsafe_b64encode(secrets.token_bytes(24)).decode("ascii").rstrip("=")
+    return nonce
 
 
 def _write_oa_imported0(out, v, depth):
@@ -21110,7 +24126,7 @@ _NAMED_RECORDS = {
     "AdmissionV2": (AdmissionV2, [("outcome", "enum", "never"), ("reason", "string", "never"), ("operation", "string", "never"), ("host", "string", "never"), ("model", "string", "never"), ("retention_ms", "i64", "never"), ("idle_ms", "i64", "never"), ("retained_deltas", "i64", "never"), ("preferred_model", "string", "zero"), ("selection_reason", "enum", "absent"), ]),
     "DeltaPage": (DeltaPage, [("outcome", "enum", "never"), ("deltas", "list<Delta>", "never"), ("next", "i64", "never"), ("at_end", "bool", "never"), ]),
     "Cancellation": (Cancellation, [("outcome", "enum", "never"), ("reply_outcome", "enum", "absent"), ]),
-    "ChatProgress": (ChatProgress, [("phase", "enum", "never"), ("done", "i64", "absent"), ("total", "i64", "absent"), ("unit", "string", "absent"), ]),
+    "ChatProgress": (ChatProgress, [("phase", "enum", "never"), ("done", "i64", "absent"), ("total", "i64", "absent"), ("unit", "string", "absent"), ("waiting", "string", "absent"), ]),
     "ChatUsage": (ChatUsage, [("input", "i64", "absent"), ("output", "i64", "absent"), ("cache_read", "i64", "absent"), ("cache_write", "i64", "absent"), ("reasoning", "i64", "absent"), ]),
     "ChatToolChoice": (ChatToolChoice, [("kind", "enum", "never"), ("name", "string", "zero"), ]),
     "ChatTool": (ChatTool, [("name", "string", "never"), ("description", "string", "never"), ("parameters", "string", "never"), ("strict", "bool", "absent"), ]),
@@ -21173,11 +24189,14 @@ _NAMED_RECORDS = {
     "RequestPage": (RequestPage, [("outcome", "enum", "never"), ("entries", "list<RequestEntry>", "never"), ("next", "i64", "never"), ("at_end", "bool", "never"), ]),
     "GatewayState": (GatewayState, [("outcome", "enum", "never"), ("revision", "string", "never"), ("open", "bool", "never"), ("address", "string", "never"), ("listening", "bool", "never"), ("listening_address", "string", "never"), ("why", "string", "never"), ]),
     "GatewayChange": (GatewayChange, [("outcome", "enum", "never"), ("revision", "string", "never"), ("reason", "string", "never"), ]),
+    "OllamaState": (OllamaState, [("outcome", "enum", "never"), ("revision", "string", "never"), ("standard_port", "bool", "never"), ("port_free", "bool", "never"), ("listening", "bool", "never"), ("extension_origins", "list<string>", "never"), ("why", "string", "never"), ]),
+    "OllamaChange": (OllamaChange, [("outcome", "enum", "never"), ("revision", "string", "never"), ("reason", "string", "never"), ]),
     "ProgramBudget": (ProgramBudget, [("tokens_per_day", "i64", "zero"), ("micros_per_day", "i64", "zero"), ("requests_per_day", "i64", "zero"), ("images_per_day", "i64", "zero"), ("audio_seconds_per_day", "i64", "zero"), ("characters_per_day", "i64", "zero"), ]),
     "ProgramBudgetEntry": (ProgramBudgetEntry, [("program", "string", "never"), ("budget", "ProgramBudget", "absent"), ("spend", "Spend", "never"), ("cost_unreported", "bool", "zero"), ]),
     "ProgramBudgetPage": (ProgramBudgetPage, [("outcome", "enum", "never"), ("revision", "string", "never"), ("entries", "list<ProgramBudgetEntry>", "never"), ("profiles", "list<string>", "never"), ]),
     "ProgramBudgetResult": (ProgramBudgetResult, [("outcome", "enum", "never"), ("revision", "string", "never"), ("reason", "string", "never"), ]),
     "ProgramBudgetChange": (ProgramBudgetChange, [("expected_revision", "string", "never"), ("credential", "string", "never"), ("program", "string", "never"), ("budget", "ProgramBudget", "absent"), ]),
+    "OperatorObservation": (OperatorObservation, [("outcome", "enum", "never"), ("next", "string", "never"), ]),
     "SelectionChange": (SelectionChange, [("outcome", "enum", "never"), ("revision", "string", "never"), ("reason", "string", "never"), ]),
     "SelectionCandidateV2": (SelectionCandidateV2, [("model", "string", "never"), ("placement", "enum", "never"), ("credential", "string", "zero"), ("provider", "string", "zero"), ]),
     "SelectionPolicyV2": (SelectionPolicyV2, [("name", "string", "never"), ("candidates", "list<SelectionCandidateV2>", "never"), ]),
@@ -21556,6 +24575,14 @@ def _check_gateway_change(v, depth=0, limit=_DEPTH_LIMIT):
     _named_check("GatewayChange", v, depth, min(limit, _DEPTH_LIMIT))
 
 
+def _check_ollama_state(v, depth=0, limit=_DEPTH_LIMIT):
+    _named_check("OllamaState", v, depth, min(limit, _DEPTH_LIMIT))
+
+
+def _check_ollama_change(v, depth=0, limit=_DEPTH_LIMIT):
+    _named_check("OllamaChange", v, depth, min(limit, _DEPTH_LIMIT))
+
+
 def _check_program_budget(v, depth=0, limit=_DEPTH_LIMIT):
     _named_check("ProgramBudget", v, depth, min(limit, _DEPTH_LIMIT))
 
@@ -21574,6 +24601,10 @@ def _check_program_budget_result(v, depth=0, limit=_DEPTH_LIMIT):
 
 def _check_program_budget_change(v, depth=0, limit=_DEPTH_LIMIT):
     _named_check("ProgramBudgetChange", v, depth, min(limit, _DEPTH_LIMIT))
+
+
+def _check_operator_observation(v, depth=0, limit=_DEPTH_LIMIT):
+    _named_check("OperatorObservation", v, depth, min(limit, _DEPTH_LIMIT))
 
 
 def _check_selection_change(v, depth=0, limit=_DEPTH_LIMIT):
@@ -24392,6 +27423,76 @@ def decode_gateway_change(data):
     return v
 
 
+def _decode_ollama_state_at(data, depth, limit):
+    r = _Reader(bytes(data))
+    if depth < 0 or limit < 1:
+        raise r.refuse("depth_exceeded")
+    r.depth = depth
+    r.limit = min(limit, _DEPTH_LIMIT)
+    r.ws()
+    v = _read_ollama_state(r)
+    return v, r.pos
+
+
+def _encode_ollama_state_at(v, depth):
+    if depth < 0 or depth >= _DEPTH_LIMIT:
+        raise _Reader(b"").refuse("depth_exceeded")
+    _check_ollama_state(v, depth, _DEPTH_LIMIT)
+    out = bytearray()
+    _write_ollama_state(out, v, depth)
+    _decode_ollama_state_at(out, depth, _DEPTH_LIMIT)
+    return bytes(out)
+
+
+def encode_ollama_state(v):
+    return _encode_ollama_state_at(v, 0) + "\n".encode()
+
+
+def decode_ollama_state(data):
+    v, n = _decode_ollama_state_at(data, 0, _DEPTH_LIMIT)
+    r = _Reader(bytes(data))
+    r.pos = n
+    r.ws()
+    if r.pos != len(r.buf):
+        raise r.refuse("trailing_bytes")
+    return v
+
+
+def _decode_ollama_change_at(data, depth, limit):
+    r = _Reader(bytes(data))
+    if depth < 0 or limit < 1:
+        raise r.refuse("depth_exceeded")
+    r.depth = depth
+    r.limit = min(limit, _DEPTH_LIMIT)
+    r.ws()
+    v = _read_ollama_change(r)
+    return v, r.pos
+
+
+def _encode_ollama_change_at(v, depth):
+    if depth < 0 or depth >= _DEPTH_LIMIT:
+        raise _Reader(b"").refuse("depth_exceeded")
+    _check_ollama_change(v, depth, _DEPTH_LIMIT)
+    out = bytearray()
+    _write_ollama_change(out, v, depth)
+    _decode_ollama_change_at(out, depth, _DEPTH_LIMIT)
+    return bytes(out)
+
+
+def encode_ollama_change(v):
+    return _encode_ollama_change_at(v, 0) + "\n".encode()
+
+
+def decode_ollama_change(data):
+    v, n = _decode_ollama_change_at(data, 0, _DEPTH_LIMIT)
+    r = _Reader(bytes(data))
+    r.pos = n
+    r.ws()
+    if r.pos != len(r.buf):
+        raise r.refuse("trailing_bytes")
+    return v
+
+
 def _decode_program_budget_at(data, depth, limit):
     r = _Reader(bytes(data))
     if depth < 0 or limit < 1:
@@ -24559,6 +27660,41 @@ def encode_program_budget_change(v):
 
 def decode_program_budget_change(data):
     v, n = _decode_program_budget_change_at(data, 0, _DEPTH_LIMIT)
+    r = _Reader(bytes(data))
+    r.pos = n
+    r.ws()
+    if r.pos != len(r.buf):
+        raise r.refuse("trailing_bytes")
+    return v
+
+
+def _decode_operator_observation_at(data, depth, limit):
+    r = _Reader(bytes(data))
+    if depth < 0 or limit < 1:
+        raise r.refuse("depth_exceeded")
+    r.depth = depth
+    r.limit = min(limit, _DEPTH_LIMIT)
+    r.ws()
+    v = _read_operator_observation(r)
+    return v, r.pos
+
+
+def _encode_operator_observation_at(v, depth):
+    if depth < 0 or depth >= _DEPTH_LIMIT:
+        raise _Reader(b"").refuse("depth_exceeded")
+    _check_operator_observation(v, depth, _DEPTH_LIMIT)
+    out = bytearray()
+    _write_operator_observation(out, v, depth)
+    _decode_operator_observation_at(out, depth, _DEPTH_LIMIT)
+    return bytes(out)
+
+
+def encode_operator_observation(v):
+    return _encode_operator_observation_at(v, 0) + "\n".encode()
+
+
+def decode_operator_observation(data):
+    v, n = _decode_operator_observation_at(data, 0, _DEPTH_LIMIT)
     r = _Reader(bytes(data))
     r.pos = n
     r.ws()

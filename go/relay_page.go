@@ -1,10 +1,8 @@
 package inference
 
 import (
-	"context"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	"math"
-	"time"
 )
 
 // validateRelayChatPage checks continuity before any provider data reaches the
@@ -44,17 +42,4 @@ func validateRelayChatPage(page wire.DeltaPage, cursor int64) bool {
 	// A sequential relay always consumes the terminal event itself. at_end
 	// without that event means continuity was lost and cannot be reconstructed.
 	return page.AtEnd == ended
-}
-
-// idleRelay prevents a provider returning immediate empty pages from spinning.
-// The caller's operation deadline and cancellation still bound the wait.
-func idleRelay(ctx context.Context) bool {
-	timer := time.NewTimer(100 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
 }

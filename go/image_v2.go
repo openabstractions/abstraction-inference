@@ -99,6 +99,6 @@ func (p *Provider) ObserveImageV2(ctx context.Context, subject Subject, id strin
 	return p.ObserveImage(ctx, subject, id, cursor, maxDeltas, maxBytes, waitMS)
 }
 
-func (p *Provider) CancelImageV2(subject Subject, id string) wire.Cancellation {
-	return p.CancelImage(subject, id)
+func (p *Provider) CancelImageV2(ctx context.Context, subject Subject, id string) wire.Cancellation {
+	return p.CancelImage(ctx, subject, id)
 }

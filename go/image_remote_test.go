@@ -83,6 +83,9 @@ func (imageRemoteInventory) Offer(routerwire.OfferRequest) (routerwire.OfferSnap
 func (imageRemoteInventory) ObserveOffer(routerwire.OfferRequest, string, int64) (routerwire.OfferObservation, error) {
 	return routerwire.OfferObservation{}, nil
 }
+func (imageRemoteInventory) ObserveHosts(string, int64) (routerwire.HostsObservation, error) {
+	return routerwire.HostsObservation{Outcome: routerwire.HostsObservationOutcomeUnavailable}, nil
+}
 
 type countingRemoteImage struct{ starts atomic.Int64 }
 

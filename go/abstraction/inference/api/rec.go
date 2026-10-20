@@ -8,6 +8,14 @@ import "time"
 
 import "runtime/debug"
 
+import "log/slog"
+
+import "context"
+
+import "crypto/rand"
+
+import "encoding/base64"
+
 type Raw = string
 
 func escByte(out []byte, c byte) []byte {
@@ -1356,14 +1364,16 @@ func (v CancelOutcome) Known() bool {
 type ChatProgressPhase string
 
 const (
-	ChatProgressPhaseQueued  ChatProgressPhase = "queued"
-	ChatProgressPhaseLoading ChatProgressPhase = "loading"
-	ChatProgressPhaseWarming ChatProgressPhase = "warming"
+	ChatProgressPhaseQueued      ChatProgressPhase = "queued"
+	ChatProgressPhaseLoading     ChatProgressPhase = "loading"
+	ChatProgressPhaseWarming     ChatProgressPhase = "warming"
+	ChatProgressPhaseActivating  ChatProgressPhase = "activating"
+	ChatProgressPhaseAuthorizing ChatProgressPhase = "authorizing"
 )
 
 // ChatProgressPhaseValues returns every member of ChatProgressPhase in declaration order, in a new slice.
 func ChatProgressPhaseValues() []ChatProgressPhase {
-	return []ChatProgressPhase{ChatProgressPhaseQueued, ChatProgressPhaseLoading, ChatProgressPhaseWarming}
+	return []ChatProgressPhase{ChatProgressPhaseQueued, ChatProgressPhaseLoading, ChatProgressPhaseWarming, ChatProgressPhaseActivating, ChatProgressPhaseAuthorizing}
 }
 
 // IsKnown reports whether v is a declared member of ChatProgressPhase.
@@ -1372,7 +1382,7 @@ func (v ChatProgressPhase) IsKnown() bool { return v.Known() }
 // Known reports whether v is a member of ChatProgressPhase.
 func (v ChatProgressPhase) Known() bool {
 	switch v {
-	case ChatProgressPhaseQueued, ChatProgressPhaseLoading, ChatProgressPhaseWarming:
+	case ChatProgressPhaseQueued, ChatProgressPhaseLoading, ChatProgressPhaseWarming, ChatProgressPhaseActivating, ChatProgressPhaseAuthorizing:
 		return true
 	}
 	return false
@@ -4399,6 +4409,128 @@ func (v ProgramBudgetEditOutcome) Known() bool {
 	return ok
 }
 
+// OperatorObservationOutcome is a closed vocabulary. Its numeric values are private implementation
+// tags; String and ParseOperatorObservationOutcome preserve the exact wire words.
+type OperatorObservationOutcome uint32
+
+const (
+	OperatorObservationOutcomeChanged     OperatorObservationOutcome = 1
+	OperatorObservationOutcomeUnchanged   OperatorObservationOutcome = 2
+	OperatorObservationOutcomeGap         OperatorObservationOutcome = 3
+	OperatorObservationOutcomeForbidden   OperatorObservationOutcome = 4
+	OperatorObservationOutcomeUnavailable OperatorObservationOutcome = 5
+	OperatorObservationOutcomeInvalid     OperatorObservationOutcome = 6
+)
+
+// String returns v's exact wire word, or the empty string for an invalid value.
+func (v OperatorObservationOutcome) String() string {
+	word, _ := v.WireName()
+	return word
+}
+
+// WireName returns v's exact wire word and whether v names a member.
+func (v OperatorObservationOutcome) WireName() (string, bool) {
+	switch v {
+	case OperatorObservationOutcomeChanged:
+		return "changed", true
+	case OperatorObservationOutcomeUnchanged:
+		return "unchanged", true
+	case OperatorObservationOutcomeGap:
+		return "gap", true
+	case OperatorObservationOutcomeForbidden:
+		return "forbidden", true
+	case OperatorObservationOutcomeUnavailable:
+		return "unavailable", true
+	case OperatorObservationOutcomeInvalid:
+		return "invalid", true
+	}
+	return "", false
+}
+
+// ParseOperatorObservationOutcome returns the member named by an exact wire word.
+func ParseOperatorObservationOutcome(word string) (OperatorObservationOutcome, bool) {
+	switch word {
+	case "changed":
+		return OperatorObservationOutcomeChanged, true
+	case "unchanged":
+		return OperatorObservationOutcomeUnchanged, true
+	case "gap":
+		return OperatorObservationOutcomeGap, true
+	case "forbidden":
+		return OperatorObservationOutcomeForbidden, true
+	case "unavailable":
+		return OperatorObservationOutcomeUnavailable, true
+	case "invalid":
+		return OperatorObservationOutcomeInvalid, true
+	}
+	return OperatorObservationOutcome(0), false
+}
+
+// MarshalText preserves the member's exact wire word for standard text users,
+// including JSON object keys. Invalid and zero values are refused.
+func (v OperatorObservationOutcome) MarshalText() ([]byte, error) {
+	word, ok := v.WireName()
+	if !ok {
+		return nil, &Refusal{Word: "bad_enum", Offset: 0}
+	}
+	return []byte(word), nil
+}
+
+// UnmarshalText accepts an exact wire word and refuses unknown text.
+func (v *OperatorObservationOutcome) UnmarshalText(text []byte) error {
+	word, ok := ParseOperatorObservationOutcome(string(text))
+	if !ok {
+		return &Refusal{Word: "bad_enum", Offset: 0}
+	}
+	*v = word
+	return nil
+}
+
+// MarshalJSON keeps closed vocabularies as JSON strings rather than their
+// private numeric implementation tags.
+func (v OperatorObservationOutcome) MarshalJSON() ([]byte, error) {
+	word, ok := v.WireName()
+	if !ok {
+		return nil, &Refusal{Word: "bad_enum", Offset: 0}
+	}
+	return esc(nil, word), nil
+}
+
+// UnmarshalJSON accepts only an exact JSON string member. Numbers, null and
+// unknown strings are refused by the same codec rules as generated records.
+func (v *OperatorObservationOutcome) UnmarshalJSON(data []byte) error {
+	r := reader{buf: data}
+	r.ws()
+	word, err := r.str()
+	if err != nil {
+		return err
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		return r.refuse("trailing_bytes")
+	}
+	parsed, ok := ParseOperatorObservationOutcome(word)
+	if !ok {
+		return r.refuse("bad_enum")
+	}
+	*v = parsed
+	return nil
+}
+
+// OperatorObservationOutcomeValues returns every member of OperatorObservationOutcome in declaration order, in a new slice.
+func OperatorObservationOutcomeValues() []OperatorObservationOutcome {
+	return []OperatorObservationOutcome{OperatorObservationOutcomeChanged, OperatorObservationOutcomeUnchanged, OperatorObservationOutcomeGap, OperatorObservationOutcomeForbidden, OperatorObservationOutcomeUnavailable, OperatorObservationOutcomeInvalid}
+}
+
+// IsKnown reports whether v is a declared member of OperatorObservationOutcome.
+func (v OperatorObservationOutcome) IsKnown() bool { return v.Known() }
+
+// Known reports whether v is a member of OperatorObservationOutcome.
+func (v OperatorObservationOutcome) Known() bool {
+	_, ok := v.WireName()
+	return ok
+}
+
 // CandidatePlacement is a closed vocabulary. Its numeric values are private implementation
 // tags; String and ParseCandidatePlacement preserve the exact wire words.
 type CandidatePlacement uint32
@@ -4630,11 +4762,12 @@ const (
 	ServiceErrorCodeUnknownService ServiceErrorCode = "unknown_service"
 	ServiceErrorCodeUnknownMethod  ServiceErrorCode = "unknown_method"
 	ServiceErrorCodeWrongMode      ServiceErrorCode = "wrong_mode"
+	ServiceErrorCodeInternal       ServiceErrorCode = "internal"
 )
 
 // ServiceErrorCodeValues returns every member of ServiceErrorCode in declaration order, in a new slice.
 func ServiceErrorCodeValues() []ServiceErrorCode {
-	return []ServiceErrorCode{ServiceErrorCodeHandlerError, ServiceErrorCodeInvalidResult, ServiceErrorCodeUnknownVersion, ServiceErrorCodeUnknownService, ServiceErrorCodeUnknownMethod, ServiceErrorCodeWrongMode}
+	return []ServiceErrorCode{ServiceErrorCodeHandlerError, ServiceErrorCodeInvalidResult, ServiceErrorCodeUnknownVersion, ServiceErrorCodeUnknownService, ServiceErrorCodeUnknownMethod, ServiceErrorCodeWrongMode, ServiceErrorCodeInternal}
 }
 
 // IsKnown reports whether v is a declared member of ServiceErrorCode.
@@ -4643,7 +4776,7 @@ func (v ServiceErrorCode) IsKnown() bool { return v.Known() }
 // Known reports whether v is a member of ServiceErrorCode.
 func (v ServiceErrorCode) Known() bool {
 	switch v {
-	case ServiceErrorCodeHandlerError, ServiceErrorCodeInvalidResult, ServiceErrorCodeUnknownVersion, ServiceErrorCodeUnknownService, ServiceErrorCodeUnknownMethod, ServiceErrorCodeWrongMode:
+	case ServiceErrorCodeHandlerError, ServiceErrorCodeInvalidResult, ServiceErrorCodeUnknownVersion, ServiceErrorCodeUnknownService, ServiceErrorCodeUnknownMethod, ServiceErrorCodeWrongMode, ServiceErrorCodeInternal:
 		return true
 	}
 	return false
@@ -5484,14 +5617,19 @@ type Cancellation struct {
 
 // Provider-reported progress for one accepted chat request. done and total are
 // absent when unreported; reported zero stays zero. unit is the provider's
-// display label and is present with numeric progress. Its byte ceiling derives
-// from IPC-F1's one control frame; the whole encoded record must fit that
-// frame. Numbers and heartbeats are never synthesized.
+// display label and is present with numeric progress. waiting is a word from
+// abstraction-job's waiting-word catalogue (JOB-A15) naming what holds this
+// request, such as card:held_by:another-app. It is present only while that wait
+// lasts; the provider sends the next progress record without it when the wait
+// ends. Its byte ceiling derives from IPC-F1's one control frame; the whole
+// encoded record must fit that frame. Numbers and heartbeats are never
+// synthesized.
 type ChatProgress struct {
-	Phase ChatProgressPhase
-	Done  *int64
-	Total *int64
-	Unit  string
+	Phase   ChatProgressPhase
+	Done    *int64
+	Total   *int64
+	Unit    string
+	Waiting string
 }
 
 // Token counts reported by the provider. Absent means unreported and zero means
@@ -6248,8 +6386,10 @@ type HostChange struct {
 }
 
 // A local key minted for one program. program is the normalized absolute
-// executable path the window requires of the bound peer presenting the key.
-// name is the abstraction.credentials record holding it as kind
+// executable path the window requires of the bound peer presenting the key, or
+// msix:<package family> for a program inside an installed package, which the
+// window compares with the family of the packaged peer presenting the key. name
+// is the abstraction.credentials record holding it as kind
 // openabstractions/local-key@1. credential, when present, is the hosted
 // credential name the window's requests may spend under; without it the
 // window's requests are local-only. issued_unix_ms is when it was minted, in
@@ -6275,10 +6415,12 @@ type KeyList struct {
 // applied carries the key, once, and its record. The key is the only secret
 // operator@1 ever returns: the runtime minted it, it authorizes nothing by
 // itself, and no later call reads it back. The operator gives it to the
-// program, for example as that program's API key setting. conflict means the
-// program holds an active key; revoke it first. invalid carries the field in
-// reason. no_secure_store means the runtime has no platform store to hold it.
-// Other outcomes carry no key and no record.
+// program, for example as that program's API key setting. On applied, reason is
+// empty, or for a key minted for a script host it is the script-host warning
+// the person reads beside the key. conflict means the program holds an active
+// key; revoke it first. invalid carries the field in reason. no_secure_store
+// means the runtime has no platform store to hold it. Other outcomes carry no
+// key and no record.
 type KeyIssued struct {
 	Outcome EditOutcome
 	Reason  string
@@ -6392,6 +6534,38 @@ type GatewayChange struct {
 	Reason   string
 }
 
+// page carries the Ollama surface setting kept in the runtime state at
+// revision, and the port in this runtime now. standard_port is the person's
+// switch: the gateway also answers Ollama's API on 127.0.0.1:11434. port_free
+// is true when nothing else listens on 11434; listening is true when OA holds
+// it now. extension_origins are the browser extension origins the /api routes
+// answer, each exactly chrome-extension://<id> or moz-extension://<uuid>. why
+// names the failure when standard_port is set and the port is not held, as
+// listen:<detail>. Refusals carry an empty revision, origins and why, and every
+// flag false.
+type OllamaState struct {
+	Outcome          ListOutcome
+	Revision         string
+	StandardPort     bool
+	PortFree         bool
+	Listening        bool
+	ExtensionOrigins []string
+	Why              string
+}
+
+// applied carries the new setting revision; the runtime has opened or closed
+// the standard port before replying. conflict means expected_revision is not
+// current and carries the current revision. invalid carries the field in
+// reason: extension_origins when an entry is not exactly one
+// chrome-extension://<id> or moz-extension://<uuid>. unavailable carries
+// listen:<detail> in reason when the setting was written and the port could not
+// be held. Other outcomes carry an empty revision.
+type OllamaChange struct {
+	Outcome  EditOutcome
+	Revision string
+	Reason   string
+}
+
 // One program's budget for a credential per UTC day: observed input plus output
 // tokens, currency millionths rounded up per reported cost, requests, generated
 // images, whole audio seconds and characters. Every value is nonnegative; zero
@@ -6454,6 +6628,17 @@ type ProgramBudgetChange struct {
 	Credential       string
 	Program          string
 	Budget           *ProgramBudget
+}
+
+// Signal-only invalidation of operator@1 Hosts, Keys, Requests, Gateway and the
+// standard-port read (INF-P6). Changed and unchanged carry the next cursor; an
+// empty after answers changed at once with the current cursor. Gap carries the
+// supplied cursor; restart with an empty after. Forbidden, unavailable and
+// invalid carry an empty next. It carries no records: the caller reads again
+// through the reads it invalidates.
+type OperatorObservation struct {
+	Outcome OperatorObservationOutcome
+	Next    string
 }
 
 // applied carries the new revision. conflict carries the current revision when
@@ -6636,6 +6821,11 @@ type oaTranscriptionStartArguments struct {
 	Request TranscriptionRequest
 }
 
+type oaTranscriptionStartByPolicyArguments struct {
+	SelectionPolicy string
+	Request         TranscriptionRequest
+}
+
 type oaTranscriptionObserveArguments struct {
 	Operation string
 	Cursor    int64
@@ -6650,6 +6840,11 @@ type oaTranscriptionCancelArguments struct {
 
 type oaSpeechStartArguments struct {
 	Request SpeechRequest
+}
+
+type oaSpeechStartByPolicyArguments struct {
+	SelectionPolicy string
+	Request         SpeechRequest
 }
 
 type oaSpeechObserveArguments struct {
@@ -6783,6 +6978,20 @@ type oaOperatorSetGatewayArguments struct {
 	Address          string
 }
 
+type oaOperatorOllamaArguments struct {
+}
+
+type oaOperatorObserveOperatorArguments struct {
+	After  string
+	WaitMs int64
+}
+
+type oaOperatorSetOllamaArguments struct {
+	ExpectedRevision string
+	StandardPort     bool
+	ExtensionOrigins []string
+}
+
 type oaOperatorProgramBudgetsArguments struct {
 	Credential string
 }
@@ -6831,6 +7040,7 @@ type oaServiceFrame struct {
 	Service   string
 	Method    string
 	Arguments Raw
+	TimeoutMs *int64
 }
 
 type oaServiceReply struct {
@@ -6902,6 +7112,10 @@ type oaTranscriptionStartResult struct {
 	Value Admission
 }
 
+type oaTranscriptionStartByPolicyResult struct {
+	Value Admission
+}
+
 type oaTranscriptionObserveResult struct {
 	Value DeltaPage
 }
@@ -6911,6 +7125,10 @@ type oaTranscriptionCancelResult struct {
 }
 
 type oaSpeechStartResult struct {
+	Value Admission
+}
+
+type oaSpeechStartByPolicyResult struct {
 	Value Admission
 }
 
@@ -7020,6 +7238,18 @@ type oaOperatorGatewayResult struct {
 
 type oaOperatorSetGatewayResult struct {
 	Value GatewayChange
+}
+
+type oaOperatorOllamaResult struct {
+	Value OllamaState
+}
+
+type oaOperatorObserveOperatorResult struct {
+	Value OperatorObservation
+}
+
+type oaOperatorSetOllamaResult struct {
+	Value OllamaChange
 }
 
 type oaOperatorProgramBudgetsResult struct {
@@ -7847,6 +8077,14 @@ func encChatProgress(out []byte, v *ChatProgress, depth int) []byte {
 			panic(&Refusal{Word: "bad_value", Offset: 0})
 		}
 	}
+	if n := len(v.Waiting); n != 0 && (n < 1 || n > 128) {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.Waiting {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
 	out = append(out, '{')
 	out = append(out, '\n')
 	out = pad(out, depth+1)
@@ -7879,6 +8117,15 @@ func encChatProgress(out []byte, v *ChatProgress, depth int) []byte {
 		out = esc(out, "unit")
 		out = append(out, ':', ' ')
 		out = esc(out, v.Unit)
+	}
+	encodedCounter.check(out, 1048576)
+	if v.Waiting != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "waiting")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Waiting)
 	}
 	encodedCounter.check(out, 1048576)
 	out = append(out, '\n')
@@ -11352,6 +11599,116 @@ func encGatewayChange(out []byte, v *GatewayChange, depth int) []byte {
 	return append(out, '}')
 }
 
+func encOllamaState(out []byte, v *OllamaState, depth int) []byte {
+	if n := len(v.Revision); n > 128 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.ExtensionOrigins); n > 16 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, oaElement := range v.ExtensionOrigins {
+		if n := len(oaElement); n < 1 || n > 128 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if n := len(v.Why); n > 1024 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if !(v.Outcome).Known() {
+		panic(&Refusal{Word: "bad_enum", Offset: 0})
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "outcome")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Outcome.String())
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "revision")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Revision)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "standard_port")
+	out = append(out, ':', ' ')
+	if v.StandardPort {
+		out = append(out, 't', 'r', 'u', 'e')
+	} else {
+		out = append(out, 'f', 'a', 'l', 's', 'e')
+	}
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "port_free")
+	out = append(out, ':', ' ')
+	if v.PortFree {
+		out = append(out, 't', 'r', 'u', 'e')
+	} else {
+		out = append(out, 'f', 'a', 'l', 's', 'e')
+	}
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "listening")
+	out = append(out, ':', ' ')
+	if v.Listening {
+		out = append(out, 't', 'r', 'u', 'e')
+	} else {
+		out = append(out, 'f', 'a', 'l', 's', 'e')
+	}
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "extension_origins")
+	out = append(out, ':', ' ')
+	out = strs(out, v.ExtensionOrigins, depth+1)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "why")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Why)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOllamaChange(out []byte, v *OllamaChange, depth int) []byte {
+	if n := len(v.Revision); n > 128 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.Reason); n > 1024 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if !(v.Outcome).Known() {
+		panic(&Refusal{Word: "bad_enum", Offset: 0})
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "outcome")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Outcome.String())
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "revision")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Revision)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "reason")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Reason)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
 func encProgramBudget(out []byte, v *ProgramBudget, depth int) []byte {
 	if v.TokensPerDay < 0 || v.TokensPerDay > 9223372036854775807 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
@@ -11622,6 +11979,35 @@ func encProgramBudgetChange(out []byte, v *ProgramBudgetChange, depth int) []byt
 		out = append(out, ':', ' ')
 		out = encProgramBudget(out, v.Budget, depth+1)
 	}
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOperatorObservation(out []byte, v *OperatorObservation, depth int) []byte {
+	if n := len(v.Next); n > 256 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.Next {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if !(v.Outcome).Known() {
+		panic(&Refusal{Word: "bad_enum", Offset: 0})
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "outcome")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Outcome.String())
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "next")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Next)
 	out = append(out, '\n')
 	out = pad(out, depth)
 	return append(out, '}')
@@ -12358,6 +12744,32 @@ func encOATranscriptionStartArguments(out []byte, v *oaTranscriptionStartArgumen
 	return append(out, '}')
 }
 
+func encOATranscriptionStartByPolicyArguments(out []byte, v *oaTranscriptionStartByPolicyArguments, depth int) []byte {
+	if n := len(v.SelectionPolicy); n < 1 || n > 64 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.SelectionPolicy {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "selection_policy")
+	out = append(out, ':', ' ')
+	out = esc(out, v.SelectionPolicy)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "request")
+	out = append(out, ':', ' ')
+	out = encTranscriptionRequest(out, &v.Request, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
 func encOATranscriptionObserveArguments(out []byte, v *oaTranscriptionObserveArguments, depth int) []byte {
 	out = append(out, '{')
 	out = append(out, '\n')
@@ -12408,6 +12820,32 @@ func encOATranscriptionCancelArguments(out []byte, v *oaTranscriptionCancelArgum
 
 func encOASpeechStartArguments(out []byte, v *oaSpeechStartArguments, depth int) []byte {
 	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "request")
+	out = append(out, ':', ' ')
+	out = encSpeechRequest(out, &v.Request, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOASpeechStartByPolicyArguments(out []byte, v *oaSpeechStartByPolicyArguments, depth int) []byte {
+	if n := len(v.SelectionPolicy); n < 1 || n > 64 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.SelectionPolicy {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "selection_policy")
+	out = append(out, ':', ' ')
+	out = esc(out, v.SelectionPolicy)
+	out = append(out, ',')
 	out = append(out, '\n')
 	out = pad(out, depth+1)
 	out = esc(out, "request")
@@ -12884,6 +13322,79 @@ func encOAOperatorSetGatewayArguments(out []byte, v *oaOperatorSetGatewayArgumen
 	return append(out, '}')
 }
 
+func encOAOperatorOllamaArguments(out []byte, v *oaOperatorOllamaArguments, depth int) []byte {
+	out = append(out, '{')
+	return append(out, '}')
+}
+
+func encOAOperatorObserveOperatorArguments(out []byte, v *oaOperatorObserveOperatorArguments, depth int) []byte {
+	if n := len(v.After); n > 256 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.After {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if v.WaitMs < 0 || v.WaitMs > 30000 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "after")
+	out = append(out, ':', ' ')
+	out = esc(out, v.After)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "wait_ms")
+	out = append(out, ':', ' ')
+	out = num(out, v.WaitMs)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOAOperatorSetOllamaArguments(out []byte, v *oaOperatorSetOllamaArguments, depth int) []byte {
+	if n := len(v.ExpectedRevision); n > 128 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.ExtensionOrigins); n > 16 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, oaElement := range v.ExtensionOrigins {
+		if n := len(oaElement); n < 1 || n > 128 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "expected_revision")
+	out = append(out, ':', ' ')
+	out = esc(out, v.ExpectedRevision)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "standard_port")
+	out = append(out, ':', ' ')
+	if v.StandardPort {
+		out = append(out, 't', 'r', 'u', 'e')
+	} else {
+		out = append(out, 'f', 'a', 'l', 's', 'e')
+	}
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "extension_origins")
+	out = append(out, ':', ' ')
+	out = strs(out, v.ExtensionOrigins, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
 func encOAOperatorProgramBudgetsArguments(out []byte, v *oaOperatorProgramBudgetsArguments, depth int) []byte {
 	if n := len(v.Credential); n > 64 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
@@ -13077,6 +13588,14 @@ func encOAServiceFrame(out []byte, v *oaServiceFrame, depth int) []byte {
 	out = esc(out, "arguments")
 	out = append(out, ':', ' ')
 	out = append(out, v.Arguments...)
+	if v.TimeoutMs != nil {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "timeout_ms")
+		out = append(out, ':', ' ')
+		out = num(out, *v.TimeoutMs)
+	}
 	out = append(out, '\n')
 	out = pad(out, depth)
 	return append(out, '}')
@@ -13308,6 +13827,18 @@ func encOATranscriptionStartResult(out []byte, v *oaTranscriptionStartResult, de
 	return append(out, '}')
 }
 
+func encOATranscriptionStartByPolicyResult(out []byte, v *oaTranscriptionStartByPolicyResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encAdmission(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
 func encOATranscriptionObserveResult(out []byte, v *oaTranscriptionObserveResult, depth int) []byte {
 	out = append(out, '{')
 	out = append(out, '\n')
@@ -13333,6 +13864,18 @@ func encOATranscriptionCancelResult(out []byte, v *oaTranscriptionCancelResult, 
 }
 
 func encOASpeechStartResult(out []byte, v *oaSpeechStartResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encAdmission(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOASpeechStartByPolicyResult(out []byte, v *oaSpeechStartByPolicyResult, depth int) []byte {
 	out = append(out, '{')
 	out = append(out, '\n')
 	out = pad(out, depth+1)
@@ -13663,6 +14206,42 @@ func encOAOperatorSetGatewayResult(out []byte, v *oaOperatorSetGatewayResult, de
 	out = esc(out, "value")
 	out = append(out, ':', ' ')
 	out = encGatewayChange(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOAOperatorOllamaResult(out []byte, v *oaOperatorOllamaResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encOllamaState(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOAOperatorObserveOperatorResult(out []byte, v *oaOperatorObserveOperatorResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encOperatorObservation(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOAOperatorSetOllamaResult(out []byte, v *oaOperatorSetOllamaResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encOllamaChange(out, &v.Value, depth+1)
 	out = append(out, '\n')
 	out = pad(out, depth)
 	return append(out, '}')
@@ -16469,6 +17048,16 @@ func (r *reader) decodeChatProgress() (*ChatProgress, error) {
 					return nil, err
 				}
 				v.Unit = x
+			case "waiting":
+				if seen&16 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 16
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Waiting = x
 			default:
 				if unknownKeys[key] {
 					return nil, r.refuse("duplicate_key")
@@ -16510,6 +17099,14 @@ func (r *reader) decodeChatProgress() (*ChatProgress, error) {
 		return nil, r.refuse("bad_value")
 	}
 	for _, c := range v.Unit {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.Waiting); n != 0 && (n < 1 || n > 128) {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.Waiting {
 		if c < 0x20 || c >= 0x7f && c <= 0x9f {
 			return nil, r.refuse("bad_value")
 		}
@@ -23814,6 +24411,248 @@ func (r *reader) decodeGatewayChange() (*GatewayChange, error) {
 	return v, nil
 }
 
+func (r *reader) decodeOllamaState() (*OllamaState, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &OllamaState{}
+	var unknownKeys map[string]bool
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "outcome":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				word, ok := ParseListOutcome(x)
+				if !ok {
+					return nil, r.refuse("bad_enum")
+				}
+				v.Outcome = word
+			case "revision":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Revision = x
+			case "standard_port":
+				if seen&4 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4
+				x, err := r.boolean()
+				if err != nil {
+					return nil, err
+				}
+				v.StandardPort = x
+			case "port_free":
+				if seen&8 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 8
+				x, err := r.boolean()
+				if err != nil {
+					return nil, err
+				}
+				v.PortFree = x
+			case "listening":
+				if seen&16 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 16
+				x, err := r.boolean()
+				if err != nil {
+					return nil, err
+				}
+				v.Listening = x
+			case "extension_origins":
+				if seen&32 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 32
+				x, err := r.strList()
+				if err != nil {
+					return nil, err
+				}
+				v.ExtensionOrigins = x
+			case "why":
+				if seen&64 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 64
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Why = x
+			default:
+				if unknownKeys[key] {
+					return nil, r.refuse("duplicate_key")
+				}
+				if unknownKeys == nil {
+					unknownKeys = map[string]bool{}
+				}
+				unknownKeys[key] = true
+				if err := r.skipValue(); err != nil {
+					return nil, err
+				}
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&127 != 127 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.Revision); n > 128 {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.ExtensionOrigins); n > 16 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, oaElement := range v.ExtensionOrigins {
+		if n := len(oaElement); n < 1 || n > 128 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.Why); n > 1024 {
+		return nil, r.refuse("bad_value")
+	}
+	if !(v.Outcome).Known() {
+		return nil, r.refuse("bad_enum")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOllamaChange() (*OllamaChange, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &OllamaChange{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "outcome":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				word, ok := ParseEditOutcome(x)
+				if !ok {
+					return nil, r.refuse("bad_enum")
+				}
+				v.Outcome = word
+			case "revision":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Revision = x
+			case "reason":
+				if seen&4 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Reason = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&7 != 7 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.Revision); n > 128 {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.Reason); n > 1024 {
+		return nil, r.refuse("bad_value")
+	}
+	if !(v.Outcome).Known() {
+		return nil, r.refuse("bad_enum")
+	}
+	return v, nil
+}
+
 func (r *reader) decodeProgramBudget() (*ProgramBudget, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
@@ -24344,6 +25183,90 @@ func (r *reader) decodeProgramBudgetChange() (*ProgramBudgetChange, error) {
 	}
 	if n := len(v.Program); n > 4096 {
 		return nil, r.refuse("bad_value")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOperatorObservation() (*OperatorObservation, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &OperatorObservation{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "outcome":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				word, ok := ParseOperatorObservationOutcome(x)
+				if !ok {
+					return nil, r.refuse("bad_enum")
+				}
+				v.Outcome = word
+			case "next":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Next = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&3 != 3 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.Next); n > 256 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.Next {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if !(v.Outcome).Known() {
+		return nil, r.refuse("bad_enum")
 	}
 	return v, nil
 }
@@ -26353,6 +27276,83 @@ func (r *reader) decodeOATranscriptionStartArguments() (*oaTranscriptionStartArg
 	return v, nil
 }
 
+func (r *reader) decodeOATranscriptionStartByPolicyArguments() (*oaTranscriptionStartByPolicyArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaTranscriptionStartByPolicyArguments{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "selection_policy":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.SelectionPolicy = x
+			case "request":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.decodeTranscriptionRequest()
+				if err != nil {
+					return nil, err
+				}
+				v.Request = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&3 != 3 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.SelectionPolicy); n < 1 || n > 64 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.SelectionPolicy {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	return v, nil
+}
+
 func (r *reader) decodeOATranscriptionObserveArguments() (*oaTranscriptionObserveArguments, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
@@ -26566,6 +27566,83 @@ func (r *reader) decodeOASpeechStartArguments() (*oaSpeechStartArguments, error)
 	r.depth--
 	if seen&1 != 1 {
 		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOASpeechStartByPolicyArguments() (*oaSpeechStartByPolicyArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaSpeechStartByPolicyArguments{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "selection_policy":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.SelectionPolicy = x
+			case "request":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.decodeSpeechRequest()
+				if err != nil {
+					return nil, err
+				}
+				v.Request = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&3 != 3 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.SelectionPolicy); n < 1 || n > 64 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.SelectionPolicy {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
 	}
 	return v, nil
 }
@@ -28361,6 +29438,212 @@ func (r *reader) decodeOAOperatorSetGatewayArguments() (*oaOperatorSetGatewayArg
 	return v, nil
 }
 
+func (r *reader) decodeOAOperatorOllamaArguments() (*oaOperatorOllamaArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaOperatorOllamaArguments{}
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			_ = key
+			return nil, r.refuse("unknown_field")
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	return v, nil
+}
+
+func (r *reader) decodeOAOperatorObserveOperatorArguments() (*oaOperatorObserveOperatorArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaOperatorObserveOperatorArguments{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "after":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.After = x
+			case "wait_ms":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.WaitMs = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&3 != 3 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.After); n > 256 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.After {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if v.WaitMs < 0 || v.WaitMs > 30000 {
+		return nil, r.refuse("bad_value")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOAOperatorSetOllamaArguments() (*oaOperatorSetOllamaArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaOperatorSetOllamaArguments{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "expected_revision":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.ExpectedRevision = x
+			case "standard_port":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.boolean()
+				if err != nil {
+					return nil, err
+				}
+				v.StandardPort = x
+			case "extension_origins":
+				if seen&4 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4
+				x, err := r.strList()
+				if err != nil {
+					return nil, err
+				}
+				v.ExtensionOrigins = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&7 != 7 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.ExpectedRevision); n > 128 {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.ExtensionOrigins); n > 16 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, oaElement := range v.ExtensionOrigins {
+		if n := len(oaElement); n < 1 || n > 128 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	return v, nil
+}
+
 func (r *reader) decodeOAOperatorProgramBudgetsArguments() (*oaOperatorProgramBudgetsArguments, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
@@ -29048,6 +30331,16 @@ func (r *reader) decodeOAServiceFrame() (*oaServiceFrame, error) {
 					return nil, err
 				}
 				v.Arguments = x
+			case "timeout_ms":
+				if seen&16 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 16
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.TimeoutMs = &x
 			default:
 				return nil, r.refuse("unknown_field")
 			}
@@ -30063,6 +31356,65 @@ func (r *reader) decodeOATranscriptionStartResult() (*oaTranscriptionStartResult
 	return v, nil
 }
 
+func (r *reader) decodeOATranscriptionStartByPolicyResult() (*oaTranscriptionStartByPolicyResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaTranscriptionStartByPolicyResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeAdmission()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
 func (r *reader) decodeOATranscriptionObserveResult() (*oaTranscriptionObserveResult, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
@@ -30190,6 +31542,65 @@ func (r *reader) decodeOASpeechStartResult() (*oaSpeechStartResult, error) {
 	}
 	r.pos++
 	v := &oaSpeechStartResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeAdmission()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOASpeechStartByPolicyResult() (*oaSpeechStartByPolicyResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaSpeechStartByPolicyResult{}
 	var seen uint32
 	r.ws()
 	if r.at() != '}' {
@@ -31833,6 +33244,183 @@ func (r *reader) decodeOAOperatorSetGatewayResult() (*oaOperatorSetGatewayResult
 	return v, nil
 }
 
+func (r *reader) decodeOAOperatorOllamaResult() (*oaOperatorOllamaResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaOperatorOllamaResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeOllamaState()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOAOperatorObserveOperatorResult() (*oaOperatorObserveOperatorResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaOperatorObserveOperatorResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeOperatorObservation()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOAOperatorSetOllamaResult() (*oaOperatorSetOllamaResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaOperatorSetOllamaResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeOllamaChange()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
 func (r *reader) decodeOAOperatorProgramBudgetsResult() (*oaOperatorProgramBudgetsResult, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
@@ -32952,6 +34540,20 @@ func ToJSON(v any) (out []byte, err error) {
 			return nil, &Refusal{Word: "wrong_type"}
 		}
 		return encGatewayChange(nil, v, 0), nil
+	case OllamaState:
+		return encOllamaState(nil, &v, 0), nil
+	case *OllamaState:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encOllamaState(nil, v, 0), nil
+	case OllamaChange:
+		return encOllamaChange(nil, &v, 0), nil
+	case *OllamaChange:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encOllamaChange(nil, v, 0), nil
 	case ProgramBudget:
 		return encProgramBudget(nil, &v, 0), nil
 	case *ProgramBudget:
@@ -32987,6 +34589,13 @@ func ToJSON(v any) (out []byte, err error) {
 			return nil, &Refusal{Word: "wrong_type"}
 		}
 		return encProgramBudgetChange(nil, v, 0), nil
+	case OperatorObservation:
+		return encOperatorObservation(nil, &v, 0), nil
+	case *OperatorObservation:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encOperatorObservation(nil, v, 0), nil
 	case SelectionChange:
 		return encSelectionChange(nil, &v, 0), nil
 	case *SelectionChange:
@@ -34180,6 +35789,34 @@ func FromJSON(data []byte, v any) error {
 		}
 		*p = *x
 		return nil
+	case *OllamaState:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeOllamaState()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
+	case *OllamaChange:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeOllamaChange()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
 	case *ProgramBudget:
 		if p == nil {
 			return &Refusal{Word: "wrong_type"}
@@ -34241,6 +35878,20 @@ func FromJSON(data []byte, v any) error {
 			return &Refusal{Word: "wrong_type"}
 		}
 		x, err := r.decodeProgramBudgetChange()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
+	case *OperatorObservation:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeOperatorObservation()
 		if err != nil {
 			return err
 		}
@@ -34493,6 +36144,93 @@ func servicePayload(frame []byte) (*oaServiceFrame, error) {
 	return v, nil
 }
 
+// CallContext is the context a handler of frame runs under: parent, the
+// transport's call context, which ends when the caller's connection closes,
+// ending also when the caller's remaining time the envelope carries runs out
+// (timeout_ms, abstraction-ipc IPC-A1). A frame without timeout_ms keeps
+// parent's own deadline, the server's documented default.
+func CallContext(parent context.Context, frame []byte) (context.Context, context.CancelFunc) {
+	v, err := servicePayload(frame)
+	if err != nil {
+		return context.WithCancel(parent)
+	}
+	return callContext(parent, v)
+}
+
+// maxTimeoutMs is 100 years: a timeout_ms above it reads as absent (IPC-A1).
+const maxTimeoutMs = int64(100 * 365 * 24 * 3600 * 1000)
+
+func callContext(parent context.Context, v *oaServiceFrame) (context.Context, context.CancelFunc) {
+	if v.TimeoutMs == nil || *v.TimeoutMs > maxTimeoutMs {
+		return context.WithCancel(parent)
+	}
+	ms := *v.TimeoutMs
+	if ms < 0 {
+		ms = 0
+	}
+	return context.WithTimeout(parent, time.Duration(ms)*time.Millisecond)
+}
+
+// RetimedFrame is frame with its timeout_ms set to timeoutMs, or removed when
+// timeoutMs is nil, for a relay that forwards a frame it received
+// (abstraction-ipc IPC-D2): the remainder to a peer that reads it, nothing to
+// one that did not advertise it (IPC-S6).
+func RetimedFrame(frame []byte, timeoutMs *int64) (out []byte, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				out = nil
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	v, err := servicePayload(frame)
+	if err != nil {
+		return nil, err
+	}
+	v.TimeoutMs = timeoutMs
+	out = encOAServiceFrame(nil, v, 0)
+	if _, err = servicePayload(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// exchangeTimed sends a client's frame. A transport whose peer reads
+// timeout_ms (IPC-S6) has it rebuilt with the call's remaining milliseconds
+// when it writes; any other transport sends frame as it is.
+func exchangeTimed(t interface{}, frame []byte, v oaServiceFrame) ([]byte, error) {
+	if x, ok := t.(interface {
+		ExchangeFrameTimed([]byte, func(int64) ([]byte, error)) ([]byte, error)
+	}); ok {
+		return x.ExchangeFrameTimed(frame, func(ms int64) (out []byte, err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					if e, ok := p.(*Refusal); ok {
+						out = nil
+						err = e
+					} else {
+						panic(p)
+					}
+				}
+			}()
+			v.TimeoutMs = &ms
+			out = encOAServiceFrame(nil, &v, 0)
+			if _, err = servicePayload(out); err != nil {
+				return nil, err
+			}
+			return out, nil
+		})
+	}
+	x, ok := t.(interface{ ExchangeFrame([]byte) ([]byte, error) })
+	if !ok {
+		return nil, DispatchError("wrong_mode")
+	}
+	return x.ExchangeFrame(frame)
+}
+
 // ServiceName validates the request envelope and version for routing. The chosen
 // generated dispatcher validates service, method and typed arguments before use.
 func ServiceName(frame []byte) (string, error) {
@@ -34581,13 +36319,13 @@ func serviceReply(v *oaServiceFrame, payload Raw, err error) (frame []byte, outE
 	}()
 	reply := oaServiceReply{Version: 1, Service: v.Service, Method: v.Method, Ok: err == nil, Payload: payload}
 	if err != nil {
-		e := oaServiceError{Code: string(ServiceErrorCodeHandlerError), Message: "handler failed"}
+		e := oaServiceError{Code: string(ServiceErrorCodeInternal), Message: "handler failed"}
 		switch x := err.(type) {
 		case *ServiceError:
 			if x.Code != "" {
 				e.Code = string(x.Code)
+				e.Message = x.Message
 			}
-			e.Message = x.Message
 		case DispatchError:
 			e.Code = string(x)
 			e.Message = ""
@@ -34607,7 +36345,12 @@ func serviceReply(v *oaServiceFrame, payload Raw, err error) (frame []byte, outE
 	return frame, nil
 }
 
-// handlerPanic writes a recovered handler panic and its stack to standard error.
+// handlerPanicSlog is log/slog's handler as this package found it; a program
+// that replaces it receives handler panics (logging LOG-S18).
+var handlerPanicSlog = slog.Default().Handler()
+
+// handlerPanic writes a recovered handler panic and its stack to standard
+// error, and to the program's own slog handler when it installed one.
 func handlerPanic(service, method string, p interface{}) {
 	value := "a value that is neither a string nor an error"
 	func() {
@@ -34621,7 +36364,14 @@ func handlerPanic(service, method string, p interface{}) {
 			value = v.String()
 		}
 	}()
-	print(service, " ", method, ": handler panic: ", value, "\n", string(debug.Stack()))
+	stack := string(debug.Stack())
+	print(service, " ", method, ": handler panic: ", value, "\n", stack)
+	go func() {
+		defer func() { _ = recover() }()
+		if slog.Default().Handler() != handlerPanicSlog {
+			slog.Error("handler panic", "crash.kind", "panic", "crash.source", "dispatcher", "crash.service", service, "crash.method", method, "crash.value", value, "crash.stack", stack)
+		}
+	}()
 }
 
 // EndpointContract is abstraction.facade/endpoint@1, which every dispatcher
@@ -34739,6 +36489,18 @@ func ServeEndpoint(frame []byte, program, version string, services ...ServedServ
 
 // ServeEndpointWithChecks supplies one program-level observation list.
 func ServeEndpointWithChecks(frame []byte, program, version string, checks []EndpointProducerCheck, services ...ServedService) ([]byte, error) {
+	return serveEndpoint(context.Background(), frame, program, version, checks, services...)
+}
+
+// ServeEndpointContext is ServeEndpoint under the transport's call context,
+// which ends when the caller's connection closes. Each service answers
+// through its ExchangeFrameContext, whose handler runs under ctx ending also
+// at the caller's timeout_ms.
+func ServeEndpointContext(ctx context.Context, frame []byte, program, version string, services ...ServedService) ([]byte, error) {
+	return serveEndpoint(ctx, frame, program, version, nil, services...)
+}
+
+func serveEndpoint(ctx context.Context, frame []byte, program, version string, checks []EndpointProducerCheck, services ...ServedService) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -34753,6 +36515,11 @@ func ServeEndpointWithChecks(frame []byte, program, version string, checks []End
 	for _, service := range services {
 		if service.ServiceContract() != v.Service {
 			continue
+		}
+		if exchanger, ok := service.(interface {
+			ExchangeFrameContext(context.Context, []byte) ([]byte, error)
+		}); ok {
+			return exchanger.ExchangeFrameContext(ctx, frame)
 		}
 		if exchanger, ok := service.(interface{ ExchangeFrame([]byte) ([]byte, error) }); ok {
 			return exchanger.ExchangeFrame(frame)
@@ -34833,7 +36600,7 @@ func ServeEndpointRemote(frame []byte, program, version string, admit func(contr
 		defer func() {
 			if p := recover(); p != nil {
 				handlerPanic(v.Service, v.Method+" admission", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}()
 		return admit(v.Service, v.Method, profile)
@@ -34895,6 +36662,63 @@ func RemoteMethodProfile(service interface{}, contract, method string) string {
 	return "local"
 }
 
+// contextTransport sends each frame under one context. A context already done
+// sends nothing; otherwise the frame goes through the transport's
+// ExchangeFrameContext or WriteFrameContext when it has them, as
+// listen.FrameClient does, or its ExchangeFrame or WriteFrame.
+type contextTransport struct {
+	transport interface{}
+	ctx       context.Context
+}
+
+func withContext(transport interface{}, ctx context.Context) contextTransport {
+	if c, ok := transport.(contextTransport); ok {
+		transport = c.transport
+	}
+	return contextTransport{transport: transport, ctx: ctx}
+}
+func (c contextTransport) ExchangeFrame(frame []byte) ([]byte, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if t, ok := c.transport.(interface {
+		ExchangeFrameContext(context.Context, []byte) ([]byte, error)
+	}); ok {
+		return t.ExchangeFrameContext(c.ctx, frame)
+	}
+	t, ok := c.transport.(interface{ ExchangeFrame([]byte) ([]byte, error) })
+	if !ok {
+		return nil, DispatchError("wrong_mode")
+	}
+	return t.ExchangeFrame(frame)
+}
+func (c contextTransport) ExchangeFrameTimed(frame []byte, timed func(int64) ([]byte, error)) ([]byte, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if t, ok := c.transport.(interface {
+		ExchangeFrameTimedContext(context.Context, []byte, func(int64) ([]byte, error)) ([]byte, error)
+	}); ok {
+		return t.ExchangeFrameTimedContext(c.ctx, frame, timed)
+	}
+	return c.ExchangeFrame(frame)
+}
+func (c contextTransport) WriteFrame(frame []byte) error {
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	if t, ok := c.transport.(interface {
+		WriteFrameContext(context.Context, []byte) error
+	}); ok {
+		return t.WriteFrameContext(c.ctx, frame)
+	}
+	t, ok := c.transport.(interface{ WriteFrame([]byte) error })
+	if !ok {
+		return DispatchError("wrong_mode")
+	}
+	return t.WriteFrame(frame)
+}
+
 type Chat interface {
 	Start(request Request) (Admission, error)
 	Observe(operation string, cursor, maxDeltas, maxBytes, waitMs int64) (DeltaPage, error)
@@ -34907,8 +36731,26 @@ type ChatClient struct{ transport ChatTransport }
 
 func NewChatClient(t ChatTransport) *ChatClient { return &ChatClient{transport: t} }
 
-type ChatDispatcher struct{ Handler Chat }
+type ChatDispatcher struct {
+	Handler Chat
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) Chat
+}
 
+func (d *ChatDispatcher) handler(ctx context.Context, v *oaServiceFrame) (Chat, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *ChatClient) WithContext(ctx context.Context) *ChatClient {
+	return &ChatClient{transport: withContext(c.transport, ctx)}
+}
 func (d *ChatDispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -34946,7 +36788,7 @@ func (c *ChatClient) Start(request Request) (result Admission, err error) {
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -34988,7 +36830,7 @@ func (c *ChatClient) Observe(operation string, cursor, maxDeltas, maxBytes, wait
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -35030,7 +36872,7 @@ func (c *ChatClient) Cancel(operation string) (result Cancellation, err error) {
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -35105,7 +36947,16 @@ func (d *ChatDispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *ChatDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *ChatDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -35131,7 +36982,9 @@ func (d *ChatDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStart(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStart(h, args)
 		return serviceReply(v, payload, err)
 	case "Observe":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -35144,7 +36997,9 @@ func (d *ChatDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeObserve(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserve(h, args)
 		return serviceReply(v, payload, err)
 	case "Cancel":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -35157,13 +37012,15 @@ func (d *ChatDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeCancel(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCancel(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *ChatDispatcher) invokeStart(args *oaChatStartArguments) (payload Raw, err error) {
+func (d *ChatDispatcher) invokeStart(h Chat, args *oaChatStartArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -35171,12 +37028,12 @@ func (d *ChatDispatcher) invokeStart(args *oaChatStartArguments) (payload Raw, e
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@1", "Start", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Admission
-	result, err = d.Handler.Start(args.Request)
+	result, err = h.Start(args.Request)
 	if err != nil {
 		return
 	}
@@ -35196,7 +37053,7 @@ func (d *ChatDispatcher) invokeStart(args *oaChatStartArguments) (payload Raw, e
 	}
 	return
 }
-func (d *ChatDispatcher) invokeObserve(args *oaChatObserveArguments) (payload Raw, err error) {
+func (d *ChatDispatcher) invokeObserve(h Chat, args *oaChatObserveArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -35204,12 +37061,12 @@ func (d *ChatDispatcher) invokeObserve(args *oaChatObserveArguments) (payload Ra
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@1", "Observe", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result DeltaPage
-	result, err = d.Handler.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
+	result, err = h.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
 	if err != nil {
 		return
 	}
@@ -35229,7 +37086,7 @@ func (d *ChatDispatcher) invokeObserve(args *oaChatObserveArguments) (payload Ra
 	}
 	return
 }
-func (d *ChatDispatcher) invokeCancel(args *oaChatCancelArguments) (payload Raw, err error) {
+func (d *ChatDispatcher) invokeCancel(h Chat, args *oaChatCancelArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -35237,12 +37094,12 @@ func (d *ChatDispatcher) invokeCancel(args *oaChatCancelArguments) (payload Raw,
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@1", "Cancel", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Cancellation
-	result, err = d.Handler.Cancel(args.Operation)
+	result, err = h.Cancel(args.Operation)
 	if err != nil {
 		return
 	}
@@ -35276,8 +37133,26 @@ type ChatV2Client struct{ transport ChatV2Transport }
 
 func NewChatV2Client(t ChatV2Transport) *ChatV2Client { return &ChatV2Client{transport: t} }
 
-type ChatV2Dispatcher struct{ Handler ChatV2 }
+type ChatV2Dispatcher struct {
+	Handler ChatV2
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) ChatV2
+}
 
+func (d *ChatV2Dispatcher) handler(ctx context.Context, v *oaServiceFrame) (ChatV2, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *ChatV2Client) WithContext(ctx context.Context) *ChatV2Client {
+	return &ChatV2Client{transport: withContext(c.transport, ctx)}
+}
 func (d *ChatV2Dispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -35317,7 +37192,7 @@ func (c *ChatV2Client) StartWithGuarantees(request RequestV2, guarantees []Reque
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -35359,7 +37234,7 @@ func (c *ChatV2Client) Start(request RequestV2) (result AdmissionV2, err error) 
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -35401,7 +37276,7 @@ func (c *ChatV2Client) Observe(operation string, cursor, maxDeltas, maxBytes, wa
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -35443,7 +37318,7 @@ func (c *ChatV2Client) Cancel(operation string) (result Cancellation, err error)
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -35520,7 +37395,16 @@ func (d *ChatV2Dispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *ChatV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *ChatV2Dispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -35546,7 +37430,9 @@ func (d *ChatV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStartWithGuarantees(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStartWithGuarantees(h, args)
 		return serviceReply(v, payload, err)
 	case "Start":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -35559,7 +37445,9 @@ func (d *ChatV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStart(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStart(h, args)
 		return serviceReply(v, payload, err)
 	case "Observe":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -35572,7 +37460,9 @@ func (d *ChatV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeObserve(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserve(h, args)
 		return serviceReply(v, payload, err)
 	case "Cancel":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -35585,13 +37475,15 @@ func (d *ChatV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeCancel(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCancel(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *ChatV2Dispatcher) invokeStartWithGuarantees(args *oaChatV2StartWithGuaranteesArguments) (payload Raw, err error) {
+func (d *ChatV2Dispatcher) invokeStartWithGuarantees(h ChatV2, args *oaChatV2StartWithGuaranteesArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -35599,12 +37491,12 @@ func (d *ChatV2Dispatcher) invokeStartWithGuarantees(args *oaChatV2StartWithGuar
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@2", "StartWithGuarantees", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result AdmissionV2
-	result, err = d.Handler.StartWithGuarantees(args.Request, args.Guarantees)
+	result, err = h.StartWithGuarantees(args.Request, args.Guarantees)
 	if err != nil {
 		return
 	}
@@ -35624,7 +37516,7 @@ func (d *ChatV2Dispatcher) invokeStartWithGuarantees(args *oaChatV2StartWithGuar
 	}
 	return
 }
-func (d *ChatV2Dispatcher) invokeStart(args *oaChatV2StartArguments) (payload Raw, err error) {
+func (d *ChatV2Dispatcher) invokeStart(h ChatV2, args *oaChatV2StartArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -35632,12 +37524,12 @@ func (d *ChatV2Dispatcher) invokeStart(args *oaChatV2StartArguments) (payload Ra
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@2", "Start", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result AdmissionV2
-	result, err = d.Handler.Start(args.Request)
+	result, err = h.Start(args.Request)
 	if err != nil {
 		return
 	}
@@ -35657,7 +37549,7 @@ func (d *ChatV2Dispatcher) invokeStart(args *oaChatV2StartArguments) (payload Ra
 	}
 	return
 }
-func (d *ChatV2Dispatcher) invokeObserve(args *oaChatV2ObserveArguments) (payload Raw, err error) {
+func (d *ChatV2Dispatcher) invokeObserve(h ChatV2, args *oaChatV2ObserveArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -35665,12 +37557,12 @@ func (d *ChatV2Dispatcher) invokeObserve(args *oaChatV2ObserveArguments) (payloa
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@2", "Observe", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result DeltaPage
-	result, err = d.Handler.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
+	result, err = h.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
 	if err != nil {
 		return
 	}
@@ -35690,7 +37582,7 @@ func (d *ChatV2Dispatcher) invokeObserve(args *oaChatV2ObserveArguments) (payloa
 	}
 	return
 }
-func (d *ChatV2Dispatcher) invokeCancel(args *oaChatV2CancelArguments) (payload Raw, err error) {
+func (d *ChatV2Dispatcher) invokeCancel(h ChatV2, args *oaChatV2CancelArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -35698,12 +37590,12 @@ func (d *ChatV2Dispatcher) invokeCancel(args *oaChatV2CancelArguments) (payload 
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@2", "Cancel", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Cancellation
-	result, err = d.Handler.Cancel(args.Operation)
+	result, err = h.Cancel(args.Operation)
 	if err != nil {
 		return
 	}
@@ -35737,8 +37629,26 @@ type ChatV3Client struct{ transport ChatV3Transport }
 
 func NewChatV3Client(t ChatV3Transport) *ChatV3Client { return &ChatV3Client{transport: t} }
 
-type ChatV3Dispatcher struct{ Handler ChatV3 }
+type ChatV3Dispatcher struct {
+	Handler ChatV3
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) ChatV3
+}
 
+func (d *ChatV3Dispatcher) handler(ctx context.Context, v *oaServiceFrame) (ChatV3, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *ChatV3Client) WithContext(ctx context.Context) *ChatV3Client {
+	return &ChatV3Client{transport: withContext(c.transport, ctx)}
+}
 func (d *ChatV3Dispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -35778,7 +37688,7 @@ func (c *ChatV3Client) GetHistoryWindow() (result ChatHistoryRead, err error) {
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -35824,7 +37734,7 @@ func (c *ChatV3Client) Start(request RequestV3) (result ChatAdmission, err error
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -35866,7 +37776,7 @@ func (c *ChatV3Client) Observe(request string, cursor, maxDeltas, maxBytes, wait
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -35908,7 +37818,7 @@ func (c *ChatV3Client) Cancel(request string) (result ChatCancellation, err erro
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -35962,7 +37872,7 @@ func (d *ChatV3Dispatcher) ServiceContract() string { return "abstraction.infere
 
 // DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
 func (d *ChatV3Dispatcher) DescribeServiceDefinitionHash() string {
-	return "sha256:36ef97786a6fc8dc3921908ec3e905782cbf5a906445f2744c0ed863a23ec332"
+	return "sha256:429e94a3490eebdd0838af6a6c256e73236e788b6bc18cfe196c84caaed684f6"
 }
 func (d *ChatV3Dispatcher) WriteFrame(frame []byte) error {
 	v, err := servicePayload(frame)
@@ -35985,7 +37895,16 @@ func (d *ChatV3Dispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *ChatV3Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *ChatV3Dispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -36011,7 +37930,9 @@ func (d *ChatV3Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeGetHistoryWindow(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeGetHistoryWindow(h, args)
 		return serviceReply(v, payload, err)
 	case "Start":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -36024,7 +37945,9 @@ func (d *ChatV3Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStart(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStart(h, args)
 		return serviceReply(v, payload, err)
 	case "Observe":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -36037,7 +37960,9 @@ func (d *ChatV3Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeObserve(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserve(h, args)
 		return serviceReply(v, payload, err)
 	case "Cancel":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -36050,13 +37975,15 @@ func (d *ChatV3Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeCancel(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCancel(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *ChatV3Dispatcher) invokeGetHistoryWindow(args *oaChatV3GetHistoryWindowArguments) (payload Raw, err error) {
+func (d *ChatV3Dispatcher) invokeGetHistoryWindow(h ChatV3, args *oaChatV3GetHistoryWindowArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -36064,12 +37991,12 @@ func (d *ChatV3Dispatcher) invokeGetHistoryWindow(args *oaChatV3GetHistoryWindow
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@3", "GetHistoryWindow", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result ChatHistoryRead
-	result, err = d.Handler.GetHistoryWindow()
+	result, err = h.GetHistoryWindow()
 	if err != nil {
 		return
 	}
@@ -36093,7 +38020,7 @@ func (d *ChatV3Dispatcher) invokeGetHistoryWindow(args *oaChatV3GetHistoryWindow
 	}
 	return
 }
-func (d *ChatV3Dispatcher) invokeStart(args *oaChatV3StartArguments) (payload Raw, err error) {
+func (d *ChatV3Dispatcher) invokeStart(h ChatV3, args *oaChatV3StartArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -36101,12 +38028,12 @@ func (d *ChatV3Dispatcher) invokeStart(args *oaChatV3StartArguments) (payload Ra
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@3", "Start", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result ChatAdmission
-	result, err = d.Handler.Start(args.Request)
+	result, err = h.Start(args.Request)
 	if err != nil {
 		return
 	}
@@ -36126,7 +38053,7 @@ func (d *ChatV3Dispatcher) invokeStart(args *oaChatV3StartArguments) (payload Ra
 	}
 	return
 }
-func (d *ChatV3Dispatcher) invokeObserve(args *oaChatV3ObserveArguments) (payload Raw, err error) {
+func (d *ChatV3Dispatcher) invokeObserve(h ChatV3, args *oaChatV3ObserveArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -36134,12 +38061,12 @@ func (d *ChatV3Dispatcher) invokeObserve(args *oaChatV3ObserveArguments) (payloa
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@3", "Observe", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result ChatPage
-	result, err = d.Handler.Observe(args.Request, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
+	result, err = h.Observe(args.Request, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
 	if err != nil {
 		return
 	}
@@ -36159,7 +38086,7 @@ func (d *ChatV3Dispatcher) invokeObserve(args *oaChatV3ObserveArguments) (payloa
 	}
 	return
 }
-func (d *ChatV3Dispatcher) invokeCancel(args *oaChatV3CancelArguments) (payload Raw, err error) {
+func (d *ChatV3Dispatcher) invokeCancel(h ChatV3, args *oaChatV3CancelArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -36167,12 +38094,12 @@ func (d *ChatV3Dispatcher) invokeCancel(args *oaChatV3CancelArguments) (payload 
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/chat@3", "Cancel", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result ChatCancellation
-	result, err = d.Handler.Cancel(args.Request)
+	result, err = h.Cancel(args.Request)
 	if err != nil {
 		return
 	}
@@ -36203,8 +38130,26 @@ type PreloaderClient struct{ transport PreloaderTransport }
 
 func NewPreloaderClient(t PreloaderTransport) *PreloaderClient { return &PreloaderClient{transport: t} }
 
-type PreloaderDispatcher struct{ Handler Preloader }
+type PreloaderDispatcher struct {
+	Handler Preloader
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) Preloader
+}
 
+func (d *PreloaderDispatcher) handler(ctx context.Context, v *oaServiceFrame) (Preloader, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *PreloaderClient) WithContext(ctx context.Context) *PreloaderClient {
+	return &PreloaderClient{transport: withContext(c.transport, ctx)}
+}
 func (d *PreloaderDispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -36238,7 +38183,7 @@ func (c *PreloaderClient) Preload(request Request) (result PreloadReply, err err
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -36309,7 +38254,16 @@ func (d *PreloaderDispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *PreloaderDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *PreloaderDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -36335,13 +38289,15 @@ func (d *PreloaderDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokePreload(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokePreload(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *PreloaderDispatcher) invokePreload(args *oaPreloaderPreloadArguments) (payload Raw, err error) {
+func (d *PreloaderDispatcher) invokePreload(h Preloader, args *oaPreloaderPreloadArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -36349,12 +38305,12 @@ func (d *PreloaderDispatcher) invokePreload(args *oaPreloaderPreloadArguments) (
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/preload@1", "Preload", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result PreloadReply
-	result, err = d.Handler.Preload(args.Request)
+	result, err = h.Preload(args.Request)
 	if err != nil {
 		return
 	}
@@ -36385,8 +38341,26 @@ type EmbedderClient struct{ transport EmbedderTransport }
 
 func NewEmbedderClient(t EmbedderTransport) *EmbedderClient { return &EmbedderClient{transport: t} }
 
-type EmbedderDispatcher struct{ Handler Embedder }
+type EmbedderDispatcher struct {
+	Handler Embedder
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) Embedder
+}
 
+func (d *EmbedderDispatcher) handler(ctx context.Context, v *oaServiceFrame) (Embedder, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *EmbedderClient) WithContext(ctx context.Context) *EmbedderClient {
+	return &EmbedderClient{transport: withContext(c.transport, ctx)}
+}
 func (d *EmbedderDispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -36420,7 +38394,7 @@ func (c *EmbedderClient) Embed(request EmbedRequest) (result Embeddings, err err
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -36491,7 +38465,16 @@ func (d *EmbedderDispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *EmbedderDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *EmbedderDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -36517,13 +38500,15 @@ func (d *EmbedderDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeEmbed(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeEmbed(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *EmbedderDispatcher) invokeEmbed(args *oaEmbedderEmbedArguments) (payload Raw, err error) {
+func (d *EmbedderDispatcher) invokeEmbed(h Embedder, args *oaEmbedderEmbedArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -36531,12 +38516,12 @@ func (d *EmbedderDispatcher) invokeEmbed(args *oaEmbedderEmbedArguments) (payloa
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/embed@1", "Embed", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Embeddings
-	result, err = d.Handler.Embed(args.Request)
+	result, err = h.Embed(args.Request)
 	if err != nil {
 		return
 	}
@@ -36559,6 +38544,7 @@ func (d *EmbedderDispatcher) invokeEmbed(args *oaEmbedderEmbedArguments) (payloa
 
 type Transcription interface {
 	Start(request TranscriptionRequest) (Admission, error)
+	StartByPolicy(selectionPolicy string, request TranscriptionRequest) (Admission, error)
 	Observe(operation string, cursor, maxDeltas, maxBytes, waitMs int64) (DeltaPage, error)
 	Cancel(operation string) (Cancellation, error)
 }
@@ -36571,8 +38557,26 @@ func NewTranscriptionClient(t TranscriptionTransport) *TranscriptionClient {
 	return &TranscriptionClient{transport: t}
 }
 
-type TranscriptionDispatcher struct{ Handler Transcription }
+type TranscriptionDispatcher struct {
+	Handler Transcription
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) Transcription
+}
 
+func (d *TranscriptionDispatcher) handler(ctx context.Context, v *oaServiceFrame) (Transcription, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *TranscriptionClient) WithContext(ctx context.Context) *TranscriptionClient {
+	return &TranscriptionClient{transport: withContext(c.transport, ctx)}
+}
 func (d *TranscriptionDispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -36585,6 +38589,8 @@ func (d *TranscriptionDispatcher) RemoteMethodProfile(contract, method string) (
 	}
 	switch method {
 	case "Start":
+		return "local", true
+	case "StartByPolicy":
 		return "local", true
 	case "Observe":
 		return "local", true
@@ -36610,7 +38616,7 @@ func (c *TranscriptionClient) Start(request TranscriptionRequest) (result Admiss
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -36623,6 +38629,48 @@ func (c *TranscriptionClient) Start(request TranscriptionRequest) (result Admiss
 	r.ws()
 	var decoded *oaTranscriptionStartResult
 	decoded, err = r.decodeOATranscriptionStartResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	result = decoded.Value
+	return
+}
+func (c *TranscriptionClient) StartByPolicy(selectionPolicy string, request TranscriptionRequest) (result Admission, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaTranscriptionStartByPolicyArguments{SelectionPolicy: selectionPolicy, Request: request}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.inference/transcription@1", Method: "StartByPolicy", Arguments: Raw(encOATranscriptionStartByPolicyArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaTranscriptionStartByPolicyResult
+	decoded, err = r.decodeOATranscriptionStartByPolicyResult()
 	if err != nil {
 		return
 	}
@@ -36652,7 +38700,7 @@ func (c *TranscriptionClient) Observe(operation string, cursor, maxDeltas, maxBy
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -36694,7 +38742,7 @@ func (c *TranscriptionClient) Cancel(operation string) (result Cancellation, err
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -36750,7 +38798,7 @@ func (d *TranscriptionDispatcher) ServiceContract() string {
 
 // DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
 func (d *TranscriptionDispatcher) DescribeServiceDefinitionHash() string {
-	return "sha256:b5cd0314a73d0723505b90f0ed2509c26726d2a346a280dde93ffcbb4844b785"
+	return "sha256:ca1f07bef2ded7ed4c4dc0490f9aa2a10b4f54717a54e3f9e99c5cc224573d91"
 }
 func (d *TranscriptionDispatcher) WriteFrame(frame []byte) error {
 	v, err := servicePayload(frame)
@@ -36763,6 +38811,8 @@ func (d *TranscriptionDispatcher) WriteFrame(frame []byte) error {
 	switch v.Method {
 	case "Start":
 		return DispatchError("wrong_mode")
+	case "StartByPolicy":
+		return DispatchError("wrong_mode")
 	case "Observe":
 		return DispatchError("wrong_mode")
 	case "Cancel":
@@ -36771,7 +38821,16 @@ func (d *TranscriptionDispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *TranscriptionDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *TranscriptionDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -36797,7 +38856,24 @@ func (d *TranscriptionDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStart(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStart(h, args)
+		return serviceReply(v, payload, err)
+	case "StartByPolicy":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOATranscriptionStartByPolicyArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStartByPolicy(h, args)
 		return serviceReply(v, payload, err)
 	case "Observe":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -36810,7 +38886,9 @@ func (d *TranscriptionDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeObserve(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserve(h, args)
 		return serviceReply(v, payload, err)
 	case "Cancel":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -36823,13 +38901,15 @@ func (d *TranscriptionDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeCancel(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCancel(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *TranscriptionDispatcher) invokeStart(args *oaTranscriptionStartArguments) (payload Raw, err error) {
+func (d *TranscriptionDispatcher) invokeStart(h Transcription, args *oaTranscriptionStartArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -36837,12 +38917,12 @@ func (d *TranscriptionDispatcher) invokeStart(args *oaTranscriptionStartArgument
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/transcription@1", "Start", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Admission
-	result, err = d.Handler.Start(args.Request)
+	result, err = h.Start(args.Request)
 	if err != nil {
 		return
 	}
@@ -36862,7 +38942,40 @@ func (d *TranscriptionDispatcher) invokeStart(args *oaTranscriptionStartArgument
 	}
 	return
 }
-func (d *TranscriptionDispatcher) invokeObserve(args *oaTranscriptionObserveArguments) (payload Raw, err error) {
+func (d *TranscriptionDispatcher) invokeStartByPolicy(h Transcription, args *oaTranscriptionStartByPolicyArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.inference/transcription@1", "StartByPolicy", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result Admission
+	result, err = h.StartByPolicy(args.SelectionPolicy, args.Request)
+	if err != nil {
+		return
+	}
+	value := oaTranscriptionStartByPolicyResult{Value: result}
+	payload = Raw(encOATranscriptionStartByPolicyResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOATranscriptionStartByPolicyResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
+func (d *TranscriptionDispatcher) invokeObserve(h Transcription, args *oaTranscriptionObserveArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -36870,12 +38983,12 @@ func (d *TranscriptionDispatcher) invokeObserve(args *oaTranscriptionObserveArgu
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/transcription@1", "Observe", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result DeltaPage
-	result, err = d.Handler.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
+	result, err = h.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
 	if err != nil {
 		return
 	}
@@ -36895,7 +39008,7 @@ func (d *TranscriptionDispatcher) invokeObserve(args *oaTranscriptionObserveArgu
 	}
 	return
 }
-func (d *TranscriptionDispatcher) invokeCancel(args *oaTranscriptionCancelArguments) (payload Raw, err error) {
+func (d *TranscriptionDispatcher) invokeCancel(h Transcription, args *oaTranscriptionCancelArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -36903,12 +39016,12 @@ func (d *TranscriptionDispatcher) invokeCancel(args *oaTranscriptionCancelArgume
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/transcription@1", "Cancel", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Cancellation
-	result, err = d.Handler.Cancel(args.Operation)
+	result, err = h.Cancel(args.Operation)
 	if err != nil {
 		return
 	}
@@ -36931,6 +39044,7 @@ func (d *TranscriptionDispatcher) invokeCancel(args *oaTranscriptionCancelArgume
 
 type Speech interface {
 	Start(request SpeechRequest) (Admission, error)
+	StartByPolicy(selectionPolicy string, request SpeechRequest) (Admission, error)
 	Observe(operation string, cursor, maxDeltas, maxBytes, waitMs int64) (DeltaPage, error)
 	Cancel(operation string) (Cancellation, error)
 }
@@ -36941,8 +39055,26 @@ type SpeechClient struct{ transport SpeechTransport }
 
 func NewSpeechClient(t SpeechTransport) *SpeechClient { return &SpeechClient{transport: t} }
 
-type SpeechDispatcher struct{ Handler Speech }
+type SpeechDispatcher struct {
+	Handler Speech
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) Speech
+}
 
+func (d *SpeechDispatcher) handler(ctx context.Context, v *oaServiceFrame) (Speech, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *SpeechClient) WithContext(ctx context.Context) *SpeechClient {
+	return &SpeechClient{transport: withContext(c.transport, ctx)}
+}
 func (d *SpeechDispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -36955,6 +39087,8 @@ func (d *SpeechDispatcher) RemoteMethodProfile(contract, method string) (string,
 	}
 	switch method {
 	case "Start":
+		return "local", true
+	case "StartByPolicy":
 		return "local", true
 	case "Observe":
 		return "local", true
@@ -36980,7 +39114,7 @@ func (c *SpeechClient) Start(request SpeechRequest) (result Admission, err error
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -36993,6 +39127,48 @@ func (c *SpeechClient) Start(request SpeechRequest) (result Admission, err error
 	r.ws()
 	var decoded *oaSpeechStartResult
 	decoded, err = r.decodeOASpeechStartResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	result = decoded.Value
+	return
+}
+func (c *SpeechClient) StartByPolicy(selectionPolicy string, request SpeechRequest) (result Admission, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaSpeechStartByPolicyArguments{SelectionPolicy: selectionPolicy, Request: request}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.inference/speech@1", Method: "StartByPolicy", Arguments: Raw(encOASpeechStartByPolicyArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaSpeechStartByPolicyResult
+	decoded, err = r.decodeOASpeechStartByPolicyResult()
 	if err != nil {
 		return
 	}
@@ -37022,7 +39198,7 @@ func (c *SpeechClient) Observe(operation string, cursor, maxDeltas, maxBytes, wa
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -37064,7 +39240,7 @@ func (c *SpeechClient) Cancel(operation string) (result Cancellation, err error)
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -37118,7 +39294,7 @@ func (d *SpeechDispatcher) ServiceContract() string { return "abstraction.infere
 
 // DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
 func (d *SpeechDispatcher) DescribeServiceDefinitionHash() string {
-	return "sha256:400199ca2d85a6ff6f765ebce0a6c6112e57647d16f7d5e2048654f105c72e12"
+	return "sha256:eec46fe0d6a57400ae11ffe990f4a06c9af19fe1fe660710b7934e59b754fd2c"
 }
 func (d *SpeechDispatcher) WriteFrame(frame []byte) error {
 	v, err := servicePayload(frame)
@@ -37131,6 +39307,8 @@ func (d *SpeechDispatcher) WriteFrame(frame []byte) error {
 	switch v.Method {
 	case "Start":
 		return DispatchError("wrong_mode")
+	case "StartByPolicy":
+		return DispatchError("wrong_mode")
 	case "Observe":
 		return DispatchError("wrong_mode")
 	case "Cancel":
@@ -37139,7 +39317,16 @@ func (d *SpeechDispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *SpeechDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *SpeechDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -37165,7 +39352,24 @@ func (d *SpeechDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStart(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStart(h, args)
+		return serviceReply(v, payload, err)
+	case "StartByPolicy":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOASpeechStartByPolicyArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStartByPolicy(h, args)
 		return serviceReply(v, payload, err)
 	case "Observe":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -37178,7 +39382,9 @@ func (d *SpeechDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeObserve(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserve(h, args)
 		return serviceReply(v, payload, err)
 	case "Cancel":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -37191,13 +39397,15 @@ func (d *SpeechDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeCancel(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCancel(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *SpeechDispatcher) invokeStart(args *oaSpeechStartArguments) (payload Raw, err error) {
+func (d *SpeechDispatcher) invokeStart(h Speech, args *oaSpeechStartArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -37205,12 +39413,12 @@ func (d *SpeechDispatcher) invokeStart(args *oaSpeechStartArguments) (payload Ra
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/speech@1", "Start", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Admission
-	result, err = d.Handler.Start(args.Request)
+	result, err = h.Start(args.Request)
 	if err != nil {
 		return
 	}
@@ -37230,7 +39438,40 @@ func (d *SpeechDispatcher) invokeStart(args *oaSpeechStartArguments) (payload Ra
 	}
 	return
 }
-func (d *SpeechDispatcher) invokeObserve(args *oaSpeechObserveArguments) (payload Raw, err error) {
+func (d *SpeechDispatcher) invokeStartByPolicy(h Speech, args *oaSpeechStartByPolicyArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.inference/speech@1", "StartByPolicy", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result Admission
+	result, err = h.StartByPolicy(args.SelectionPolicy, args.Request)
+	if err != nil {
+		return
+	}
+	value := oaSpeechStartByPolicyResult{Value: result}
+	payload = Raw(encOASpeechStartByPolicyResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOASpeechStartByPolicyResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
+func (d *SpeechDispatcher) invokeObserve(h Speech, args *oaSpeechObserveArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -37238,12 +39479,12 @@ func (d *SpeechDispatcher) invokeObserve(args *oaSpeechObserveArguments) (payloa
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/speech@1", "Observe", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result DeltaPage
-	result, err = d.Handler.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
+	result, err = h.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
 	if err != nil {
 		return
 	}
@@ -37263,7 +39504,7 @@ func (d *SpeechDispatcher) invokeObserve(args *oaSpeechObserveArguments) (payloa
 	}
 	return
 }
-func (d *SpeechDispatcher) invokeCancel(args *oaSpeechCancelArguments) (payload Raw, err error) {
+func (d *SpeechDispatcher) invokeCancel(h Speech, args *oaSpeechCancelArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -37271,12 +39512,12 @@ func (d *SpeechDispatcher) invokeCancel(args *oaSpeechCancelArguments) (payload 
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/speech@1", "Cancel", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Cancellation
-	result, err = d.Handler.Cancel(args.Operation)
+	result, err = h.Cancel(args.Operation)
 	if err != nil {
 		return
 	}
@@ -37311,8 +39552,26 @@ type LiveClient struct{ transport LiveTransport }
 
 func NewLiveClient(t LiveTransport) *LiveClient { return &LiveClient{transport: t} }
 
-type LiveDispatcher struct{ Handler Live }
+type LiveDispatcher struct {
+	Handler Live
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) Live
+}
 
+func (d *LiveDispatcher) handler(ctx context.Context, v *oaServiceFrame) (Live, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *LiveClient) WithContext(ctx context.Context) *LiveClient {
+	return &LiveClient{transport: withContext(c.transport, ctx)}
+}
 func (d *LiveDispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -37354,7 +39613,7 @@ func (c *LiveClient) Start(request LiveRequest) (result Admission, err error) {
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -37396,7 +39655,7 @@ func (c *LiveClient) Append(operation string, sequence int64, audio []byte) (res
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -37438,7 +39697,7 @@ func (c *LiveClient) Observe(operation string, cursor, maxDeltas, maxBytes, wait
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -37480,7 +39739,7 @@ func (c *LiveClient) Commit(operation string) (result LiveInputResult, err error
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -37522,7 +39781,7 @@ func (c *LiveClient) Cancel(operation string) (result Cancellation, err error) {
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -37601,7 +39860,16 @@ func (d *LiveDispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *LiveDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *LiveDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -37627,7 +39895,9 @@ func (d *LiveDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStart(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStart(h, args)
 		return serviceReply(v, payload, err)
 	case "Append":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -37640,7 +39910,9 @@ func (d *LiveDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeAppend(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeAppend(h, args)
 		return serviceReply(v, payload, err)
 	case "Observe":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -37653,7 +39925,9 @@ func (d *LiveDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeObserve(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserve(h, args)
 		return serviceReply(v, payload, err)
 	case "Commit":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -37666,7 +39940,9 @@ func (d *LiveDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeCommit(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCommit(h, args)
 		return serviceReply(v, payload, err)
 	case "Cancel":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -37679,13 +39955,15 @@ func (d *LiveDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeCancel(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCancel(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *LiveDispatcher) invokeStart(args *oaLiveStartArguments) (payload Raw, err error) {
+func (d *LiveDispatcher) invokeStart(h Live, args *oaLiveStartArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -37693,12 +39971,12 @@ func (d *LiveDispatcher) invokeStart(args *oaLiveStartArguments) (payload Raw, e
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/live@1", "Start", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Admission
-	result, err = d.Handler.Start(args.Request)
+	result, err = h.Start(args.Request)
 	if err != nil {
 		return
 	}
@@ -37718,7 +39996,7 @@ func (d *LiveDispatcher) invokeStart(args *oaLiveStartArguments) (payload Raw, e
 	}
 	return
 }
-func (d *LiveDispatcher) invokeAppend(args *oaLiveAppendArguments) (payload Raw, err error) {
+func (d *LiveDispatcher) invokeAppend(h Live, args *oaLiveAppendArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -37726,12 +40004,12 @@ func (d *LiveDispatcher) invokeAppend(args *oaLiveAppendArguments) (payload Raw,
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/live@1", "Append", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result LiveInputResult
-	result, err = d.Handler.Append(args.Operation, args.Sequence, args.Audio)
+	result, err = h.Append(args.Operation, args.Sequence, args.Audio)
 	if err != nil {
 		return
 	}
@@ -37751,7 +40029,7 @@ func (d *LiveDispatcher) invokeAppend(args *oaLiveAppendArguments) (payload Raw,
 	}
 	return
 }
-func (d *LiveDispatcher) invokeObserve(args *oaLiveObserveArguments) (payload Raw, err error) {
+func (d *LiveDispatcher) invokeObserve(h Live, args *oaLiveObserveArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -37759,12 +40037,12 @@ func (d *LiveDispatcher) invokeObserve(args *oaLiveObserveArguments) (payload Ra
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/live@1", "Observe", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result DeltaPage
-	result, err = d.Handler.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
+	result, err = h.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
 	if err != nil {
 		return
 	}
@@ -37784,7 +40062,7 @@ func (d *LiveDispatcher) invokeObserve(args *oaLiveObserveArguments) (payload Ra
 	}
 	return
 }
-func (d *LiveDispatcher) invokeCommit(args *oaLiveCommitArguments) (payload Raw, err error) {
+func (d *LiveDispatcher) invokeCommit(h Live, args *oaLiveCommitArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -37792,12 +40070,12 @@ func (d *LiveDispatcher) invokeCommit(args *oaLiveCommitArguments) (payload Raw,
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/live@1", "Commit", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result LiveInputResult
-	result, err = d.Handler.Commit(args.Operation)
+	result, err = h.Commit(args.Operation)
 	if err != nil {
 		return
 	}
@@ -37817,7 +40095,7 @@ func (d *LiveDispatcher) invokeCommit(args *oaLiveCommitArguments) (payload Raw,
 	}
 	return
 }
-func (d *LiveDispatcher) invokeCancel(args *oaLiveCancelArguments) (payload Raw, err error) {
+func (d *LiveDispatcher) invokeCancel(h Live, args *oaLiveCancelArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -37825,12 +40103,12 @@ func (d *LiveDispatcher) invokeCancel(args *oaLiveCancelArguments) (payload Raw,
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/live@1", "Cancel", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Cancellation
-	result, err = d.Handler.Cancel(args.Operation)
+	result, err = h.Cancel(args.Operation)
 	if err != nil {
 		return
 	}
@@ -37863,8 +40141,26 @@ type ImageClient struct{ transport ImageTransport }
 
 func NewImageClient(t ImageTransport) *ImageClient { return &ImageClient{transport: t} }
 
-type ImageDispatcher struct{ Handler Image }
+type ImageDispatcher struct {
+	Handler Image
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) Image
+}
 
+func (d *ImageDispatcher) handler(ctx context.Context, v *oaServiceFrame) (Image, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *ImageClient) WithContext(ctx context.Context) *ImageClient {
+	return &ImageClient{transport: withContext(c.transport, ctx)}
+}
 func (d *ImageDispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -37902,7 +40198,7 @@ func (c *ImageClient) Start(request ImageRequest) (result Admission, err error) 
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -37944,7 +40240,7 @@ func (c *ImageClient) Observe(operation string, cursor, maxDeltas, maxBytes, wai
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -37986,7 +40282,7 @@ func (c *ImageClient) Cancel(operation string) (result Cancellation, err error) 
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -38061,7 +40357,16 @@ func (d *ImageDispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *ImageDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *ImageDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -38087,7 +40392,9 @@ func (d *ImageDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStart(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStart(h, args)
 		return serviceReply(v, payload, err)
 	case "Observe":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -38100,7 +40407,9 @@ func (d *ImageDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeObserve(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserve(h, args)
 		return serviceReply(v, payload, err)
 	case "Cancel":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -38113,13 +40422,15 @@ func (d *ImageDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeCancel(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCancel(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *ImageDispatcher) invokeStart(args *oaImageStartArguments) (payload Raw, err error) {
+func (d *ImageDispatcher) invokeStart(h Image, args *oaImageStartArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -38127,12 +40438,12 @@ func (d *ImageDispatcher) invokeStart(args *oaImageStartArguments) (payload Raw,
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/image@1", "Start", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Admission
-	result, err = d.Handler.Start(args.Request)
+	result, err = h.Start(args.Request)
 	if err != nil {
 		return
 	}
@@ -38152,7 +40463,7 @@ func (d *ImageDispatcher) invokeStart(args *oaImageStartArguments) (payload Raw,
 	}
 	return
 }
-func (d *ImageDispatcher) invokeObserve(args *oaImageObserveArguments) (payload Raw, err error) {
+func (d *ImageDispatcher) invokeObserve(h Image, args *oaImageObserveArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -38160,12 +40471,12 @@ func (d *ImageDispatcher) invokeObserve(args *oaImageObserveArguments) (payload 
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/image@1", "Observe", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result DeltaPage
-	result, err = d.Handler.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
+	result, err = h.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
 	if err != nil {
 		return
 	}
@@ -38185,7 +40496,7 @@ func (d *ImageDispatcher) invokeObserve(args *oaImageObserveArguments) (payload 
 	}
 	return
 }
-func (d *ImageDispatcher) invokeCancel(args *oaImageCancelArguments) (payload Raw, err error) {
+func (d *ImageDispatcher) invokeCancel(h Image, args *oaImageCancelArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -38193,12 +40504,12 @@ func (d *ImageDispatcher) invokeCancel(args *oaImageCancelArguments) (payload Ra
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/image@1", "Cancel", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Cancellation
-	result, err = d.Handler.Cancel(args.Operation)
+	result, err = h.Cancel(args.Operation)
 	if err != nil {
 		return
 	}
@@ -38232,8 +40543,26 @@ type ImageV2Client struct{ transport ImageV2Transport }
 
 func NewImageV2Client(t ImageV2Transport) *ImageV2Client { return &ImageV2Client{transport: t} }
 
-type ImageV2Dispatcher struct{ Handler ImageV2 }
+type ImageV2Dispatcher struct {
+	Handler ImageV2
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) ImageV2
+}
 
+func (d *ImageV2Dispatcher) handler(ctx context.Context, v *oaServiceFrame) (ImageV2, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *ImageV2Client) WithContext(ctx context.Context) *ImageV2Client {
+	return &ImageV2Client{transport: withContext(c.transport, ctx)}
+}
 func (d *ImageV2Dispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -38273,7 +40602,7 @@ func (c *ImageV2Client) StartWithGuarantees(request ImageRequestV2, guarantees [
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -38315,7 +40644,7 @@ func (c *ImageV2Client) Start(request ImageRequestV2) (result AdmissionV2, err e
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -38357,7 +40686,7 @@ func (c *ImageV2Client) Observe(operation string, cursor, maxDeltas, maxBytes, w
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -38399,7 +40728,7 @@ func (c *ImageV2Client) Cancel(operation string) (result Cancellation, err error
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -38476,7 +40805,16 @@ func (d *ImageV2Dispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *ImageV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *ImageV2Dispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -38502,7 +40840,9 @@ func (d *ImageV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStartWithGuarantees(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStartWithGuarantees(h, args)
 		return serviceReply(v, payload, err)
 	case "Start":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -38515,7 +40855,9 @@ func (d *ImageV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStart(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStart(h, args)
 		return serviceReply(v, payload, err)
 	case "Observe":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -38528,7 +40870,9 @@ func (d *ImageV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeObserve(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserve(h, args)
 		return serviceReply(v, payload, err)
 	case "Cancel":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -38541,13 +40885,15 @@ func (d *ImageV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeCancel(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCancel(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *ImageV2Dispatcher) invokeStartWithGuarantees(args *oaImageV2StartWithGuaranteesArguments) (payload Raw, err error) {
+func (d *ImageV2Dispatcher) invokeStartWithGuarantees(h ImageV2, args *oaImageV2StartWithGuaranteesArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -38555,12 +40901,12 @@ func (d *ImageV2Dispatcher) invokeStartWithGuarantees(args *oaImageV2StartWithGu
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/image@2", "StartWithGuarantees", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result AdmissionV2
-	result, err = d.Handler.StartWithGuarantees(args.Request, args.Guarantees)
+	result, err = h.StartWithGuarantees(args.Request, args.Guarantees)
 	if err != nil {
 		return
 	}
@@ -38580,7 +40926,7 @@ func (d *ImageV2Dispatcher) invokeStartWithGuarantees(args *oaImageV2StartWithGu
 	}
 	return
 }
-func (d *ImageV2Dispatcher) invokeStart(args *oaImageV2StartArguments) (payload Raw, err error) {
+func (d *ImageV2Dispatcher) invokeStart(h ImageV2, args *oaImageV2StartArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -38588,12 +40934,12 @@ func (d *ImageV2Dispatcher) invokeStart(args *oaImageV2StartArguments) (payload 
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/image@2", "Start", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result AdmissionV2
-	result, err = d.Handler.Start(args.Request)
+	result, err = h.Start(args.Request)
 	if err != nil {
 		return
 	}
@@ -38613,7 +40959,7 @@ func (d *ImageV2Dispatcher) invokeStart(args *oaImageV2StartArguments) (payload 
 	}
 	return
 }
-func (d *ImageV2Dispatcher) invokeObserve(args *oaImageV2ObserveArguments) (payload Raw, err error) {
+func (d *ImageV2Dispatcher) invokeObserve(h ImageV2, args *oaImageV2ObserveArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -38621,12 +40967,12 @@ func (d *ImageV2Dispatcher) invokeObserve(args *oaImageV2ObserveArguments) (payl
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/image@2", "Observe", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result DeltaPage
-	result, err = d.Handler.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
+	result, err = h.Observe(args.Operation, args.Cursor, args.MaxDeltas, args.MaxBytes, args.WaitMs)
 	if err != nil {
 		return
 	}
@@ -38646,7 +40992,7 @@ func (d *ImageV2Dispatcher) invokeObserve(args *oaImageV2ObserveArguments) (payl
 	}
 	return
 }
-func (d *ImageV2Dispatcher) invokeCancel(args *oaImageV2CancelArguments) (payload Raw, err error) {
+func (d *ImageV2Dispatcher) invokeCancel(h ImageV2, args *oaImageV2CancelArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -38654,12 +41000,12 @@ func (d *ImageV2Dispatcher) invokeCancel(args *oaImageV2CancelArguments) (payloa
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/image@2", "Cancel", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Cancellation
-	result, err = d.Handler.Cancel(args.Operation)
+	result, err = h.Cancel(args.Operation)
 	if err != nil {
 		return
 	}
@@ -38692,8 +41038,26 @@ type VideoClient struct{ transport VideoTransport }
 
 func NewVideoClient(t VideoTransport) *VideoClient { return &VideoClient{transport: t} }
 
-type VideoDispatcher struct{ Handler Video }
+type VideoDispatcher struct {
+	Handler Video
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) Video
+}
 
+func (d *VideoDispatcher) handler(ctx context.Context, v *oaServiceFrame) (Video, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *VideoClient) WithContext(ctx context.Context) *VideoClient {
+	return &VideoClient{transport: withContext(c.transport, ctx)}
+}
 func (d *VideoDispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -38731,7 +41095,7 @@ func (c *VideoClient) Start(request VideoRequest) (result VideoAdmission, err er
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -38773,7 +41137,7 @@ func (c *VideoClient) Observe(operation string) (result VideoObservation, err er
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -38815,7 +41179,7 @@ func (c *VideoClient) Cancel(operation string) (result Cancellation, err error) 
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -38890,7 +41254,16 @@ func (d *VideoDispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *VideoDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *VideoDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -38916,7 +41289,9 @@ func (d *VideoDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeStart(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeStart(h, args)
 		return serviceReply(v, payload, err)
 	case "Observe":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -38929,7 +41304,9 @@ func (d *VideoDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeObserve(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserve(h, args)
 		return serviceReply(v, payload, err)
 	case "Cancel":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -38942,13 +41319,15 @@ func (d *VideoDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeCancel(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeCancel(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *VideoDispatcher) invokeStart(args *oaVideoStartArguments) (payload Raw, err error) {
+func (d *VideoDispatcher) invokeStart(h Video, args *oaVideoStartArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -38956,12 +41335,12 @@ func (d *VideoDispatcher) invokeStart(args *oaVideoStartArguments) (payload Raw,
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/video@1", "Start", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result VideoAdmission
-	result, err = d.Handler.Start(args.Request)
+	result, err = h.Start(args.Request)
 	if err != nil {
 		return
 	}
@@ -38981,7 +41360,7 @@ func (d *VideoDispatcher) invokeStart(args *oaVideoStartArguments) (payload Raw,
 	}
 	return
 }
-func (d *VideoDispatcher) invokeObserve(args *oaVideoObserveArguments) (payload Raw, err error) {
+func (d *VideoDispatcher) invokeObserve(h Video, args *oaVideoObserveArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -38989,12 +41368,12 @@ func (d *VideoDispatcher) invokeObserve(args *oaVideoObserveArguments) (payload 
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/video@1", "Observe", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result VideoObservation
-	result, err = d.Handler.Observe(args.Operation)
+	result, err = h.Observe(args.Operation)
 	if err != nil {
 		return
 	}
@@ -39014,7 +41393,7 @@ func (d *VideoDispatcher) invokeObserve(args *oaVideoObserveArguments) (payload 
 	}
 	return
 }
-func (d *VideoDispatcher) invokeCancel(args *oaVideoCancelArguments) (payload Raw, err error) {
+func (d *VideoDispatcher) invokeCancel(h Video, args *oaVideoCancelArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -39022,12 +41401,12 @@ func (d *VideoDispatcher) invokeCancel(args *oaVideoCancelArguments) (payload Ra
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/video@1", "Cancel", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result Cancellation
-	result, err = d.Handler.Cancel(args.Operation)
+	result, err = h.Cancel(args.Operation)
 	if err != nil {
 		return
 	}
@@ -39059,6 +41438,9 @@ type Operator interface {
 	Requests(cursor, maxEntries int64) (RequestPage, error)
 	Gateway() (GatewayState, error)
 	SetGateway(expectedRevision string, open bool, address string) (GatewayChange, error)
+	Ollama() (OllamaState, error)
+	ObserveOperator(after string, waitMs int64) (OperatorObservation, error)
+	SetOllama(expectedRevision string, standardPort bool, extensionOrigins []string) (OllamaChange, error)
 	ProgramBudgets(credential string) (ProgramBudgetPage, error)
 	SetProgramBudget(request ProgramBudgetChange) (ProgramBudgetResult, error)
 }
@@ -39069,8 +41451,26 @@ type OperatorClient struct{ transport OperatorTransport }
 
 func NewOperatorClient(t OperatorTransport) *OperatorClient { return &OperatorClient{transport: t} }
 
-type OperatorDispatcher struct{ Handler Operator }
+type OperatorDispatcher struct {
+	Handler Operator
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) Operator
+}
 
+func (d *OperatorDispatcher) handler(ctx context.Context, v *oaServiceFrame) (Operator, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *OperatorClient) WithContext(ctx context.Context) *OperatorClient {
+	return &OperatorClient{transport: withContext(c.transport, ctx)}
+}
 func (d *OperatorDispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -39102,6 +41502,12 @@ func (d *OperatorDispatcher) RemoteMethodProfile(contract, method string) (strin
 		return "local", true
 	case "SetGateway":
 		return "local", true
+	case "Ollama":
+		return "local", true
+	case "ObserveOperator":
+		return "local", true
+	case "SetOllama":
+		return "local", true
 	case "ProgramBudgets":
 		return "local", true
 	case "SetProgramBudget":
@@ -39126,7 +41532,7 @@ func (c *OperatorClient) Hosts() (result HostList, err error) {
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39168,7 +41574,7 @@ func (c *OperatorClient) AddHost(expectedRevision string, host HostEntry) (resul
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39210,7 +41616,7 @@ func (c *OperatorClient) RemoveHost(expectedRevision, name string) (result HostC
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39252,7 +41658,7 @@ func (c *OperatorClient) Keys() (result KeyList, err error) {
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39294,7 +41700,7 @@ func (c *OperatorClient) IssueKey(program, credential string) (result KeyIssued,
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39336,7 +41742,7 @@ func (c *OperatorClient) RevokeKey(program string) (result KeyRevoked, err error
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39378,7 +41784,7 @@ func (c *OperatorClient) Audit(cursor, maxEntries int64) (result AuditPage, err 
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39420,7 +41826,7 @@ func (c *OperatorClient) Requests(cursor, maxEntries int64) (result RequestPage,
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39462,7 +41868,7 @@ func (c *OperatorClient) Gateway() (result GatewayState, err error) {
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39504,7 +41910,7 @@ func (c *OperatorClient) SetGateway(expectedRevision string, open bool, address 
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39517,6 +41923,153 @@ func (c *OperatorClient) SetGateway(expectedRevision string, open bool, address 
 	r.ws()
 	var decoded *oaOperatorSetGatewayResult
 	decoded, err = r.decodeOAOperatorSetGatewayResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	result = decoded.Value
+	return
+}
+func (c *OperatorClient) Ollama() (result OllamaState, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaOperatorOllamaArguments{}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.inference/operator@1", Method: "Ollama", Arguments: Raw(encOAOperatorOllamaArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaOperatorOllamaResult
+	decoded, err = r.decodeOAOperatorOllamaResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	result = decoded.Value
+	return
+}
+func (c *OperatorClient) ObserveOperator(after string, waitMs int64) (result OperatorObservation, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaOperatorObserveOperatorArguments{After: after, WaitMs: waitMs}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.inference/operator@1", Method: "ObserveOperator", Arguments: Raw(encOAOperatorObserveOperatorArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaOperatorObserveOperatorResult
+	decoded, err = r.decodeOAOperatorObserveOperatorResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	result = decoded.Value
+	return
+}
+
+// ObserveOperatorPages yields one bounded observation per request. A later range resumes
+// at the last successful cursor after an error; no call is retried inside a request.
+func (c *OperatorClient) ObserveOperatorPages(after string, waitMs int64) func(func(OperatorObservation, error) bool) {
+	return func(_observeYield func(OperatorObservation, error) bool) {
+		if waitMs < 0 || waitMs > 30000 {
+			var _observePage OperatorObservation
+			_observeYield(_observePage, &ServiceError{Code: "invalid_request", Message: "observe wait_ms is 0..30000"})
+			return
+		}
+		for {
+			_observePage, _observeErr := c.ObserveOperator(after, waitMs)
+			if _observeErr == nil {
+				after = _observePage.Next
+			}
+			if !_observeYield(_observePage, _observeErr) || _observeErr != nil {
+				return
+			}
+		}
+	}
+}
+func (c *OperatorClient) SetOllama(expectedRevision string, standardPort bool, extensionOrigins []string) (result OllamaChange, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaOperatorSetOllamaArguments{ExpectedRevision: expectedRevision, StandardPort: standardPort, ExtensionOrigins: extensionOrigins}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.inference/operator@1", Method: "SetOllama", Arguments: Raw(encOAOperatorSetOllamaArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaOperatorSetOllamaResult
+	decoded, err = r.decodeOAOperatorSetOllamaResult()
 	if err != nil {
 		return
 	}
@@ -39546,7 +42099,7 @@ func (c *OperatorClient) ProgramBudgets(credential string) (result ProgramBudget
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39588,7 +42141,7 @@ func (c *OperatorClient) SetProgramBudget(request ProgramBudgetChange) (result P
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -39642,7 +42195,7 @@ func (d *OperatorDispatcher) ServiceContract() string { return "abstraction.infe
 
 // DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
 func (d *OperatorDispatcher) DescribeServiceDefinitionHash() string {
-	return "sha256:fab646cf34c9480cbe43ac14dff27bcfa4a3e7da59d03a71674ea8d9331ca9e1"
+	return "sha256:eeae046dcb45245fa770f74ca80ad51d2762825b4ce913911b79e620aa74efb7"
 }
 func (d *OperatorDispatcher) WriteFrame(frame []byte) error {
 	v, err := servicePayload(frame)
@@ -39673,6 +42226,12 @@ func (d *OperatorDispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("wrong_mode")
 	case "SetGateway":
 		return DispatchError("wrong_mode")
+	case "Ollama":
+		return DispatchError("wrong_mode")
+	case "ObserveOperator":
+		return DispatchError("wrong_mode")
+	case "SetOllama":
+		return DispatchError("wrong_mode")
 	case "ProgramBudgets":
 		return DispatchError("wrong_mode")
 	case "SetProgramBudget":
@@ -39681,7 +42240,16 @@ func (d *OperatorDispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *OperatorDispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -39707,7 +42275,9 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeHosts(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeHosts(h, args)
 		return serviceReply(v, payload, err)
 	case "AddHost":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39720,7 +42290,9 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeAddHost(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeAddHost(h, args)
 		return serviceReply(v, payload, err)
 	case "RemoveHost":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39733,7 +42305,9 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeRemoveHost(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeRemoveHost(h, args)
 		return serviceReply(v, payload, err)
 	case "Keys":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39746,7 +42320,9 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeKeys(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeKeys(h, args)
 		return serviceReply(v, payload, err)
 	case "IssueKey":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39759,7 +42335,9 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeIssueKey(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeIssueKey(h, args)
 		return serviceReply(v, payload, err)
 	case "RevokeKey":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39772,7 +42350,9 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeRevokeKey(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeRevokeKey(h, args)
 		return serviceReply(v, payload, err)
 	case "Audit":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39785,7 +42365,9 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeAudit(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeAudit(h, args)
 		return serviceReply(v, payload, err)
 	case "Requests":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39798,7 +42380,9 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeRequests(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeRequests(h, args)
 		return serviceReply(v, payload, err)
 	case "Gateway":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39811,7 +42395,9 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeGateway(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeGateway(h, args)
 		return serviceReply(v, payload, err)
 	case "SetGateway":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39824,7 +42410,54 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeSetGateway(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeSetGateway(h, args)
+		return serviceReply(v, payload, err)
+	case "Ollama":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOAOperatorOllamaArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeOllama(h, args)
+		return serviceReply(v, payload, err)
+	case "ObserveOperator":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOAOperatorObserveOperatorArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeObserveOperator(h, args)
+		return serviceReply(v, payload, err)
+	case "SetOllama":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOAOperatorSetOllamaArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeSetOllama(h, args)
 		return serviceReply(v, payload, err)
 	case "ProgramBudgets":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39837,7 +42470,9 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeProgramBudgets(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeProgramBudgets(h, args)
 		return serviceReply(v, payload, err)
 	case "SetProgramBudget":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -39850,13 +42485,15 @@ func (d *OperatorDispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeSetProgramBudget(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeSetProgramBudget(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *OperatorDispatcher) invokeHosts(args *oaOperatorHostsArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeHosts(h Operator, args *oaOperatorHostsArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -39864,12 +42501,12 @@ func (d *OperatorDispatcher) invokeHosts(args *oaOperatorHostsArguments) (payloa
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "Hosts", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result HostList
-	result, err = d.Handler.Hosts()
+	result, err = h.Hosts()
 	if err != nil {
 		return
 	}
@@ -39889,7 +42526,7 @@ func (d *OperatorDispatcher) invokeHosts(args *oaOperatorHostsArguments) (payloa
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeAddHost(args *oaOperatorAddHostArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeAddHost(h Operator, args *oaOperatorAddHostArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -39897,12 +42534,12 @@ func (d *OperatorDispatcher) invokeAddHost(args *oaOperatorAddHostArguments) (pa
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "AddHost", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result HostChange
-	result, err = d.Handler.AddHost(args.ExpectedRevision, args.Host)
+	result, err = h.AddHost(args.ExpectedRevision, args.Host)
 	if err != nil {
 		return
 	}
@@ -39922,7 +42559,7 @@ func (d *OperatorDispatcher) invokeAddHost(args *oaOperatorAddHostArguments) (pa
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeRemoveHost(args *oaOperatorRemoveHostArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeRemoveHost(h Operator, args *oaOperatorRemoveHostArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -39930,12 +42567,12 @@ func (d *OperatorDispatcher) invokeRemoveHost(args *oaOperatorRemoveHostArgument
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "RemoveHost", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result HostChange
-	result, err = d.Handler.RemoveHost(args.ExpectedRevision, args.Name)
+	result, err = h.RemoveHost(args.ExpectedRevision, args.Name)
 	if err != nil {
 		return
 	}
@@ -39955,7 +42592,7 @@ func (d *OperatorDispatcher) invokeRemoveHost(args *oaOperatorRemoveHostArgument
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeKeys(args *oaOperatorKeysArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeKeys(h Operator, args *oaOperatorKeysArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -39963,12 +42600,12 @@ func (d *OperatorDispatcher) invokeKeys(args *oaOperatorKeysArguments) (payload 
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "Keys", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result KeyList
-	result, err = d.Handler.Keys()
+	result, err = h.Keys()
 	if err != nil {
 		return
 	}
@@ -39988,7 +42625,7 @@ func (d *OperatorDispatcher) invokeKeys(args *oaOperatorKeysArguments) (payload 
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeIssueKey(args *oaOperatorIssueKeyArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeIssueKey(h Operator, args *oaOperatorIssueKeyArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -39996,12 +42633,12 @@ func (d *OperatorDispatcher) invokeIssueKey(args *oaOperatorIssueKeyArguments) (
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "IssueKey", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result KeyIssued
-	result, err = d.Handler.IssueKey(args.Program, args.Credential)
+	result, err = h.IssueKey(args.Program, args.Credential)
 	if err != nil {
 		return
 	}
@@ -40021,7 +42658,7 @@ func (d *OperatorDispatcher) invokeIssueKey(args *oaOperatorIssueKeyArguments) (
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeRevokeKey(args *oaOperatorRevokeKeyArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeRevokeKey(h Operator, args *oaOperatorRevokeKeyArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40029,12 +42666,12 @@ func (d *OperatorDispatcher) invokeRevokeKey(args *oaOperatorRevokeKeyArguments)
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "RevokeKey", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result KeyRevoked
-	result, err = d.Handler.RevokeKey(args.Program)
+	result, err = h.RevokeKey(args.Program)
 	if err != nil {
 		return
 	}
@@ -40054,7 +42691,7 @@ func (d *OperatorDispatcher) invokeRevokeKey(args *oaOperatorRevokeKeyArguments)
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeAudit(args *oaOperatorAuditArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeAudit(h Operator, args *oaOperatorAuditArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40062,12 +42699,12 @@ func (d *OperatorDispatcher) invokeAudit(args *oaOperatorAuditArguments) (payloa
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "Audit", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result AuditPage
-	result, err = d.Handler.Audit(args.Cursor, args.MaxEntries)
+	result, err = h.Audit(args.Cursor, args.MaxEntries)
 	if err != nil {
 		return
 	}
@@ -40087,7 +42724,7 @@ func (d *OperatorDispatcher) invokeAudit(args *oaOperatorAuditArguments) (payloa
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeRequests(args *oaOperatorRequestsArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeRequests(h Operator, args *oaOperatorRequestsArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40095,12 +42732,12 @@ func (d *OperatorDispatcher) invokeRequests(args *oaOperatorRequestsArguments) (
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "Requests", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result RequestPage
-	result, err = d.Handler.Requests(args.Cursor, args.MaxEntries)
+	result, err = h.Requests(args.Cursor, args.MaxEntries)
 	if err != nil {
 		return
 	}
@@ -40120,7 +42757,7 @@ func (d *OperatorDispatcher) invokeRequests(args *oaOperatorRequestsArguments) (
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeGateway(args *oaOperatorGatewayArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeGateway(h Operator, args *oaOperatorGatewayArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40128,12 +42765,12 @@ func (d *OperatorDispatcher) invokeGateway(args *oaOperatorGatewayArguments) (pa
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "Gateway", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result GatewayState
-	result, err = d.Handler.Gateway()
+	result, err = h.Gateway()
 	if err != nil {
 		return
 	}
@@ -40153,7 +42790,7 @@ func (d *OperatorDispatcher) invokeGateway(args *oaOperatorGatewayArguments) (pa
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeSetGateway(args *oaOperatorSetGatewayArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeSetGateway(h Operator, args *oaOperatorSetGatewayArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40161,12 +42798,12 @@ func (d *OperatorDispatcher) invokeSetGateway(args *oaOperatorSetGatewayArgument
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "SetGateway", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result GatewayChange
-	result, err = d.Handler.SetGateway(args.ExpectedRevision, args.Open, args.Address)
+	result, err = h.SetGateway(args.ExpectedRevision, args.Open, args.Address)
 	if err != nil {
 		return
 	}
@@ -40186,7 +42823,106 @@ func (d *OperatorDispatcher) invokeSetGateway(args *oaOperatorSetGatewayArgument
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeProgramBudgets(args *oaOperatorProgramBudgetsArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeOllama(h Operator, args *oaOperatorOllamaArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.inference/operator@1", "Ollama", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result OllamaState
+	result, err = h.Ollama()
+	if err != nil {
+		return
+	}
+	value := oaOperatorOllamaResult{Value: result}
+	payload = Raw(encOAOperatorOllamaResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOAOperatorOllamaResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
+func (d *OperatorDispatcher) invokeObserveOperator(h Operator, args *oaOperatorObserveOperatorArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.inference/operator@1", "ObserveOperator", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result OperatorObservation
+	result, err = h.ObserveOperator(args.After, args.WaitMs)
+	if err != nil {
+		return
+	}
+	value := oaOperatorObserveOperatorResult{Value: result}
+	payload = Raw(encOAOperatorObserveOperatorResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOAOperatorObserveOperatorResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
+func (d *OperatorDispatcher) invokeSetOllama(h Operator, args *oaOperatorSetOllamaArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.inference/operator@1", "SetOllama", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result OllamaChange
+	result, err = h.SetOllama(args.ExpectedRevision, args.StandardPort, args.ExtensionOrigins)
+	if err != nil {
+		return
+	}
+	value := oaOperatorSetOllamaResult{Value: result}
+	payload = Raw(encOAOperatorSetOllamaResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOAOperatorSetOllamaResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
+func (d *OperatorDispatcher) invokeProgramBudgets(h Operator, args *oaOperatorProgramBudgetsArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40194,12 +42930,12 @@ func (d *OperatorDispatcher) invokeProgramBudgets(args *oaOperatorProgramBudgets
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "ProgramBudgets", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result ProgramBudgetPage
-	result, err = d.Handler.ProgramBudgets(args.Credential)
+	result, err = h.ProgramBudgets(args.Credential)
 	if err != nil {
 		return
 	}
@@ -40219,7 +42955,7 @@ func (d *OperatorDispatcher) invokeProgramBudgets(args *oaOperatorProgramBudgets
 	}
 	return
 }
-func (d *OperatorDispatcher) invokeSetProgramBudget(args *oaOperatorSetProgramBudgetArguments) (payload Raw, err error) {
+func (d *OperatorDispatcher) invokeSetProgramBudget(h Operator, args *oaOperatorSetProgramBudgetArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40227,12 +42963,12 @@ func (d *OperatorDispatcher) invokeSetProgramBudget(args *oaOperatorSetProgramBu
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/operator@1", "SetProgramBudget", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result ProgramBudgetResult
-	result, err = d.Handler.SetProgramBudget(args.Request)
+	result, err = h.SetProgramBudget(args.Request)
 	if err != nil {
 		return
 	}
@@ -40271,8 +43007,26 @@ func NewSelectionOperatorV2Client(t SelectionOperatorV2Transport) *SelectionOper
 	return &SelectionOperatorV2Client{transport: t}
 }
 
-type SelectionOperatorV2Dispatcher struct{ Handler SelectionOperatorV2 }
+type SelectionOperatorV2Dispatcher struct {
+	Handler SelectionOperatorV2
+	// HandlerFor, when set, makes the handler of each call, under a context that
+	// ends when the caller's connection closes or its timeout_ms runs out
+	// (CallContext). It answers in place of Handler.
+	HandlerFor func(ctx context.Context) SelectionOperatorV2
+}
 
+func (d *SelectionOperatorV2Dispatcher) handler(ctx context.Context, v *oaServiceFrame) (SelectionOperatorV2, context.CancelFunc) {
+	if d.HandlerFor == nil {
+		return d.Handler, func() {}
+	}
+	ctx, cancel := callContext(ctx, v)
+	return d.HandlerFor(ctx), cancel
+}
+
+// WithContext returns a client that sends each call under ctx.
+func (c *SelectionOperatorV2Client) WithContext(ctx context.Context) *SelectionOperatorV2Client {
+	return &SelectionOperatorV2Client{transport: withContext(c.transport, ctx)}
+}
 func (d *SelectionOperatorV2Dispatcher) RemoteMethodProfile(contract, method string) (string, bool) {
 	if contract == "abstraction.facade/endpoint@1" && method == "Describe" {
 		return "see", true
@@ -40318,7 +43072,7 @@ func (c *SelectionOperatorV2Client) ReadEffective(name string) (result Selection
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -40360,7 +43114,7 @@ func (c *SelectionOperatorV2Client) Read(targetProgram, name string) (result Sel
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -40402,7 +43156,7 @@ func (c *SelectionOperatorV2Client) Put(targetProgram, expectedRevision string, 
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -40444,7 +43198,7 @@ func (c *SelectionOperatorV2Client) DeletePolicy(targetProgram, expectedRevision
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -40486,7 +43240,7 @@ func (c *SelectionOperatorV2Client) ReadAccountDefault(name string) (result Sele
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -40528,7 +43282,7 @@ func (c *SelectionOperatorV2Client) PutAccountDefault(expectedRevision string, p
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -40570,7 +43324,7 @@ func (c *SelectionOperatorV2Client) DeleteAccountDefault(expectedRevision, name 
 		return
 	}
 	var response []byte
-	response, err = c.transport.ExchangeFrame(frame)
+	response, err = exchangeTimed(c.transport, frame, v)
 	if err != nil {
 		return
 	}
@@ -40655,7 +43409,16 @@ func (d *SelectionOperatorV2Dispatcher) WriteFrame(frame []byte) error {
 		return DispatchError("unknown_method")
 	}
 }
+
+// ExchangeFrame answers one request frame outside any transport call.
 func (d *SelectionOperatorV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, error) {
+	return d.ExchangeFrameContext(context.Background(), frame)
+}
+
+// ExchangeFrameContext answers one request frame. ctx is the transport's call
+// context, which ends when the caller's connection closes; HandlerFor's handler
+// runs under it, ending also at the caller's timeout_ms.
+func (d *SelectionOperatorV2Dispatcher) ExchangeFrameContext(ctx context.Context, frame []byte) ([]byte, error) {
 	v, err := servicePayload(frame)
 	if err != nil {
 		return nil, err
@@ -40681,7 +43444,9 @@ func (d *SelectionOperatorV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, err
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeReadEffective(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeReadEffective(h, args)
 		return serviceReply(v, payload, err)
 	case "Read":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -40694,7 +43459,9 @@ func (d *SelectionOperatorV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, err
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeRead(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeRead(h, args)
 		return serviceReply(v, payload, err)
 	case "Put":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -40707,7 +43474,9 @@ func (d *SelectionOperatorV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, err
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokePut(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokePut(h, args)
 		return serviceReply(v, payload, err)
 	case "DeletePolicy":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -40720,7 +43489,9 @@ func (d *SelectionOperatorV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, err
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeDeletePolicy(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeDeletePolicy(h, args)
 		return serviceReply(v, payload, err)
 	case "ReadAccountDefault":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -40733,7 +43504,9 @@ func (d *SelectionOperatorV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, err
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeReadAccountDefault(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeReadAccountDefault(h, args)
 		return serviceReply(v, payload, err)
 	case "PutAccountDefault":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -40746,7 +43519,9 @@ func (d *SelectionOperatorV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, err
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokePutAccountDefault(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokePutAccountDefault(h, args)
 		return serviceReply(v, payload, err)
 	case "DeleteAccountDefault":
 		r := &reader{buf: []byte(v.Arguments), depth: 1}
@@ -40759,13 +43534,15 @@ func (d *SelectionOperatorV2Dispatcher) ExchangeFrame(frame []byte) ([]byte, err
 		if r.pos != len(r.buf) {
 			return serviceReply(v, "", r.refuse("trailing_bytes"))
 		}
-		payload, err := d.invokeDeleteAccountDefault(args)
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeDeleteAccountDefault(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
 	}
 }
-func (d *SelectionOperatorV2Dispatcher) invokeReadEffective(args *oaSelectionOperatorV2ReadEffectiveArguments) (payload Raw, err error) {
+func (d *SelectionOperatorV2Dispatcher) invokeReadEffective(h SelectionOperatorV2, args *oaSelectionOperatorV2ReadEffectiveArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40773,12 +43550,12 @@ func (d *SelectionOperatorV2Dispatcher) invokeReadEffective(args *oaSelectionOpe
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/selection-operator@2", "ReadEffective", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result SelectionReadV2
-	result, err = d.Handler.ReadEffective(args.Name)
+	result, err = h.ReadEffective(args.Name)
 	if err != nil {
 		return
 	}
@@ -40798,7 +43575,7 @@ func (d *SelectionOperatorV2Dispatcher) invokeReadEffective(args *oaSelectionOpe
 	}
 	return
 }
-func (d *SelectionOperatorV2Dispatcher) invokeRead(args *oaSelectionOperatorV2ReadArguments) (payload Raw, err error) {
+func (d *SelectionOperatorV2Dispatcher) invokeRead(h SelectionOperatorV2, args *oaSelectionOperatorV2ReadArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40806,12 +43583,12 @@ func (d *SelectionOperatorV2Dispatcher) invokeRead(args *oaSelectionOperatorV2Re
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/selection-operator@2", "Read", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result SelectionReadV2
-	result, err = d.Handler.Read(args.TargetProgram, args.Name)
+	result, err = h.Read(args.TargetProgram, args.Name)
 	if err != nil {
 		return
 	}
@@ -40831,7 +43608,7 @@ func (d *SelectionOperatorV2Dispatcher) invokeRead(args *oaSelectionOperatorV2Re
 	}
 	return
 }
-func (d *SelectionOperatorV2Dispatcher) invokePut(args *oaSelectionOperatorV2PutArguments) (payload Raw, err error) {
+func (d *SelectionOperatorV2Dispatcher) invokePut(h SelectionOperatorV2, args *oaSelectionOperatorV2PutArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40839,12 +43616,12 @@ func (d *SelectionOperatorV2Dispatcher) invokePut(args *oaSelectionOperatorV2Put
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/selection-operator@2", "Put", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result SelectionChange
-	result, err = d.Handler.Put(args.TargetProgram, args.ExpectedRevision, args.Policy)
+	result, err = h.Put(args.TargetProgram, args.ExpectedRevision, args.Policy)
 	if err != nil {
 		return
 	}
@@ -40864,7 +43641,7 @@ func (d *SelectionOperatorV2Dispatcher) invokePut(args *oaSelectionOperatorV2Put
 	}
 	return
 }
-func (d *SelectionOperatorV2Dispatcher) invokeDeletePolicy(args *oaSelectionOperatorV2DeletePolicyArguments) (payload Raw, err error) {
+func (d *SelectionOperatorV2Dispatcher) invokeDeletePolicy(h SelectionOperatorV2, args *oaSelectionOperatorV2DeletePolicyArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40872,12 +43649,12 @@ func (d *SelectionOperatorV2Dispatcher) invokeDeletePolicy(args *oaSelectionOper
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/selection-operator@2", "DeletePolicy", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result SelectionChange
-	result, err = d.Handler.DeletePolicy(args.TargetProgram, args.ExpectedRevision, args.Name)
+	result, err = h.DeletePolicy(args.TargetProgram, args.ExpectedRevision, args.Name)
 	if err != nil {
 		return
 	}
@@ -40897,7 +43674,7 @@ func (d *SelectionOperatorV2Dispatcher) invokeDeletePolicy(args *oaSelectionOper
 	}
 	return
 }
-func (d *SelectionOperatorV2Dispatcher) invokeReadAccountDefault(args *oaSelectionOperatorV2ReadAccountDefaultArguments) (payload Raw, err error) {
+func (d *SelectionOperatorV2Dispatcher) invokeReadAccountDefault(h SelectionOperatorV2, args *oaSelectionOperatorV2ReadAccountDefaultArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40905,12 +43682,12 @@ func (d *SelectionOperatorV2Dispatcher) invokeReadAccountDefault(args *oaSelecti
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/selection-operator@2", "ReadAccountDefault", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result SelectionReadV2
-	result, err = d.Handler.ReadAccountDefault(args.Name)
+	result, err = h.ReadAccountDefault(args.Name)
 	if err != nil {
 		return
 	}
@@ -40930,7 +43707,7 @@ func (d *SelectionOperatorV2Dispatcher) invokeReadAccountDefault(args *oaSelecti
 	}
 	return
 }
-func (d *SelectionOperatorV2Dispatcher) invokePutAccountDefault(args *oaSelectionOperatorV2PutAccountDefaultArguments) (payload Raw, err error) {
+func (d *SelectionOperatorV2Dispatcher) invokePutAccountDefault(h SelectionOperatorV2, args *oaSelectionOperatorV2PutAccountDefaultArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40938,12 +43715,12 @@ func (d *SelectionOperatorV2Dispatcher) invokePutAccountDefault(args *oaSelectio
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/selection-operator@2", "PutAccountDefault", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result SelectionChange
-	result, err = d.Handler.PutAccountDefault(args.ExpectedRevision, args.Policy)
+	result, err = h.PutAccountDefault(args.ExpectedRevision, args.Policy)
 	if err != nil {
 		return
 	}
@@ -40963,7 +43740,7 @@ func (d *SelectionOperatorV2Dispatcher) invokePutAccountDefault(args *oaSelectio
 	}
 	return
 }
-func (d *SelectionOperatorV2Dispatcher) invokeDeleteAccountDefault(args *oaSelectionOperatorV2DeleteAccountDefaultArguments) (payload Raw, err error) {
+func (d *SelectionOperatorV2Dispatcher) invokeDeleteAccountDefault(h SelectionOperatorV2, args *oaSelectionOperatorV2DeleteAccountDefaultArguments) (payload Raw, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			payload = ""
@@ -40971,12 +43748,12 @@ func (d *SelectionOperatorV2Dispatcher) invokeDeleteAccountDefault(args *oaSelec
 				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 			} else {
 				handlerPanic("abstraction.inference/selection-operator@2", "DeleteAccountDefault", p)
-				err = &ServiceError{Code: ServiceErrorCodeHandlerError, Message: "handler failed"}
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
 			}
 		}
 	}()
 	var result SelectionChange
-	result, err = d.Handler.DeleteAccountDefault(args.ExpectedRevision, args.Name)
+	result, err = h.DeleteAccountDefault(args.ExpectedRevision, args.Name)
 	if err != nil {
 		return
 	}
@@ -40995,6 +43772,16 @@ func (d *SelectionOperatorV2Dispatcher) invokeDeleteAccountDefault(args *oaSelec
 		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
 	}
 	return
+}
+
+// NewIdempotencyKey returns a fresh key for the keyed methods of abstraction.inference/chat@3: 32 base64url characters from 24 random bytes.
+// Keep the key to retry the same request; a new operation needs a new key.
+func NewIdempotencyKey() (string, error) {
+	var nonce [24]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(nonce[:]), nil
 }
 
 func encOAImported0(out []byte,v *oaImported0,depth int)(result []byte){defer func(){if p:=recover();p!=nil{if e,ok:=p.(*oa_dependency_acceptance.Refusal);ok{panic(&Refusal{Word:e.Word,Offset:e.Offset})};panic(p)}}();return append(out,oa_dependency_acceptance.EncodeRequestIdentityAt(v,depth)...)}
@@ -41406,6 +44193,16 @@ func EncodeGatewayChangeAt(v *GatewayChange,depth int)[]byte{if depth<0||depth>=
 func EncodeGatewayChange(v *GatewayChange)[]byte{return append(EncodeGatewayChangeAt(v,0),"\n"...)}
 func DecodeGatewayChange(in []byte)(*GatewayChange,error){v,n,e:=DecodeGatewayChangeAt(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
 
+func DecodeOllamaStateAt(in []byte,depth,limit int)(*OllamaState,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeOllamaState();return v,r.pos,e}
+func EncodeOllamaStateAt(v *OllamaState,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encOllamaState(nil,v,depth);if _,_,e:=DecodeOllamaStateAt(out,depth,64);e!=nil{panic(e)};return out}
+func EncodeOllamaState(v *OllamaState)[]byte{return append(EncodeOllamaStateAt(v,0),"\n"...)}
+func DecodeOllamaState(in []byte)(*OllamaState,error){v,n,e:=DecodeOllamaStateAt(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
+
+func DecodeOllamaChangeAt(in []byte,depth,limit int)(*OllamaChange,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeOllamaChange();return v,r.pos,e}
+func EncodeOllamaChangeAt(v *OllamaChange,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encOllamaChange(nil,v,depth);if _,_,e:=DecodeOllamaChangeAt(out,depth,64);e!=nil{panic(e)};return out}
+func EncodeOllamaChange(v *OllamaChange)[]byte{return append(EncodeOllamaChangeAt(v,0),"\n"...)}
+func DecodeOllamaChange(in []byte)(*OllamaChange,error){v,n,e:=DecodeOllamaChangeAt(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
+
 func DecodeProgramBudgetAt(in []byte,depth,limit int)(*ProgramBudget,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeProgramBudget();return v,r.pos,e}
 func EncodeProgramBudgetAt(v *ProgramBudget,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encProgramBudget(nil,v,depth);if _,_,e:=DecodeProgramBudgetAt(out,depth,64);e!=nil{panic(e)};return out}
 func EncodeProgramBudget(v *ProgramBudget)[]byte{return append(EncodeProgramBudgetAt(v,0),"\n"...)}
@@ -41430,6 +44227,11 @@ func DecodeProgramBudgetChangeAt(in []byte,depth,limit int)(*ProgramBudgetChange
 func EncodeProgramBudgetChangeAt(v *ProgramBudgetChange,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encProgramBudgetChange(nil,v,depth);if _,_,e:=DecodeProgramBudgetChangeAt(out,depth,64);e!=nil{panic(e)};return out}
 func EncodeProgramBudgetChange(v *ProgramBudgetChange)[]byte{return append(EncodeProgramBudgetChangeAt(v,0),"\n"...)}
 func DecodeProgramBudgetChange(in []byte)(*ProgramBudgetChange,error){v,n,e:=DecodeProgramBudgetChangeAt(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
+
+func DecodeOperatorObservationAt(in []byte,depth,limit int)(*OperatorObservation,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeOperatorObservation();return v,r.pos,e}
+func EncodeOperatorObservationAt(v *OperatorObservation,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encOperatorObservation(nil,v,depth);if _,_,e:=DecodeOperatorObservationAt(out,depth,64);e!=nil{panic(e)};return out}
+func EncodeOperatorObservation(v *OperatorObservation)[]byte{return append(EncodeOperatorObservationAt(v,0),"\n"...)}
+func DecodeOperatorObservation(in []byte)(*OperatorObservation,error){v,n,e:=DecodeOperatorObservationAt(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
 
 func DecodeSelectionChangeAt(in []byte,depth,limit int)(*SelectionChange,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeSelectionChange();return v,r.pos,e}
 func EncodeSelectionChangeAt(v *SelectionChange,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encSelectionChange(nil,v,depth);if _,_,e:=DecodeSelectionChangeAt(out,depth,64);e!=nil{panic(e)};return out}

@@ -1,10 +1,10 @@
 // complete() and a native async stream() over abstraction.inference/chat@1.
 //
-// resolveInference(machine) resolves the contract through the facade Machine
-// and returns a Chat over that binding. stream() is an async generator of
+// resolveInferenceChat(machine), generated from the wire name, resolves the
+// contract through the facade Machine and returns a Chat over that binding. stream() is an async generator of
 // typed deltas; leaving a for-await loop early cancels the operation. start()
 // is never retried.
-import {ChatClient, ChatV2Client, DeltaKind, PageOutcome, PreloaderClient, ReplyOutcome, Role, StartOutcome, StopReason} from './js/abstraction/inference/api/index.mjs';
+import {ChatClient, ChatV2Client, DeltaKind, PageOutcome, ReplyOutcome, Role, StartOutcome, StopReason} from './js/abstraction/inference/api/index.mjs';
 import {ipcDefaultCallBudgetMs} from './js/abstraction/ipc/constants/index.mjs';
 import {ChatV3Client, ChatEventKind, ChatPartKind, ChatResultOutcome, FinishReason} from './js/abstraction/inference/api/index.mjs';
 export {ChatV3Client, ChatEventKind, ChatPartKind, ChatStartOutcome, ChatResultOutcome,
@@ -16,7 +16,13 @@ export {ChatV3Client, ChatEventKind, ChatPartKind, ChatStartOutcome, ChatResultO
   newChatCancellation, newChatHistoryRead, newServedBy,
 } from './js/abstraction/inference/api/index.mjs';
 
-export const chatV3Contract = 'abstraction.inference/chat@3';
+// Typed resolution (RULINGS-2026-11-24-generated-only-2.md, 1): chat@1 and
+// chat@2 return a Chat, chat@3 a ChatV3, each call bounded by the call budget
+// plus its own wait.
+export {
+  inferenceChatContract, inferenceChatV2Contract, inferenceChatV3Contract, inferencePreloadContract,
+  resolveInferenceChat, resolveInferenceChatV2, resolveInferenceChatV3, resolveInferencePreload,
+} from './js/abstraction/inference/api/index.mjs';
 
 /** Ordered chat@3 output. Retaining public reasoning is an explicit choice. */
 export class FoldV3 {
@@ -65,15 +71,15 @@ function requireV3(ok, field) { if (!ok) throw new Error(`inconsistent chat@3 ${
 /** Explicit Start and resumable observation. Calls never retry or implicitly cancel. */
 export class ChatV3 {
   constructor(transport) { this.transport = transport; }
-  client(waitMs = 0n) {
+  #client(waitMs = 0n) {
     return new ChatV3Client(this.transport.withCallDeadline(performance.now() + ipcDefaultCallBudgetMs + Number(waitMs)));
   }
-  start(request) { return this.client().start(request); }
-  cancel(request) { return this.client().cancel(request); }
-  getHistoryWindow() { return this.client().getHistoryWindow(); }
+  start(request) { return this.#client().start(request); }
+  cancel(request) { return this.#client().cancel(request); }
+  getHistoryWindow() { return this.#client().getHistoryWindow(); }
   async observe(request, cursor, maxDeltas = 256n, maxBytes = 65536n, waitMs = 25000n) {
     requireV3(cursor >= 0n && maxDeltas >= 1n && maxDeltas <= 256n && maxBytes >= 1n && maxBytes <= 65536n && waitMs >= 0n && waitMs <= 30000n, 'bounds');
-    const p = await this.client(waitMs).observe(request, cursor, maxDeltas, maxBytes, waitMs);
+    const p = await this.#client(waitMs).observe(request, cursor, maxDeltas, maxBytes, waitMs);
     if (p.outcome === PageOutcome.Page) {
       requireV3(BigInt(p.events.length) <= maxDeltas && p.next === cursor + BigInt(p.events.length), 'page cursor');
       p.events.forEach((e,i) => requireV3(e.sequence === cursor + BigInt(i) && (e.kind !== ChatEventKind.End || (i === p.events.length-1 && p.atEnd)), 'page sequence'));
@@ -103,7 +109,6 @@ export class ChatV3Session {
     return this.fold.reply();
   }
 }
-export async function resolveInferenceV3(machine, {scope = 'any'} = {}) { return new ChatV3(await machine.resolveService(chatV3Contract, {scope})); }
 
 export {
   CancelOutcome, ChatClient, ChatV2Client, DeltaKind, DispatchError, ImageClient, ImageV2Client, ImageMode, PageOutcome, PartKind, PreloadOutcome,
@@ -113,9 +118,6 @@ export {
   newTemperature, newTool, RequestGuarantee, resourceActions,
 } from './js/abstraction/inference/api/index.mjs';
 
-export const chatContract = 'abstraction.inference/chat@1';
-export const chatV2Contract = 'abstraction.inference/chat@2';
-export const preloadContract = 'abstraction.inference/preload@1';
 // Page bounds stream() uses for each observe.
 export const pageDeltas = 256n;
 export const pageBytes = 65536n;
@@ -297,21 +299,4 @@ export class Chat {
     require(reply !== null, 'stream ended without an end delta');
     return reply;
   }
-}
-
-/** Resolve chat@1 through a facade Machine; resolution grants nothing. */
-export async function resolveInference(machine, {guarantees = [], scope = 'any'} = {}) {
-  return new Chat(await machine.resolveService(chatContract, {guarantees, scope}));
-}
-
-/** Resolve chat@2 explicitly. A missing service remains a resolution error; there is no chat@1 retry. */
-export async function resolveInferenceV2(machine, {scope = 'any'} = {}) {
-  return new Chat(await machine.resolveService(chatV2Contract, {scope}), ChatV2Client);
-}
-
-/** Resolve preload@1: a client whose preload(request) has the server a chat
- * request would reach evaluate the request's messages and tools ahead of the
- * caller's next request. */
-export async function resolvePreload(machine, {guarantees = [], scope = 'any'} = {}) {
-  return new PreloaderClient(await machine.resolveService(preloadContract, {guarantees, scope}));
 }

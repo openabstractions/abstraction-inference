@@ -6,6 +6,7 @@ import (
 	"errors"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	rightsclient "github.com/openabstractions/abstraction-rights/go/client"
+	"github.com/openabstractions/abstraction-rights/go/service/enforce"
 	router "github.com/openabstractions/abstraction-router/go"
 	contentdigest "github.com/openabstractions/abstraction-storage/go/digest"
 	"net/url"
@@ -101,16 +102,19 @@ func (p *Provider) PreflightLive(ctx context.Context, subject Subject, req wire.
 	if host == nil {
 		return refuse(wire.StartOutcomeNoHost, reason, nil, "")
 	}
+	if _, reason := p.admittedHTTP(ctx, host, false); reason != "" {
+		return refuse(wire.StartOutcomeNoHost, reason, host, model)
+	}
 	if host.Wire != router.WireOpenAIRealtime && host.Wire != router.WireRemote {
 		return refuse(wire.StartOutcomeUnsupportedFeature, "wire:"+host.Wire, host, model)
 	}
-	word, err := p.cfg.Decide(ctx, subject, ActionComplete, ResourceHost(host.Name))
+	word, err := p.decideSelectedHost(ctx, subject, host)
 	if err != nil || ctx.Err() != nil {
 		return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
 	}
 	outcome, _ := rightsclient.ParseDecisionOutcome(word)
 	if outcome != rightsclient.DecisionOutcomePermitted {
-		if rightsclient.Evaluated(outcome) {
+		if enforce.Evaluated(outcome) {
 			return refuse(wire.StartOutcomeNotPermitted, "rights:"+word, host, model)
 		}
 		return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
@@ -153,16 +157,20 @@ func (p *Provider) StartLive(ctx context.Context, subject Subject, req wire.Live
 	if host == nil {
 		return refuse(wire.StartOutcomeNoHost, reason, nil, "")
 	}
+	upstream, reason := p.admittedHTTP(ctx, host, false)
+	if reason != "" {
+		return refuse(wire.StartOutcomeNoHost, reason, host, model)
+	}
 	if host.Wire != router.WireOpenAIRealtime && host.Wire != router.WireRemote {
 		return refuse(wire.StartOutcomeUnsupportedFeature, "wire:"+host.Wire, host, model)
 	}
-	word, err := p.cfg.Decide(ctx, subject, ActionComplete, ResourceHost(host.Name))
+	word, err := p.decideSelectedHost(ctx, subject, host)
 	if err != nil || ctx.Err() != nil {
 		return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
 	}
 	outcome, _ := rightsclient.ParseDecisionOutcome(word)
 	if outcome != rightsclient.DecisionOutcomePermitted {
-		if rightsclient.Evaluated(outcome) {
+		if enforce.Evaluated(outcome) {
 			return refuse(wire.StartOutcomeNotPermitted, "rights:"+word, host, model)
 		}
 		return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
@@ -197,11 +205,11 @@ func (p *Provider) StartLive(ctx context.Context, subject Subject, req wire.Live
 	if p.active(subject) >= p.cfg.MaxOperations {
 		return refuse(wire.StartOutcomeExhausted, "capacity", host, model)
 	}
-	var headers map[string]string
+	var start startAdmission
+	defer p.releaseStart(&start)
 	if credential != "" && !remote {
-		headers, word = p.cfg.Apply(ctx, subject, LiveContract, credential, router.Target(host.Base))
+		start.headers, word = p.cfg.Apply(ctx, subject, LiveContract, credential, router.Target(host.Base))
 		if word != "applied" {
-			clear(headers)
 			if word == "unavailable" || word == "" {
 				return refuse(wire.StartOutcomeUnavailable, "credential:unavailable", host, model)
 			}
@@ -210,27 +218,21 @@ func (p *Provider) StartLive(ctx context.Context, subject Subject, req wire.Live
 	}
 	id, err := operationID()
 	if err != nil {
-		clear(headers)
 		return refuse(wire.StartOutcomeUnavailable, "capacity", host, model)
 	}
-	activity, admissionOutcome, admitReason := p.admitModel(ctx, host, router.ProfileLive, model, &subject, subject, credential)
-	if admissionOutcome != wire.StartOutcomeAccepted {
-		clear(headers)
-		return refuse(admissionOutcome, admitReason, host, model)
-	}
-	defer p.releaseModelActivity(activity)
 	op := newOperation(id, subject, host, model, credential, p.cfg.RetainedDeltas, started)
+	op.http = upstream
 	op.profile, op.route, op.remote = router.ProfileLive, via, remote
-	p.bindOperation(ctx, op)
 	op.live = &liveSession{ready: make(chan struct{})}
-	runCtx, cancel := context.WithCancel(p.ctx)
-	op.cancel = cancel
-	if outcome, admitReason := p.admitOperationWithActivity(ctx, op, activity); outcome != wire.StartOutcomeAccepted {
-		cancel()
-		clear(headers)
+	runCtx := p.prepareStart(ctx, &start, op)
+	if outcome, reason := p.admitStart(ctx, &start); outcome != wire.StartOutcomeAccepted {
+		return refuse(outcome, reason, host, model)
+	}
+	if outcome, admitReason := p.admitOperationWithActivity(ctx, op, start.activity); outcome != wire.StartOutcomeAccepted {
 		return refuse(outcome, admitReason, host, model)
 	}
-	go p.runLive(runCtx, op, req, headers, commit)
+	start.accepted = true
+	go p.runLive(runCtx, op, req, start.headers, commit)
 	a := wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: id, Host: host.Name, Model: model}
 	p.bounds(&a)
 	return a
@@ -239,8 +241,8 @@ func (p *Provider) StartLive(ctx context.Context, subject Subject, req wire.Live
 func (p *Provider) ObserveLive(ctx context.Context, s Subject, id string, cursor, maxDeltas, maxBytes, waitMS int64) wire.DeltaPage {
 	return p.observeProfile(ctx, s, id, router.ProfileLive, cursor, maxDeltas, maxBytes, waitMS)
 }
-func (p *Provider) CancelLive(s Subject, id string) wire.Cancellation {
-	return p.cancelProfile(s, id, router.ProfileLive)
+func (p *Provider) CancelLive(ctx context.Context, s Subject, id string) wire.Cancellation {
+	return p.cancelProfile(ctx, s, id, router.ProfileLive)
 }
 
 func (p *Provider) liveInput(ctx context.Context, s Subject, id string, sequence int64, audio []byte, commit bool) wire.LiveInputResult {
@@ -336,7 +338,7 @@ func (p *Provider) runLive(ctx context.Context, op *operation, req wire.LiveRequ
 		end.InputAudioBytes = ls.inputBytes
 		ls.mu.Unlock()
 		end.OutputAudioBytes = int64(len(output))
-		uncertain := remoteExecutionUncertain(op, end.Outcome, end.Reason)
+		uncertain := executionUncertain(op, end.Outcome, end.Reason)
 		if reason := op.stopped(); reason != "" && !uncertain {
 			if reason == "upstream:write" {
 				end.Outcome = wire.ReplyOutcomeUnavailable
@@ -387,7 +389,7 @@ func (p *Provider) runLive(ctx context.Context, op *operation, req wire.LiveRequ
 			} else {
 				// The credential-bearing HTTP policy stays in core. Adapters receive
 				// only this guarded client for the session handshake.
-				connection, dialErr := p.cfg.LiveDialer(ctx, credentialRequestClient(p.cfg.HTTP, headers), address.String(), op.model, req.Voice, req.Format, headers)
+				connection, dialErr := p.cfg.LiveDialer(ctx, credentialRequestClient(op.http, headers), address.String(), op.model, req.Voice, req.Format, headers)
 				err = dialErr
 				if err != nil && connection != nil {
 					connection.Close()

@@ -10,14 +10,209 @@ import (
 	"testing"
 	"time"
 
+	identity "github.com/openabstractions/abstraction-identity"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	jobwire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/job"
 	acceptance "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	"github.com/openabstractions/abstraction-job/go/acceptanceprovider"
+	"github.com/openabstractions/abstraction-rights/go/service/enforce"
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
 type standingAuthorityKey struct{}
+
+func TestRecheckKeepsPendingAndRunningHostBindingsDistinct(t *testing.T) {
+	const name = "same-host"
+	prior := &router.Host{Name: name, BindingID: "fixture-prior"}
+	current := &router.Host{Name: name, BindingID: "fixture-current"}
+	running := newOperation("running", caller, prior, "fixture-model", "", 1, time.Now())
+	pending := newOperation("pending", caller, current, "fixture-model", "", 1, time.Now())
+	running.cancel, pending.cancel = func() {}, func() {}
+	decisions := map[string]int{}
+	p := &Provider{ops: map[string]*operation{running.id: running}, pendingStarts: map[*operation]struct{}{pending: {}},
+		cfg: Config{Standing: func(ctx context.Context, subject Subject, host, credential string) (string, error) {
+			binding, selected := enforce.ExpectedHostBinding(ctx, host)
+			if !selected || host != name || subject != caller || credential != "" {
+				t.Fatalf("incorrect standing binding: %q, %q, %t", host, binding, selected)
+			}
+			decisions[binding]++
+			if binding == prior.BindingID {
+				return "rights:not_granted", nil
+			}
+			return "", nil
+		}}}
+	if err := p.RecheckChecked(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if decisions[prior.BindingID] != 1 || decisions[current.BindingID] != 1 || running.stopped() != "rights:not_granted" || pending.stopped() != "" {
+		t.Fatalf("standing decisions %v, running %q, pending %q", decisions, running.stopped(), pending.stopped())
+	}
+}
+
+func TestPendingNativeStandingRefusalFollowsRenewedEvidence(t *testing.T) {
+	base := time.Unix(100, 0)
+	now := func() time.Time { return base.Add(time.Second) }
+	original := nativeChatEvidence{peer: &identity.Peer{}, boundAt: base, expiry: base.Add(time.Minute), session: make(chan struct{})}
+	newest := nativeChatEvidence{peer: &identity.Peer{}, boundAt: now(), expiry: base.Add(time.Minute), session: make(chan struct{})}
+	native := newNativeChatCaller(original, caller, func() {})
+	t.Cleanup(native.close)
+	op := newOperation("fixture-native", caller, &router.Host{Name: "owned", BindingID: "fixture-binding"}, "model", "", 1, base)
+	op.chat3 = &chat3Run{nativeCaller: native}
+	op.authorizing = true
+	op.peer = original.peer
+	op.pendingChat = &pendingChatStanding{peer: original.peer, native: native}
+	cancels := 0
+	op.cancel = func() {
+		cancels++
+		if !native.mu.TryLock() {
+			t.Fatal("cancellation ran while the caller evidence lock was held")
+		}
+		native.mu.Unlock()
+	}
+	var observed []*identity.Peer
+	p := &Provider{pendingStarts: map[*operation]struct{}{op: {}}, cfg: Config{
+		Now: now,
+		Standing: func(ctx context.Context, subject Subject, _, _ string) (string, error) {
+			if subject != caller {
+				t.Fatal("standing used another subject")
+			}
+			peer := PeerFromContext(ctx)
+			observed = append(observed, peer)
+			if peer == original.peer {
+				native.mu.Lock()
+				native.replaceLocked(newest, now)
+				native.mu.Unlock()
+			}
+			return "rights:denied", nil
+		},
+	}}
+	if err := p.RecheckChecked(t.Context()); err != nil || op.stopped() != "" || cancels != 0 {
+		t.Fatalf("superseded refusal changed the pending operation: stop=%q cancels=%d err=%v", op.stopped(), cancels, err)
+	}
+	p.releasePendingStart(op, nil)
+	op.peer = newest.peer
+	op.pendingChat = &pendingChatStanding{peer: newest.peer, native: native}
+	p.pendingStarts[op] = struct{}{}
+	if err := p.RecheckChecked(t.Context()); err != nil || op.stopped() != "rights:denied" || cancels != 1 {
+		t.Fatalf("current refusal did not settle: stop=%q cancels=%d err=%v", op.stopped(), cancels, err)
+	}
+	if !slices.Equal(observed, []*identity.Peer{original.peer, newest.peer}) {
+		t.Fatalf("standing used unexpected evidence: %v", observed)
+	}
+}
+
+func TestPendingWindowStandingRefusalMatchesItsAdmission(t *testing.T) {
+	peer := &identity.Peer{}
+	var cancels, reads int
+	op := newOperation("fixture-window", caller, &router.Host{Name: "owned", BindingID: "fixture-binding"}, "model", "", 1, time.Now())
+	op.authorizing, op.chat3, op.peer = true, &chat3Run{}, peer
+	op.cancel = func() { cancels++ }
+	first := chatOperationCaller{
+		read: func() *identity.Peer { return peer },
+		commit: func(expected *identity.Peer, record func()) bool {
+			if expected != peer {
+				t.Fatal("standing used different Window evidence")
+			}
+			record()
+			return true
+		},
+	}
+	op.pendingChat = &pendingChatStanding{peer: peer, caller: first}
+	p := &Provider{pendingStarts: map[*operation]struct{}{op: {}}}
+	p.cfg.Standing = func(context.Context, Subject, string, string) (string, error) {
+		reads++
+		if reads == 1 {
+			p.releasePendingStart(op, nil)
+			if op.pendingChat != nil {
+				t.Fatal("the released admission retained its Window")
+			}
+			op.pendingChat = &pendingChatStanding{peer: peer, caller: first}
+			p.pendingStarts[op] = struct{}{}
+		}
+		return "rights:denied", nil
+	}
+	if err := p.RecheckChecked(t.Context()); err != nil || op.stopped() != "" || cancels != 0 {
+		t.Fatalf("the prior pending admission stopped its successor: %q, cancels=%d, err=%v", op.stopped(), cancels, err)
+	}
+	if err := p.RecheckChecked(t.Context()); err != nil || op.stopped() != "rights:denied" || cancels != 1 {
+		t.Fatalf("the current pending admission did not settle: %q, cancels=%d, err=%v", op.stopped(), cancels, err)
+	}
+}
+
+func TestPendingStandingSnapshotKeepsItsAttempt(t *testing.T) {
+	for _, callerKind := range []string{"native", "window"} {
+		for _, transition := range []string{"released", "replaced"} {
+			t.Run(callerKind+"/"+transition, func(t *testing.T) {
+				peer := &identity.Peer{}
+				now := time.Now()
+				proof := pendingChatStanding{peer: peer}
+				if callerKind == "native" {
+					proof.native = newNativeChatCaller(nativeChatEvidence{
+						peer: peer, boundAt: now, session: make(chan struct{}),
+					}, caller, func() {})
+					t.Cleanup(proof.native.close)
+				} else {
+					proof.caller = chatOperationCaller{
+						read: func() *identity.Peer { return peer },
+						commit: func(expected *identity.Peer, record func()) bool {
+							if expected != peer {
+								t.Fatal("standing used different Window evidence")
+							}
+							record()
+							return true
+						},
+					}
+				}
+				host := &router.Host{Name: "owned", BindingID: "fixture-binding"}
+				p := &Provider{cfg: Config{Now: func() time.Time { return now }}, pendingStarts: map[*operation]struct{}{}}
+				var ops []*operation
+				var cancels int
+				for _, id := range []string{"one", "two"} {
+					op := newOperation(id, caller, host, "model", "", 1, now)
+					op.authorizing, op.chat3, op.peer = true, &chat3Run{nativeCaller: proof.native}, peer
+					initial := proof
+					op.pendingChat = &initial
+					op.cancel = func() { cancels++ }
+					ops = append(ops, op)
+					p.pendingStarts[op] = struct{}{}
+				}
+				reads := 0
+				p.cfg.Standing = func(ctx context.Context, _ Subject, _, _ string) (string, error) {
+					if PeerFromContext(ctx) != peer {
+						t.Fatal("standing changed the admitted peer")
+					}
+					reads++
+					if reads == 1 {
+						// Both entries were snapshotted. This changes one before
+						// its standing read and the other during that read.
+						for _, op := range ops {
+							p.releasePendingStart(op, nil)
+							if transition == "replaced" {
+								next := proof
+								op.pendingChat = &next
+								p.pendingStarts[op] = struct{}{}
+							}
+						}
+					}
+					return "rights:denied", nil
+				}
+				if err := p.RecheckChecked(t.Context()); err != nil || reads != 1 || cancels != 0 {
+					t.Fatalf("stale snapshot settled an attempt: reads=%d cancels=%d err=%v", reads, cancels, err)
+				}
+				for _, op := range ops {
+					if op.stopped() != "" {
+						t.Fatalf("stale snapshot stopped %s: %q", op.id, op.stopped())
+					}
+				}
+				if transition == "replaced" {
+					if err := p.RecheckChecked(t.Context()); err != nil || reads != 2 || cancels != 2 {
+						t.Fatalf("same-peer new attempts did not settle: reads=%d cancels=%d err=%v", reads, cancels, err)
+					}
+				}
+			})
+		}
+	}
+}
 
 func TestRecheckCheckedPreservesUnavailableAndReportsDeadline(t *testing.T) {
 	for _, deadline := range []bool{false, true} {
@@ -75,6 +270,33 @@ func TestRemoteOperationStandingRetainsValuesAndCurrentCancellation(t *testing.T
 	p.bindOperation(WithRemote(context.Background(), "peer", "tls"), legacy)
 	if legacy.standingContext(current).Value(standingAuthorityKey{}) != nil {
 		t.Fatal("legacy operation borrowed current authority")
+	}
+}
+
+// A local operation's standing names the process it was admitted for, so a
+// decision about a program whose image several processes share names the
+// one that asked. An operation admitted without a peer names none.
+func TestLocalOperationStandingNamesTheAdmittedPeer(t *testing.T) {
+	admitted := &identity.Peer{}
+	var seen []*identity.Peer
+	p := &Provider{ops: map[string]*operation{}, cfg: Config{Standing: func(ctx context.Context, _ Subject, _, _ string) (string, error) {
+		seen = append(seen, PeerFromContext(ctx))
+		return "", nil
+	}}}
+	op := newOperation("local", caller, &router.Host{Name: "owned"}, "model", "", 1, time.Now())
+	op.cancel = func() {}
+	p.bindOperation(WithPeer(context.Background(), admitted), op)
+	p.ops[op.id] = op
+	if err := p.RecheckChecked(t.Context()); err != nil || len(seen) != 1 || seen[0] != admitted {
+		t.Fatalf("standing peers %v, error %v", seen, err)
+	}
+	bare := newOperation("bare", caller, op.host, "model", "", 1, time.Now())
+	p.bindOperation(context.Background(), bare)
+	pass, cancel := context.WithCancel(WithPeer(t.Context(), admitted))
+	defer cancel()
+	current := bare.standingContext(pass)
+	if PeerFromContext(current) != nil || current.Done() != pass.Done() {
+		t.Fatal("an operation admitted without a peer borrowed one or lost the pass context")
 	}
 }
 
@@ -219,18 +441,28 @@ func TestRecheckEndsARunningOperationItsRuleNoLongerPermits(t *testing.T) {
 }
 
 // INF-A6: a running durable job is decided again before each poll. Once its
-// rule is revoked it polls no more with the plan's headers: the upstream work
-// is cancelled and the job fails with the refusal.
+// rule is revoked it stops polling and fails with the refusal. Cancelling
+// with refused credential headers also needs the private client (CRED-A7).
 func TestARevokedJobStopsPollingAndCancelsItsUpstreamWork(t *testing.T) {
-	for _, refusal := range []string{"rights:denied", "credential:not_permitted"} {
-		t.Run(refusal, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, refusal string
+		singleSend    bool
+		recordCancel  bool
+		cancels       int
+	}{
+		{name: "rights:denied", refusal: "rights:denied", recordCancel: true, cancels: 1},
+		{name: "credential:not_permitted", refusal: "credential:not_permitted", singleSend: true, recordCancel: true, cancels: 1},
+		{name: "credential with default client", refusal: "credential:not_permitted", recordCancel: true},
+		{name: "credential without audit", refusal: "credential:not_permitted", singleSend: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			backend := &fakeDurableBackend{poll: durableJobStatus{State: durableJobRunning}}
-			fixture := newDurableFixture(t, backend)
+			fixture := newDurableFixtureWithSingleSend(t, backend, tc.singleSend)
 			var revoked atomic.Bool
 			backend.pollHook = func() { revoked.Store(true) }
 			fixture.provider.cfg.Standing = func(context.Context, Subject, string, string) (string, error) {
 				if revoked.Load() {
-					return refusal, nil
+					return tc.refusal, nil
 				}
 				return "", nil
 			}
@@ -239,10 +471,12 @@ func TestARevokedJobStopsPollingAndCancelsItsUpstreamWork(t *testing.T) {
 			// runtime records in the credential audit (CRED-A7).
 			var cancelled []string
 			var cancelledMu sync.Mutex
-			fixture.provider.cfg.CancelledWith = func(_ context.Context, s Subject, consumer, credential, target string) {
-				cancelledMu.Lock()
-				defer cancelledMu.Unlock()
-				cancelled = append(cancelled, s.Program+" "+consumer+" "+credential+" "+target)
+			if tc.recordCancel {
+				fixture.provider.cfg.CancelledWith = func(_ context.Context, s Subject, consumer, credential, target string) {
+					cancelledMu.Lock()
+					defer cancelledMu.Unlock()
+					cancelled = append(cancelled, s.Program+" "+consumer+" "+credential+" "+target)
+				}
 			}
 			provider, err := acceptanceprovider.OpenWithExecutor(t.TempDir(), "owner", fixture.execution)
 			if err != nil {
@@ -255,18 +489,18 @@ func TestARevokedJobStopsPollingAndCancelsItsUpstreamWork(t *testing.T) {
 			stop := executeUntilCleanup(t, provider)
 			defer stop()
 			final := waitDurable(t, provider.BindOperations("caller-scope"), submission.Identity, true)
-			if final.State != acceptance.WorkStateFailed || final.Failure == nil || final.Failure.Message != refusal {
+			if final.State != acceptance.WorkStateFailed || final.Failure == nil || final.Failure.Message != tc.refusal {
 				t.Fatalf("final %+v", final)
 			}
 			backend.mu.Lock()
 			defer backend.mu.Unlock()
-			if backend.submits != 1 || backend.polls != 1 || backend.cancels != 1 {
-				t.Fatalf("submits %d polls %d cancels %d, want 1 1 1", backend.submits, backend.polls, backend.cancels)
+			if backend.submits != 1 || backend.polls != 1 || backend.cancels != tc.cancels {
+				t.Fatalf("submits %d polls %d cancels %d, want 1 1 %d", backend.submits, backend.polls, backend.cancels, tc.cancels)
 			}
 			cancelledMu.Lock()
 			defer cancelledMu.Unlock()
 			want := []string{}
-			if refusal == "credential:not_permitted" {
+			if tc.refusal == "credential:not_permitted" && tc.singleSend && tc.recordCancel {
 				want = []string{caller.Program + " " + ImageContract + " replicate api.replicate.com"}
 			}
 			if !slices.Equal(cancelled, want) && !(len(cancelled) == 0 && len(want) == 0) {

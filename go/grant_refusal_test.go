@@ -129,7 +129,7 @@ func videoJobAdmission(t *testing.T, adjust func(*Config)) (acceptance.Acceptanc
 		ImageMediaType: "image/png", Model: testVideoModel, Prompt: "a lighthouse at dusk", Size: "832x480", Count: 1,
 		Guarantees: []jobwire.RequestGuarantee{jobwire.RequestGuaranteeLocalOnly}}
 	document := &jobwire.Document{Request: &jobwire.Request{Profile: jobwire.ProfileVideo, DurationMs: 2000, Image: image}}
-	return v.execution.CheckAdmission("caller-scope", InferenceJobKind, jobwire.Encode(document), []string{RecoverableUpstreamGuarantee})
+	return v.execution.CheckAdmission(context.Background(), "caller-scope", InferenceJobKind, jobwire.Encode(document), []string{RecoverableUpstreamGuarantee})
 }
 
 // INF-V4: a denied complete, or an unknown action, is final. The request is

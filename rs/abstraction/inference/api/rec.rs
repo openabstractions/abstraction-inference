@@ -661,8 +661,10 @@ pub mod chat_progress_phase {
     pub const QUEUED: &str = "queued";
     pub const LOADING: &str = "loading";
     pub const WARMING: &str = "warming";
+    pub const ACTIVATING: &str = "activating";
+    pub const AUTHORIZING: &str = "authorizing";
     /// Every name this definition declares, in declaration order.
-    pub const ALL: [&str; 3] = [QUEUED, LOADING, WARMING];
+    pub const ALL: [&str; 5] = [QUEUED, LOADING, WARMING, ACTIVATING, AUTHORIZING];
 }
 
 /// The closed vocabulary ChatPartKind. A reader refuses a name it does not list.
@@ -2092,6 +2094,65 @@ impl ::std::cmp::PartialEq<&str> for ProgramBudgetEditOutcome {
     }
 }
 
+/// The closed vocabulary OperatorObservationOutcome. A reader refuses a name it does not list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OperatorObservationOutcome {
+    Changed,
+    Unchanged,
+    Gap,
+    Forbidden,
+    Unavailable,
+    Invalid,
+}
+
+impl OperatorObservationOutcome {
+    /// Every member, in declaration order.
+    pub const ALL: [Self; 6] = [Self::Changed, Self::Unchanged, Self::Gap, Self::Forbidden, Self::Unavailable, Self::Invalid];
+
+    /// The member's name on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Changed => "changed",
+            Self::Unchanged => "unchanged",
+            Self::Gap => "gap",
+            Self::Forbidden => "forbidden",
+            Self::Unavailable => "unavailable",
+            Self::Invalid => "invalid",
+        }
+    }
+
+    /// The member a wire name spells, or `None` for a name this vocabulary refuses.
+    pub fn from_wire(name: &str) -> ::std::option::Option<Self> {
+        match name {
+            "changed" => Some(Self::Changed),
+            "unchanged" => Some(Self::Unchanged),
+            "gap" => Some(Self::Gap),
+            "forbidden" => Some(Self::Forbidden),
+            "unavailable" => Some(Self::Unavailable),
+            "invalid" => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
+
+impl ::std::fmt::Display for OperatorObservationOutcome {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ::std::cmp::PartialEq<str> for OperatorObservationOutcome {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl ::std::cmp::PartialEq<&str> for OperatorObservationOutcome {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
 /// The closed vocabulary CandidatePlacement. A reader refuses a name it does not list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CandidatePlacement {
@@ -2204,8 +2265,9 @@ pub mod service_error_code {
     pub const UNKNOWN_SERVICE: &str = "unknown_service";
     pub const UNKNOWN_METHOD: &str = "unknown_method";
     pub const WRONG_MODE: &str = "wrong_mode";
+    pub const INTERNAL: &str = "internal";
     /// Every name this definition declares, in declaration order.
-    pub const ALL: [&str; 6] = [HANDLER_ERROR, INVALID_RESULT, UNKNOWN_VERSION, UNKNOWN_SERVICE, UNKNOWN_METHOD, WRONG_MODE];
+    pub const ALL: [&str; 7] = [HANDLER_ERROR, INVALID_RESULT, UNKNOWN_VERSION, UNKNOWN_SERVICE, UNKNOWN_METHOD, WRONG_MODE, INTERNAL];
 }
 
 pub const FEATURES: [&str; 3] = ["abstraction.inference/tools@1", "abstraction.inference/json-schema@1", "abstraction.inference/vision@1"];
@@ -2480,15 +2542,20 @@ pub struct Cancellation {
 
 /// Provider-reported progress for one accepted chat request. done and total are
 /// absent when unreported; reported zero stays zero. unit is the provider's
-/// display label and is present with numeric progress. Its byte ceiling derives
-/// from IPC-F1's one control frame; the whole encoded record must fit that
-/// frame. Numbers and heartbeats are never synthesized.
+/// display label and is present with numeric progress. waiting is a word from
+/// abstraction-job's waiting-word catalogue (JOB-A15) naming what holds this
+/// request, such as card:held_by:another-app. It is present only while that
+/// wait lasts; the provider sends the next progress record without it when the
+/// wait ends. Its byte ceiling derives from IPC-F1's one control frame; the
+/// whole encoded record must fit that frame. Numbers and heartbeats are never
+/// synthesized.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatProgress {
     pub phase: ::std::string::String,
     pub done: ::std::option::Option<i64>,
     pub total: ::std::option::Option<i64>,
     pub unit: ::std::string::String,
+    pub waiting: ::std::string::String,
 }
 
 /// Token counts reported by the provider. Absent means unreported and zero
@@ -3299,7 +3366,9 @@ pub struct HostChange {
 }
 
 /// A local key minted for one program. program is the normalized absolute
-/// executable path the window requires of the bound peer presenting the key.
+/// executable path the window requires of the bound peer presenting the key, or
+/// msix:<package family> for a program inside an installed package, which the
+/// window compares with the family of the packaged peer presenting the key.
 /// name is the abstraction.credentials record holding it as kind
 /// openabstractions/local-key@1. credential, when present, is the hosted
 /// credential name the window's requests may spend under; without it the
@@ -3328,10 +3397,12 @@ pub struct KeyList {
 /// applied carries the key, once, and its record. The key is the only secret
 /// operator@1 ever returns: the runtime minted it, it authorizes nothing by
 /// itself, and no later call reads it back. The operator gives it to the
-/// program, for example as that program's API key setting. conflict means the
-/// program holds an active key; revoke it first. invalid carries the field in
-/// reason. no_secure_store means the runtime has no platform store to hold it.
-/// Other outcomes carry no key and no record.
+/// program, for example as that program's API key setting. On applied, reason
+/// is empty, or for a key minted for a script host it is the script-host
+/// warning the person reads beside the key. conflict means the program holds an
+/// active key; revoke it first. invalid carries the field in reason.
+/// no_secure_store means the runtime has no platform store to hold it. Other
+/// outcomes carry no key and no record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyIssued {
     pub outcome: EditOutcome,
@@ -3454,6 +3525,40 @@ pub struct GatewayChange {
     pub reason: ::std::string::String,
 }
 
+/// page carries the Ollama surface setting kept in the runtime state at
+/// revision, and the port in this runtime now. standard_port is the person's
+/// switch: the gateway also answers Ollama's API on 127.0.0.1:11434. port_free
+/// is true when nothing else listens on 11434; listening is true when OA holds
+/// it now. extension_origins are the browser extension origins the /api routes
+/// answer, each exactly chrome-extension://<id> or moz-extension://<uuid>. why
+/// names the failure when standard_port is set and the port is not held, as
+/// listen:<detail>. Refusals carry an empty revision, origins and why, and
+/// every flag false.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OllamaState {
+    pub outcome: ListOutcome,
+    pub revision: ::std::string::String,
+    pub standard_port: bool,
+    pub port_free: bool,
+    pub listening: bool,
+    pub extension_origins: ::std::vec::Vec<::std::string::String>,
+    pub why: ::std::string::String,
+}
+
+/// applied carries the new setting revision; the runtime has opened or closed
+/// the standard port before replying. conflict means expected_revision is not
+/// current and carries the current revision. invalid carries the field in
+/// reason: extension_origins when an entry is not exactly one
+/// chrome-extension://<id> or moz-extension://<uuid>. unavailable carries
+/// listen:<detail> in reason when the setting was written and the port could
+/// not be held. Other outcomes carry an empty revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OllamaChange {
+    pub outcome: EditOutcome,
+    pub revision: ::std::string::String,
+    pub reason: ::std::string::String,
+}
+
 /// One program's budget for a credential per UTC day: observed input plus
 /// output tokens, currency millionths rounded up per reported cost, requests,
 /// generated images, whole audio seconds and characters. Every value is
@@ -3522,6 +3627,18 @@ pub struct ProgramBudgetChange {
     pub credential: ::std::string::String,
     pub program: ::std::string::String,
     pub budget: ::std::option::Option<ProgramBudget>,
+}
+
+/// Signal-only invalidation of operator@1 Hosts, Keys, Requests, Gateway and
+/// the standard-port read (INF-P6). Changed and unchanged carry the next
+/// cursor; an empty after answers changed at once with the current cursor. Gap
+/// carries the supplied cursor; restart with an empty after. Forbidden,
+/// unavailable and invalid carry an empty next. It carries no records: the
+/// caller reads again through the reads it invalidates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorObservation {
+    pub outcome: OperatorObservationOutcome,
+    pub next: ::std::string::String,
 }
 
 /// applied carries the new revision. conflict carries the current revision when
@@ -3647,6 +3764,12 @@ struct OATranscriptionStartArguments {
     request: TranscriptionRequest,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OATranscriptionStartByPolicyArguments {
+    selection_policy: ::std::string::String,
+    request: TranscriptionRequest,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OATranscriptionObserveArguments {
     operation: ::std::string::String,
@@ -3663,6 +3786,12 @@ struct OATranscriptionCancelArguments {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OASpeechStartArguments {
+    request: SpeechRequest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OASpeechStartByPolicyArguments {
+    selection_policy: ::std::string::String,
     request: SpeechRequest,
 }
 
@@ -3825,6 +3954,23 @@ struct OAOperatorSetGatewayArguments {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OAOperatorOllamaArguments {
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OAOperatorObserveOperatorArguments {
+    after: ::std::string::String,
+    wait_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OAOperatorSetOllamaArguments {
+    expected_revision: ::std::string::String,
+    standard_port: bool,
+    extension_origins: ::std::vec::Vec<::std::string::String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OAOperatorProgramBudgetsArguments {
     credential: ::std::string::String,
 }
@@ -3882,6 +4028,7 @@ struct OAServiceFrame {
     service: ::std::string::String,
     method: ::std::string::String,
     arguments: Raw,
+    timeout_ms: ::std::option::Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3970,6 +4117,11 @@ struct OATranscriptionStartResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct OATranscriptionStartByPolicyResult {
+    value: Admission,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct OATranscriptionObserveResult {
     value: DeltaPage,
 }
@@ -3981,6 +4133,11 @@ struct OATranscriptionCancelResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OASpeechStartResult {
+    value: Admission,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OASpeechStartByPolicyResult {
     value: Admission,
 }
 
@@ -4117,6 +4274,21 @@ struct OAOperatorGatewayResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OAOperatorSetGatewayResult {
     value: GatewayChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAOperatorOllamaResult {
+    value: OllamaState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAOperatorObserveOperatorResult {
+    value: OperatorObservation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAOperatorSetOllamaResult {
+    value: OllamaChange,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4903,6 +5075,9 @@ fn enc_chat_progress(out: &mut ::std::vec::Vec<u8>, v: &ChatProgress, depth: i32
     let n = v.unit.len();
     if n != 0 && !(1..=1048576).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     if v.unit.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.waiting.len();
+    if n != 0 && !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.waiting.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     out.push(b'{');
     out.push(b'\n');
     pad(out, depth + 1);
@@ -4935,6 +5110,15 @@ fn enc_chat_progress(out: &mut ::std::vec::Vec<u8>, v: &ChatProgress, depth: i32
         esc(out, "unit");
         out.extend_from_slice(b": ");
         esc(out, &v.unit);
+    }
+    encoded_counter.check(out, 1048576);
+    if !v.waiting.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "waiting");
+        out.extend_from_slice(b": ");
+        esc(out, &v.waiting);
     }
     encoded_counter.check(out, 1048576);
     out.push(b'\n');
@@ -8067,6 +8251,92 @@ fn enc_gateway_change(out: &mut ::std::vec::Vec<u8>, v: &GatewayChange, depth: i
     out.push(b'}');
 }
 
+fn enc_ollama_state(out: &mut ::std::vec::Vec<u8>, v: &OllamaState, depth: i32) {
+    let n = v.revision.len();
+    if n > 128 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.extension_origins.len();
+    if n > 16 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.extension_origins.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    let n = v.why.len();
+    if n > 1024 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "outcome");
+    out.extend_from_slice(b": ");
+    esc(out, v.outcome.as_str());
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "revision");
+    out.extend_from_slice(b": ");
+    esc(out, &v.revision);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "standard_port");
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(if v.standard_port { b"true" } else { b"false" });
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "port_free");
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(if v.port_free { b"true" } else { b"false" });
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "listening");
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(if v.listening { b"true" } else { b"false" });
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "extension_origins");
+    out.extend_from_slice(b": ");
+    strs(out, &v.extension_origins, depth + 1);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "why");
+    out.extend_from_slice(b": ");
+    esc(out, &v.why);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
+fn enc_ollama_change(out: &mut ::std::vec::Vec<u8>, v: &OllamaChange, depth: i32) {
+    let n = v.revision.len();
+    if n > 128 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.reason.len();
+    if n > 1024 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "outcome");
+    out.extend_from_slice(b": ");
+    esc(out, v.outcome.as_str());
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "revision");
+    out.extend_from_slice(b": ");
+    esc(out, &v.revision);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "reason");
+    out.extend_from_slice(b": ");
+    esc(out, &v.reason);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
 fn enc_program_budget(out: &mut ::std::vec::Vec<u8>, v: &ProgramBudget, depth: i32) {
     if !(0..=9223372036854775807).contains(&v.tokens_per_day) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     if !(0..=9223372036854775807).contains(&v.micros_per_day) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
@@ -8292,6 +8562,27 @@ fn enc_program_budget_change(out: &mut ::std::vec::Vec<u8>, v: &ProgramBudgetCha
         out.extend_from_slice(b": ");
         enc_program_budget(out, value, depth + 1);
     }
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
+fn enc_operator_observation(out: &mut ::std::vec::Vec<u8>, v: &OperatorObservation, depth: i32) {
+    let n = v.next.len();
+    if n > 256 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.next.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "outcome");
+    out.extend_from_slice(b": ");
+    esc(out, v.outcome.as_str());
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "next");
+    out.extend_from_slice(b": ");
+    esc(out, &v.next);
     out.push(b'\n');
     pad(out, depth);
     out.push(b'}');
@@ -8650,6 +8941,27 @@ fn enc_oa_transcription_start_arguments(out: &mut ::std::vec::Vec<u8>, v: &OATra
     out.push(b'}');
 }
 
+fn enc_oa_transcription_start_by_policy_arguments(out: &mut ::std::vec::Vec<u8>, v: &OATranscriptionStartByPolicyArguments, depth: i32) {
+    let n = v.selection_policy.len();
+    if !(1..=64).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.selection_policy.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "selection_policy");
+    out.extend_from_slice(b": ");
+    esc(out, &v.selection_policy);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "request");
+    out.extend_from_slice(b": ");
+    enc_transcription_request(out, &v.request, depth + 1);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
 fn enc_oa_transcription_observe_arguments(out: &mut ::std::vec::Vec<u8>, v: &OATranscriptionObserveArguments, depth: i32) {
     out.push(b'{');
     out.push(b'\n');
@@ -8700,6 +9012,27 @@ fn enc_oa_transcription_cancel_arguments(out: &mut ::std::vec::Vec<u8>, v: &OATr
 
 fn enc_oa_speech_start_arguments(out: &mut ::std::vec::Vec<u8>, v: &OASpeechStartArguments, depth: i32) {
     out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "request");
+    out.extend_from_slice(b": ");
+    enc_speech_request(out, &v.request, depth + 1);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
+fn enc_oa_speech_start_by_policy_arguments(out: &mut ::std::vec::Vec<u8>, v: &OASpeechStartByPolicyArguments, depth: i32) {
+    let n = v.selection_policy.len();
+    if !(1..=64).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.selection_policy.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "selection_policy");
+    out.extend_from_slice(b": ");
+    esc(out, &v.selection_policy);
+    out.push(b',');
     out.push(b'\n');
     pad(out, depth + 1);
     esc(out, "request");
@@ -9171,6 +9504,65 @@ fn enc_oa_operator_set_gateway_arguments(out: &mut ::std::vec::Vec<u8>, v: &OAOp
     out.push(b'}');
 }
 
+fn enc_oa_operator_ollama_arguments(out: &mut ::std::vec::Vec<u8>, _v: &OAOperatorOllamaArguments, _depth: i32) {
+    out.push(b'{');
+    out.push(b'}');
+}
+
+fn enc_oa_operator_observe_operator_arguments(out: &mut ::std::vec::Vec<u8>, v: &OAOperatorObserveOperatorArguments, depth: i32) {
+    let n = v.after.len();
+    if n > 256 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.after.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !(0..=30000).contains(&v.wait_ms) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "after");
+    out.extend_from_slice(b": ");
+    esc(out, &v.after);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "wait_ms");
+    out.extend_from_slice(b": ");
+    num(out, v.wait_ms);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
+fn enc_oa_operator_set_ollama_arguments(out: &mut ::std::vec::Vec<u8>, v: &OAOperatorSetOllamaArguments, depth: i32) {
+    let n = v.expected_revision.len();
+    if n > 128 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.extension_origins.len();
+    if n > 16 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.extension_origins.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "expected_revision");
+    out.extend_from_slice(b": ");
+    esc(out, &v.expected_revision);
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "standard_port");
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(if v.standard_port { b"true" } else { b"false" });
+    out.push(b',');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "extension_origins");
+    out.extend_from_slice(b": ");
+    strs(out, &v.extension_origins, depth + 1);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
 fn enc_oa_operator_program_budgets_arguments(out: &mut ::std::vec::Vec<u8>, v: &OAOperatorProgramBudgetsArguments, depth: i32) {
     let n = v.credential.len();
     if n > 64 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
@@ -9358,6 +9750,14 @@ fn enc_oa_service_frame(out: &mut ::std::vec::Vec<u8>, v: &OAServiceFrame, depth
     esc(out, "arguments");
     out.extend_from_slice(b": ");
     out.extend_from_slice(&v.arguments);
+    if let Some(value) = &v.timeout_ms {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "timeout_ms");
+        out.extend_from_slice(b": ");
+        num(out, *value);
+    }
     out.push(b'\n');
     pad(out, depth);
     out.push(b'}');
@@ -11491,6 +11891,7 @@ fn decode_chat_progress(r: &mut Reader) -> ::std::result::Result<ChatProgress, R
     let mut field_done: ::std::option::Option<i64> = None;
     let mut field_total: ::std::option::Option<i64> = None;
     let mut field_unit: ::std::string::String = ::std::default::Default::default();
+    let mut field_waiting: ::std::string::String = ::std::default::Default::default();
     let mut unknown_keys: ::std::collections::BTreeMap<::std::string::String, bool> = ::std::collections::BTreeMap::new();
     let mut seen: u32 = 0;
     r.skip_ws();
@@ -11536,6 +11937,13 @@ fn decode_chat_progress(r: &mut Reader) -> ::std::result::Result<ChatProgress, R
                     seen |= 8;
                     field_unit = r.string()?;
                 }
+                "waiting" => {
+                    if seen & 16 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 16;
+                    field_waiting = r.string()?;
+                }
                 _ => {
                     if unknown_keys.insert(key, true).is_some() { return r.refuse("duplicate_key"); }
                     r.skip_value()?;
@@ -11565,11 +11973,15 @@ fn decode_chat_progress(r: &mut Reader) -> ::std::result::Result<ChatProgress, R
     let n = field_unit.len();
     if n != 0 && !(1..=1048576).contains(&n) { return r.refuse("bad_value"); }
     if field_unit.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    let n = field_waiting.len();
+    if n != 0 && !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    if field_waiting.chars().any(char::is_control) { return r.refuse("bad_value"); }
     Ok(ChatProgress {
         phase: field_phase,
         done: field_done,
         total: field_total,
         unit: field_unit,
+        waiting: field_waiting,
     })
 }
 
@@ -17806,6 +18218,208 @@ fn decode_gateway_change(r: &mut Reader) -> ::std::result::Result<GatewayChange,
     })
 }
 
+fn decode_ollama_state(r: &mut Reader) -> ::std::result::Result<OllamaState, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_outcome: ::std::option::Option<::std::string::String> = None;
+    let mut field_revision: ::std::string::String = ::std::default::Default::default();
+    let mut field_standard_port: bool = ::std::default::Default::default();
+    let mut field_port_free: bool = ::std::default::Default::default();
+    let mut field_listening: bool = ::std::default::Default::default();
+    let mut field_extension_origins: ::std::vec::Vec<::std::string::String> = ::std::default::Default::default();
+    let mut field_why: ::std::string::String = ::std::default::Default::default();
+    let mut unknown_keys: ::std::collections::BTreeMap<::std::string::String, bool> = ::std::collections::BTreeMap::new();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "outcome" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_outcome = Some(r.string()?);
+                }
+                "revision" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_revision = r.string()?;
+                }
+                "standard_port" => {
+                    if seen & 4 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 4;
+                    field_standard_port = r.boolean()?;
+                }
+                "port_free" => {
+                    if seen & 8 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 8;
+                    field_port_free = r.boolean()?;
+                }
+                "listening" => {
+                    if seen & 16 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 16;
+                    field_listening = r.boolean()?;
+                }
+                "extension_origins" => {
+                    if seen & 32 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 32;
+                    field_extension_origins = r.str_list()?;
+                }
+                "why" => {
+                    if seen & 64 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 64;
+                    field_why = r.string()?;
+                }
+                _ => {
+                    if unknown_keys.insert(key, true).is_some() { return r.refuse("duplicate_key"); }
+                    r.skip_value()?;
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 127 != 127 {
+        return r.refuse("missing_field");
+    }
+    let n = field_revision.len();
+    if n > 128 { return r.refuse("bad_value"); }
+    let n = field_extension_origins.len();
+    if n > 16 { return r.refuse("bad_value"); }
+    for oa_element in field_extension_origins.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    let n = field_why.len();
+    if n > 1024 { return r.refuse("bad_value"); }
+    let Some(field_outcome) = field_outcome.as_deref().and_then(ListOutcome::from_wire) else {
+        return r.refuse("bad_enum");
+    };
+    Ok(OllamaState {
+        outcome: field_outcome,
+        revision: field_revision,
+        standard_port: field_standard_port,
+        port_free: field_port_free,
+        listening: field_listening,
+        extension_origins: field_extension_origins,
+        why: field_why,
+    })
+}
+
+fn decode_ollama_change(r: &mut Reader) -> ::std::result::Result<OllamaChange, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_outcome: ::std::option::Option<::std::string::String> = None;
+    let mut field_revision: ::std::string::String = ::std::default::Default::default();
+    let mut field_reason: ::std::string::String = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "outcome" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_outcome = Some(r.string()?);
+                }
+                "revision" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_revision = r.string()?;
+                }
+                "reason" => {
+                    if seen & 4 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 4;
+                    field_reason = r.string()?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 7 != 7 {
+        return r.refuse("missing_field");
+    }
+    let n = field_revision.len();
+    if n > 128 { return r.refuse("bad_value"); }
+    let n = field_reason.len();
+    if n > 1024 { return r.refuse("bad_value"); }
+    let Some(field_outcome) = field_outcome.as_deref().and_then(EditOutcome::from_wire) else {
+        return r.refuse("bad_enum");
+    };
+    Ok(OllamaChange {
+        outcome: field_outcome,
+        revision: field_revision,
+        reason: field_reason,
+    })
+}
+
 fn decode_program_budget(r: &mut Reader) -> ::std::result::Result<ProgramBudget, Refusal> {
     if r.at() != b'{' {
         return r.refuse("wrong_type");
@@ -18252,6 +18866,75 @@ fn decode_program_budget_change(r: &mut Reader) -> ::std::result::Result<Program
         credential: field_credential,
         program: field_program,
         budget: field_budget,
+    })
+}
+
+fn decode_operator_observation(r: &mut Reader) -> ::std::result::Result<OperatorObservation, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_outcome: ::std::option::Option<::std::string::String> = None;
+    let mut field_next: ::std::string::String = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "outcome" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_outcome = Some(r.string()?);
+                }
+                "next" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_next = r.string()?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 3 != 3 {
+        return r.refuse("missing_field");
+    }
+    let n = field_next.len();
+    if n > 256 { return r.refuse("bad_value"); }
+    if field_next.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    let Some(field_outcome) = field_outcome.as_deref().and_then(OperatorObservationOutcome::from_wire) else {
+        return r.refuse("bad_enum");
+    };
+    Ok(OperatorObservation {
+        outcome: field_outcome,
+        next: field_next,
     })
 }
 
@@ -19412,6 +20095,75 @@ fn decode_oa_transcription_start_arguments(r: &mut Reader) -> ::std::result::Res
     })
 }
 
+fn decode_oa_transcription_start_by_policy_arguments(r: &mut Reader) -> ::std::result::Result<OATranscriptionStartByPolicyArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_selection_policy: ::std::string::String = ::std::default::Default::default();
+    let mut field_request: ::std::option::Option<TranscriptionRequest> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "selection_policy" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_selection_policy = r.string()?;
+                }
+                "request" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_request = Some(decode_transcription_request(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 3 != 3 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_request) = field_request else {
+        return r.refuse("missing_field");
+    };
+    let n = field_selection_policy.len();
+    if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
+    if field_selection_policy.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    Ok(OATranscriptionStartByPolicyArguments {
+        selection_policy: field_selection_policy,
+        request: field_request,
+    })
+}
+
 fn decode_oa_transcription_observe_arguments(r: &mut Reader) -> ::std::result::Result<OATranscriptionObserveArguments, Refusal> {
     if r.at() != b'{' {
         return r.refuse("wrong_type");
@@ -19609,6 +20361,75 @@ fn decode_oa_speech_start_arguments(r: &mut Reader) -> ::std::result::Result<OAS
         return r.refuse("missing_field");
     };
     Ok(OASpeechStartArguments {
+        request: field_request,
+    })
+}
+
+fn decode_oa_speech_start_by_policy_arguments(r: &mut Reader) -> ::std::result::Result<OASpeechStartByPolicyArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_selection_policy: ::std::string::String = ::std::default::Default::default();
+    let mut field_request: ::std::option::Option<SpeechRequest> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "selection_policy" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_selection_policy = r.string()?;
+                }
+                "request" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_request = Some(decode_speech_request(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 3 != 3 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_request) = field_request else {
+        return r.refuse("missing_field");
+    };
+    let n = field_selection_policy.len();
+    if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
+    if field_selection_policy.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    Ok(OASpeechStartByPolicyArguments {
+        selection_policy: field_selection_policy,
         request: field_request,
     })
 }
@@ -21235,6 +22056,179 @@ fn decode_oa_operator_set_gateway_arguments(r: &mut Reader) -> ::std::result::Re
     })
 }
 
+fn decode_oa_operator_ollama_arguments(r: &mut Reader) -> ::std::result::Result<OAOperatorOllamaArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    r.skip_ws();
+    if r.at() != b'}' {
+        if r.at() != b'"' {
+            return r.refuse("malformed");
+        }
+        r.string()?;
+        r.skip_ws();
+        if r.at() != b':' {
+            return r.refuse("malformed");
+        }
+        return r.refuse("unknown_field");
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    Ok(OAOperatorOllamaArguments {})
+}
+
+fn decode_oa_operator_observe_operator_arguments(r: &mut Reader) -> ::std::result::Result<OAOperatorObserveOperatorArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_after: ::std::string::String = ::std::default::Default::default();
+    let mut field_wait_ms: i64 = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "after" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_after = r.string()?;
+                }
+                "wait_ms" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_wait_ms = r.integer(i64::MIN, i64::MAX)?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 3 != 3 {
+        return r.refuse("missing_field");
+    }
+    let n = field_after.len();
+    if n > 256 { return r.refuse("bad_value"); }
+    if field_after.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    if !(0..=30000).contains(&field_wait_ms) { return r.refuse("bad_value"); }
+    Ok(OAOperatorObserveOperatorArguments {
+        after: field_after,
+        wait_ms: field_wait_ms,
+    })
+}
+
+fn decode_oa_operator_set_ollama_arguments(r: &mut Reader) -> ::std::result::Result<OAOperatorSetOllamaArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_expected_revision: ::std::string::String = ::std::default::Default::default();
+    let mut field_standard_port: bool = ::std::default::Default::default();
+    let mut field_extension_origins: ::std::vec::Vec<::std::string::String> = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "expected_revision" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_expected_revision = r.string()?;
+                }
+                "standard_port" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_standard_port = r.boolean()?;
+                }
+                "extension_origins" => {
+                    if seen & 4 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 4;
+                    field_extension_origins = r.str_list()?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 7 != 7 {
+        return r.refuse("missing_field");
+    }
+    let n = field_expected_revision.len();
+    if n > 128 { return r.refuse("bad_value"); }
+    let n = field_extension_origins.len();
+    if n > 16 { return r.refuse("bad_value"); }
+    for oa_element in field_extension_origins.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    Ok(OAOperatorSetOllamaArguments {
+        expected_revision: field_expected_revision,
+        standard_port: field_standard_port,
+        extension_origins: field_extension_origins,
+    })
+}
+
 fn decode_oa_operator_program_budgets_arguments(r: &mut Reader) -> ::std::result::Result<OAOperatorProgramBudgetsArguments, Refusal> {
     if r.at() != b'{' {
         return r.refuse("wrong_type");
@@ -21806,6 +22800,7 @@ fn decode_oa_service_frame(r: &mut Reader) -> ::std::result::Result<OAServiceFra
     let mut field_service: ::std::string::String = ::std::default::Default::default();
     let mut field_method: ::std::string::String = ::std::default::Default::default();
     let mut field_arguments: Raw = ::std::default::Default::default();
+    let mut field_timeout_ms: ::std::option::Option<i64> = None;
     let mut seen: u32 = 0;
     r.skip_ws();
     if r.at() != b'}' {
@@ -21850,6 +22845,13 @@ fn decode_oa_service_frame(r: &mut Reader) -> ::std::result::Result<OAServiceFra
                     seen |= 8;
                     field_arguments = r.raw_value()?;
                 }
+                "timeout_ms" => {
+                    if seen & 16 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 16;
+                    field_timeout_ms = Some(r.integer(i64::MIN, i64::MAX)?);
+                }
                 _ => {
                     return r.refuse("unknown_field");
                 }
@@ -21874,6 +22876,7 @@ fn decode_oa_service_frame(r: &mut Reader) -> ::std::result::Result<OAServiceFra
         service: field_service,
         method: field_method,
         arguments: field_arguments,
+        timeout_ms: field_timeout_ms,
     })
 }
 
@@ -22828,6 +23831,63 @@ fn decode_oa_transcription_start_result(r: &mut Reader) -> ::std::result::Result
     })
 }
 
+fn decode_oa_transcription_start_by_policy_result(r: &mut Reader) -> ::std::result::Result<OATranscriptionStartByPolicyResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: ::std::option::Option<Admission> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = Some(decode_admission(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_value) = field_value else {
+        return r.refuse("missing_field");
+    };
+    Ok(OATranscriptionStartByPolicyResult {
+        value: field_value,
+    })
+}
+
 fn decode_oa_transcription_observe_result(r: &mut Reader) -> ::std::result::Result<OATranscriptionObserveResult, Refusal> {
     if r.at() != b'{' {
         return r.refuse("wrong_type");
@@ -22995,6 +24055,63 @@ fn decode_oa_speech_start_result(r: &mut Reader) -> ::std::result::Result<OASpee
         return r.refuse("missing_field");
     };
     Ok(OASpeechStartResult {
+        value: field_value,
+    })
+}
+
+fn decode_oa_speech_start_by_policy_result(r: &mut Reader) -> ::std::result::Result<OASpeechStartByPolicyResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: ::std::option::Option<Admission> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = Some(decode_admission(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_value) = field_value else {
+        return r.refuse("missing_field");
+    };
+    Ok(OASpeechStartByPolicyResult {
         value: field_value,
     })
 }
@@ -24534,6 +25651,177 @@ fn decode_oa_operator_set_gateway_result(r: &mut Reader) -> ::std::result::Resul
         return r.refuse("missing_field");
     };
     Ok(OAOperatorSetGatewayResult {
+        value: field_value,
+    })
+}
+
+fn decode_oa_operator_ollama_result(r: &mut Reader) -> ::std::result::Result<OAOperatorOllamaResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: ::std::option::Option<OllamaState> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = Some(decode_ollama_state(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_value) = field_value else {
+        return r.refuse("missing_field");
+    };
+    Ok(OAOperatorOllamaResult {
+        value: field_value,
+    })
+}
+
+fn decode_oa_operator_observe_operator_result(r: &mut Reader) -> ::std::result::Result<OAOperatorObserveOperatorResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: ::std::option::Option<OperatorObservation> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = Some(decode_operator_observation(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_value) = field_value else {
+        return r.refuse("missing_field");
+    };
+    Ok(OAOperatorObserveOperatorResult {
+        value: field_value,
+    })
+}
+
+fn decode_oa_operator_set_ollama_result(r: &mut Reader) -> ::std::result::Result<OAOperatorSetOllamaResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: ::std::option::Option<OllamaChange> = None;
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = Some(decode_ollama_change(r)?);
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let Some(field_value) = field_value else {
+        return r.refuse("missing_field");
+    };
+    Ok(OAOperatorSetOllamaResult {
         value: field_value,
     })
 }
@@ -26509,6 +27797,42 @@ impl JsonRecord for GatewayChange {
     }
 }
 
+impl JsonRecord for OllamaState {
+    fn to_json(&self) -> ::std::vec::Vec<u8> {
+        let mut out = ::std::vec::Vec::new();
+        enc_ollama_state(&mut out, self, 0);
+        out
+    }
+    fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        r.skip_ws();
+        let v = decode_ollama_state(&mut r)?;
+        r.skip_ws();
+        if r.pos < r.buf.len() {
+            return r.refuse("trailing_bytes");
+        }
+        Ok(v)
+    }
+}
+
+impl JsonRecord for OllamaChange {
+    fn to_json(&self) -> ::std::vec::Vec<u8> {
+        let mut out = ::std::vec::Vec::new();
+        enc_ollama_change(&mut out, self, 0);
+        out
+    }
+    fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        r.skip_ws();
+        let v = decode_ollama_change(&mut r)?;
+        r.skip_ws();
+        if r.pos < r.buf.len() {
+            return r.refuse("trailing_bytes");
+        }
+        Ok(v)
+    }
+}
+
 impl JsonRecord for ProgramBudget {
     fn to_json(&self) -> ::std::vec::Vec<u8> {
         let mut out = ::std::vec::Vec::new();
@@ -26591,6 +27915,24 @@ impl JsonRecord for ProgramBudgetChange {
         let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
         r.skip_ws();
         let v = decode_program_budget_change(&mut r)?;
+        r.skip_ws();
+        if r.pos < r.buf.len() {
+            return r.refuse("trailing_bytes");
+        }
+        Ok(v)
+    }
+}
+
+impl JsonRecord for OperatorObservation {
+    fn to_json(&self) -> ::std::vec::Vec<u8> {
+        let mut out = ::std::vec::Vec::new();
+        enc_operator_observation(&mut out, self, 0);
+        out
+    }
+    fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        r.skip_ws();
+        let v = decode_operator_observation(&mut r)?;
         r.skip_ws();
         if r.pos < r.buf.len() {
             return r.refuse("trailing_bytes");
@@ -27055,6 +28397,15 @@ fn service_check_oa_transcription_start_arguments(v: &OATranscriptionStartArgume
     Ok(())
 }
 
+fn service_check_oa_transcription_start_by_policy_arguments(v: &OATranscriptionStartByPolicyArguments) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let n = v.selection_policy.len();
+    if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
+    if v.selection_policy.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    service_check_transcription_request(&v.request)?;
+    Ok(())
+}
+
 fn service_check_oa_transcription_observe_arguments(_v: &OATranscriptionObserveArguments) -> ::std::result::Result<(), Refusal> {
     Ok(())
 }
@@ -27064,6 +28415,15 @@ fn service_check_oa_transcription_cancel_arguments(_v: &OATranscriptionCancelArg
 }
 
 fn service_check_oa_speech_start_arguments(v: &OASpeechStartArguments) -> ::std::result::Result<(), Refusal> {
+    service_check_speech_request(&v.request)?;
+    Ok(())
+}
+
+fn service_check_oa_speech_start_by_policy_arguments(v: &OASpeechStartByPolicyArguments) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let n = v.selection_policy.len();
+    if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
+    if v.selection_policy.chars().any(char::is_control) { return r.refuse("bad_value"); }
     service_check_speech_request(&v.request)?;
     Ok(())
 }
@@ -27185,6 +28545,32 @@ fn service_check_oa_operator_set_gateway_arguments(_v: &OAOperatorSetGatewayArgu
     Ok(())
 }
 
+fn service_check_oa_operator_ollama_arguments(_v: &OAOperatorOllamaArguments) -> ::std::result::Result<(), Refusal> {
+    Ok(())
+}
+
+fn service_check_oa_operator_observe_operator_arguments(v: &OAOperatorObserveOperatorArguments) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let n = v.after.len();
+    if n > 256 { return r.refuse("bad_value"); }
+    if v.after.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    if !(0..=30000).contains(&v.wait_ms) { return r.refuse("bad_value"); }
+    Ok(())
+}
+
+fn service_check_oa_operator_set_ollama_arguments(v: &OAOperatorSetOllamaArguments) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let n = v.expected_revision.len();
+    if n > 128 { return r.refuse("bad_value"); }
+    let n = v.extension_origins.len();
+    if n > 16 { return r.refuse("bad_value"); }
+    for oa_element in v.extension_origins.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    Ok(())
+}
+
 fn service_check_oa_operator_program_budgets_arguments(v: &OAOperatorProgramBudgetsArguments) -> ::std::result::Result<(), Refusal> {
     let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
     let n = v.credential.len();
@@ -27282,6 +28668,19 @@ fn service_encode<T>(value: &T, check: fn(&T) -> ::std::result::Result<(), Refus
     Ok(data)
 }
 
+fn service_exchange_timed<T: FrameTransport>(transport: &T, mut request: OAServiceFrame) -> ::std::result::Result<::std::vec::Vec<u8>, CallError<T::Error>> {
+    let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
+    request.timeout_ms = Some(0);
+    let timed = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
+    // The closed, depth-zero envelope writes timeout_ms last. Anchor the
+    // split after the arguments, which can contain opaque JSON.
+    let prefix = timed.strip_suffix(b"\"timeout_ms\": 0\n}").ok_or_else(|| {
+        CallError::Refusal(Refusal { word: "malformed", offset: timed.len() })
+    })?;
+    let value = prefix.len() + b"\"timeout_ms\": ".len();
+    transport.exchange_frame_timed(&frame, &timed[..value], &timed[value + 1..]).map_err(CallError::Transport)
+}
+
 /// [Chat](https://openabstractions.github.io/reference.html#concept-inference.chat-service).
 /// Model calls performed by the receiving runtime for the bound caller.
 /// Operations are visible only to the account and program that started them.
@@ -27334,9 +28733,8 @@ impl<T: FrameTransport> Chat for ChatClient<T> {
     fn start(&self, request: Request) -> ::std::result::Result<Admission, Self::Error> {
         let args = OAChatStartArguments { request };
         let arguments = service_encode(&args, service_check_oa_chat_start_arguments, enc_oa_chat_start_arguments, decode_oa_chat_start_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@1".into(), method: "Start".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@1".into(), method: "Start".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27358,9 +28756,8 @@ impl<T: FrameTransport> Chat for ChatClient<T> {
     fn observe(&self, operation: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<DeltaPage, Self::Error> {
         let args = OAChatObserveArguments { operation, cursor, max_deltas, max_bytes, wait_ms };
         let arguments = service_encode(&args, service_check_oa_chat_observe_arguments, enc_oa_chat_observe_arguments, decode_oa_chat_observe_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@1".into(), method: "Observe".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@1".into(), method: "Observe".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27382,9 +28779,8 @@ impl<T: FrameTransport> Chat for ChatClient<T> {
     fn cancel(&self, operation: ::std::string::String) -> ::std::result::Result<Cancellation, Self::Error> {
         let args = OAChatCancelArguments { operation };
         let arguments = service_encode(&args, service_check_oa_chat_cancel_arguments, enc_oa_chat_cancel_arguments, decode_oa_chat_cancel_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@1".into(), method: "Cancel".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@1".into(), method: "Cancel".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27450,9 +28846,8 @@ impl<T: FrameTransport> ChatV2 for ChatV2Client<T> {
     fn start_with_guarantees(&self, request: RequestV2, guarantees: ::std::vec::Vec<::std::string::String>) -> ::std::result::Result<AdmissionV2, Self::Error> {
         let args = OAChatV2StartWithGuaranteesArguments { request, guarantees };
         let arguments = service_encode(&args, service_check_oa_chat_v2_start_with_guarantees_arguments, enc_oa_chat_v2_start_with_guarantees_arguments, decode_oa_chat_v2_start_with_guarantees_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@2".into(), method: "StartWithGuarantees".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@2".into(), method: "StartWithGuarantees".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27474,9 +28869,8 @@ impl<T: FrameTransport> ChatV2 for ChatV2Client<T> {
     fn start(&self, request: RequestV2) -> ::std::result::Result<AdmissionV2, Self::Error> {
         let args = OAChatV2StartArguments { request };
         let arguments = service_encode(&args, service_check_oa_chat_v2_start_arguments, enc_oa_chat_v2_start_arguments, decode_oa_chat_v2_start_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@2".into(), method: "Start".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@2".into(), method: "Start".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27498,9 +28892,8 @@ impl<T: FrameTransport> ChatV2 for ChatV2Client<T> {
     fn observe(&self, operation: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<DeltaPage, Self::Error> {
         let args = OAChatV2ObserveArguments { operation, cursor, max_deltas, max_bytes, wait_ms };
         let arguments = service_encode(&args, service_check_oa_chat_v2_observe_arguments, enc_oa_chat_v2_observe_arguments, decode_oa_chat_v2_observe_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@2".into(), method: "Observe".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@2".into(), method: "Observe".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27522,9 +28915,8 @@ impl<T: FrameTransport> ChatV2 for ChatV2Client<T> {
     fn cancel(&self, operation: ::std::string::String) -> ::std::result::Result<Cancellation, Self::Error> {
         let args = OAChatV2CancelArguments { operation };
         let arguments = service_encode(&args, service_check_oa_chat_v2_cancel_arguments, enc_oa_chat_v2_cancel_arguments, decode_oa_chat_v2_cancel_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@2".into(), method: "Cancel".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@2".into(), method: "Cancel".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27566,7 +28958,11 @@ pub trait ChatV3 {
     /// resubmitted automatically. An explicit attempt is eligible only after
     /// its predecessor failed terminally. The relay derives a T3 key from local
     /// subject, caller key and caller epoch, retains the remote epoch and never
-    /// resubmits on remote unknown.
+    /// resubmits on remote unknown. `accepted` names an operation and grants
+    /// nothing. A valid request whose provider is activating, or whose Rights
+    /// decision is unavailable, is accepted. The request waits inside the
+    /// operation (`activating`, `authorizing`), and nothing runs before the
+    /// final decision.
     fn start(&self, request: RequestV3) -> ::std::result::Result<ChatAdmission, Self::Error>;
     /// Observe the attested caller's accepted chat@3 request without selection
     /// or resubmission. A wait deadline or disconnect ends only this wait.
@@ -27600,9 +28996,8 @@ impl<T: FrameTransport> ChatV3 for ChatV3Client<T> {
     fn get_history_window(&self) -> ::std::result::Result<ChatHistoryRead, Self::Error> {
         let args = OAChatV3GetHistoryWindowArguments {};
         let arguments = service_encode(&args, service_check_oa_chat_v3_get_history_window_arguments, enc_oa_chat_v3_get_history_window_arguments, decode_oa_chat_v3_get_history_window_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@3".into(), method: "GetHistoryWindow".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@3".into(), method: "GetHistoryWindow".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27625,9 +29020,8 @@ impl<T: FrameTransport> ChatV3 for ChatV3Client<T> {
     fn start(&self, request: RequestV3) -> ::std::result::Result<ChatAdmission, Self::Error> {
         let args = OAChatV3StartArguments { request };
         let arguments = service_encode(&args, service_check_oa_chat_v3_start_arguments, enc_oa_chat_v3_start_arguments, decode_oa_chat_v3_start_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@3".into(), method: "Start".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@3".into(), method: "Start".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27649,9 +29043,8 @@ impl<T: FrameTransport> ChatV3 for ChatV3Client<T> {
     fn observe(&self, request: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<ChatPage, Self::Error> {
         let args = OAChatV3ObserveArguments { request, cursor, max_deltas, max_bytes, wait_ms };
         let arguments = service_encode(&args, service_check_oa_chat_v3_observe_arguments, enc_oa_chat_v3_observe_arguments, decode_oa_chat_v3_observe_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@3".into(), method: "Observe".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@3".into(), method: "Observe".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27673,9 +29066,8 @@ impl<T: FrameTransport> ChatV3 for ChatV3Client<T> {
     fn cancel(&self, request: ::std::string::String) -> ::std::result::Result<ChatCancellation, Self::Error> {
         let args = OAChatV3CancelArguments { request };
         let arguments = service_encode(&args, service_check_oa_chat_v3_cancel_arguments, enc_oa_chat_v3_cancel_arguments, decode_oa_chat_v3_cancel_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@3".into(), method: "Cancel".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/chat@3".into(), method: "Cancel".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27739,9 +29131,8 @@ impl<T: FrameTransport> Preloader for PreloaderClient<T> {
     fn preload(&self, request: Request) -> ::std::result::Result<PreloadReply, Self::Error> {
         let args = OAPreloaderPreloadArguments { request };
         let arguments = service_encode(&args, service_check_oa_preloader_preload_arguments, enc_oa_preloader_preload_arguments, decode_oa_preloader_preload_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/preload@1".into(), method: "Preload".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/preload@1".into(), method: "Preload".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27799,9 +29190,8 @@ impl<T: FrameTransport> Embedder for EmbedderClient<T> {
     fn embed(&self, request: EmbedRequest) -> ::std::result::Result<Embeddings, Self::Error> {
         let args = OAEmbedderEmbedArguments { request };
         let arguments = service_encode(&args, service_check_oa_embedder_embed_arguments, enc_oa_embedder_embed_arguments, decode_oa_embedder_embed_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/embed@1".into(), method: "Embed".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/embed@1".into(), method: "Embed".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27832,6 +29222,15 @@ pub trait Transcription {
     /// resolution and verification, ceiling, capacity, then the profile-scoped
     /// hosted credential. Nothing leaves the service before all checks pass.
     fn start(&self, request: TranscriptionRequest) -> ::std::result::Result<Admission, Self::Error>;
+    /// Admit one prerecorded transcription on the model the caller's stored
+    /// selection policy chooses. selection_policy names a Chooser of modality
+    /// transcription in the caller's kept declaration; any other name refuses
+    /// invalid with reason selection:undeclared. request.model is empty, and a
+    /// nonempty one refuses invalid with reason model. The policy resolves as
+    /// chat@2's Target selection_policy does, then admission follows Start's
+    /// order. The reply's host and model name what served. An earlier
+    /// transcription@1 service answers unknown_method.
+    fn start_by_policy(&self, selection_policy: ::std::string::String, request: TranscriptionRequest) -> ::std::result::Result<Admission, Self::Error>;
     /// Read retained segment and terminal deltas with the shared operation
     /// cursor, page, reconnect, wait and idle semantics.
     fn observe(&self, operation: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<DeltaPage, Self::Error>;
@@ -27859,9 +29258,8 @@ impl<T: FrameTransport> Transcription for TranscriptionClient<T> {
     fn start(&self, request: TranscriptionRequest) -> ::std::result::Result<Admission, Self::Error> {
         let args = OATranscriptionStartArguments { request };
         let arguments = service_encode(&args, service_check_oa_transcription_start_arguments, enc_oa_transcription_start_arguments, decode_oa_transcription_start_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/transcription@1".into(), method: "Start".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/transcription@1".into(), method: "Start".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27880,12 +29278,34 @@ impl<T: FrameTransport> Transcription for TranscriptionClient<T> {
         Ok(result.value)
     }
 
+    fn start_by_policy(&self, selection_policy: ::std::string::String, request: TranscriptionRequest) -> ::std::result::Result<Admission, Self::Error> {
+        let args = OATranscriptionStartByPolicyArguments { selection_policy, request };
+        let arguments = service_encode(&args, service_check_oa_transcription_start_by_policy_arguments, enc_oa_transcription_start_by_policy_arguments, decode_oa_transcription_start_by_policy_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/transcription@1".into(), method: "StartByPolicy".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.inference/transcription@1" || reply.method != "StartByPolicy" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_transcription_start_by_policy_result).map_err(CallError::Refusal)?;
+        Ok(result.value)
+    }
+
     fn observe(&self, operation: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<DeltaPage, Self::Error> {
         let args = OATranscriptionObserveArguments { operation, cursor, max_deltas, max_bytes, wait_ms };
         let arguments = service_encode(&args, service_check_oa_transcription_observe_arguments, enc_oa_transcription_observe_arguments, decode_oa_transcription_observe_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/transcription@1".into(), method: "Observe".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/transcription@1".into(), method: "Observe".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27907,9 +29327,8 @@ impl<T: FrameTransport> Transcription for TranscriptionClient<T> {
     fn cancel(&self, operation: ::std::string::String) -> ::std::result::Result<Cancellation, Self::Error> {
         let args = OATranscriptionCancelArguments { operation };
         let arguments = service_encode(&args, service_check_oa_transcription_cancel_arguments, enc_oa_transcription_cancel_arguments, decode_oa_transcription_cancel_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/transcription@1".into(), method: "Cancel".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/transcription@1".into(), method: "Cancel".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27940,6 +29359,17 @@ pub trait Speech {
     /// profile-scoped hosted credential. Nothing leaves the service before
     /// every check passes.
     fn start(&self, request: SpeechRequest) -> ::std::result::Result<Admission, Self::Error>;
+    /// Admit text-to-speech on the model the caller's stored selection policy
+    /// chooses. selection_policy names a Chooser of modality speech in the
+    /// caller's kept declaration; any other name refuses invalid with reason
+    /// selection:undeclared. request.model is empty, and a nonempty one refuses
+    /// invalid with reason model. The policy resolves as chat@2's Target
+    /// selection_policy does, then admission follows Start's order. An empty
+    /// voice takes the chosen alias's first listed voice, or the host's default
+    /// when the alias lists none. A voice missing from the alias's listed
+    /// voices refuses invalid with reason voice. The reply's host and model
+    /// name what served. An earlier speech@1 service answers unknown_method.
+    fn start_by_policy(&self, selection_policy: ::std::string::String, request: SpeechRequest) -> ::std::result::Result<Admission, Self::Error>;
     /// Read retained audio and terminal deltas with the shared operation
     /// cursor, page, reconnect, wait and idle semantics.
     fn observe(&self, operation: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<DeltaPage, Self::Error>;
@@ -27967,9 +29397,8 @@ impl<T: FrameTransport> Speech for SpeechClient<T> {
     fn start(&self, request: SpeechRequest) -> ::std::result::Result<Admission, Self::Error> {
         let args = OASpeechStartArguments { request };
         let arguments = service_encode(&args, service_check_oa_speech_start_arguments, enc_oa_speech_start_arguments, decode_oa_speech_start_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/speech@1".into(), method: "Start".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/speech@1".into(), method: "Start".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -27988,12 +29417,34 @@ impl<T: FrameTransport> Speech for SpeechClient<T> {
         Ok(result.value)
     }
 
+    fn start_by_policy(&self, selection_policy: ::std::string::String, request: SpeechRequest) -> ::std::result::Result<Admission, Self::Error> {
+        let args = OASpeechStartByPolicyArguments { selection_policy, request };
+        let arguments = service_encode(&args, service_check_oa_speech_start_by_policy_arguments, enc_oa_speech_start_by_policy_arguments, decode_oa_speech_start_by_policy_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/speech@1".into(), method: "StartByPolicy".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.inference/speech@1" || reply.method != "StartByPolicy" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_speech_start_by_policy_result).map_err(CallError::Refusal)?;
+        Ok(result.value)
+    }
+
     fn observe(&self, operation: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<DeltaPage, Self::Error> {
         let args = OASpeechObserveArguments { operation, cursor, max_deltas, max_bytes, wait_ms };
         let arguments = service_encode(&args, service_check_oa_speech_observe_arguments, enc_oa_speech_observe_arguments, decode_oa_speech_observe_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/speech@1".into(), method: "Observe".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/speech@1".into(), method: "Observe".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28015,9 +29466,8 @@ impl<T: FrameTransport> Speech for SpeechClient<T> {
     fn cancel(&self, operation: ::std::string::String) -> ::std::result::Result<Cancellation, Self::Error> {
         let args = OASpeechCancelArguments { operation };
         let arguments = service_encode(&args, service_check_oa_speech_cancel_arguments, enc_oa_speech_cancel_arguments, decode_oa_speech_cancel_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/speech@1".into(), method: "Cancel".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/speech@1".into(), method: "Cancel".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28082,9 +29532,8 @@ impl<T: FrameTransport> Live for LiveClient<T> {
     fn start(&self, request: LiveRequest) -> ::std::result::Result<Admission, Self::Error> {
         let args = OALiveStartArguments { request };
         let arguments = service_encode(&args, service_check_oa_live_start_arguments, enc_oa_live_start_arguments, decode_oa_live_start_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/live@1".into(), method: "Start".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/live@1".into(), method: "Start".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28106,9 +29555,8 @@ impl<T: FrameTransport> Live for LiveClient<T> {
     fn append(&self, operation: ::std::string::String, sequence: i64, audio: ::std::vec::Vec<u8>) -> ::std::result::Result<LiveInputResult, Self::Error> {
         let args = OALiveAppendArguments { operation, sequence, audio };
         let arguments = service_encode(&args, service_check_oa_live_append_arguments, enc_oa_live_append_arguments, decode_oa_live_append_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/live@1".into(), method: "Append".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/live@1".into(), method: "Append".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28130,9 +29578,8 @@ impl<T: FrameTransport> Live for LiveClient<T> {
     fn observe(&self, operation: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<DeltaPage, Self::Error> {
         let args = OALiveObserveArguments { operation, cursor, max_deltas, max_bytes, wait_ms };
         let arguments = service_encode(&args, service_check_oa_live_observe_arguments, enc_oa_live_observe_arguments, decode_oa_live_observe_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/live@1".into(), method: "Observe".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/live@1".into(), method: "Observe".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28154,9 +29601,8 @@ impl<T: FrameTransport> Live for LiveClient<T> {
     fn commit(&self, operation: ::std::string::String) -> ::std::result::Result<LiveInputResult, Self::Error> {
         let args = OALiveCommitArguments { operation };
         let arguments = service_encode(&args, service_check_oa_live_commit_arguments, enc_oa_live_commit_arguments, decode_oa_live_commit_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/live@1".into(), method: "Commit".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/live@1".into(), method: "Commit".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28178,9 +29624,8 @@ impl<T: FrameTransport> Live for LiveClient<T> {
     fn cancel(&self, operation: ::std::string::String) -> ::std::result::Result<Cancellation, Self::Error> {
         let args = OALiveCancelArguments { operation };
         let arguments = service_encode(&args, service_check_oa_live_cancel_arguments, enc_oa_live_cancel_arguments, decode_oa_live_cancel_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/live@1".into(), method: "Cancel".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/live@1".into(), method: "Cancel".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28237,9 +29682,8 @@ impl<T: FrameTransport> Image for ImageClient<T> {
     fn start(&self, request: ImageRequest) -> ::std::result::Result<Admission, Self::Error> {
         let args = OAImageStartArguments { request };
         let arguments = service_encode(&args, service_check_oa_image_start_arguments, enc_oa_image_start_arguments, decode_oa_image_start_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@1".into(), method: "Start".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@1".into(), method: "Start".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28261,9 +29705,8 @@ impl<T: FrameTransport> Image for ImageClient<T> {
     fn observe(&self, operation: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<DeltaPage, Self::Error> {
         let args = OAImageObserveArguments { operation, cursor, max_deltas, max_bytes, wait_ms };
         let arguments = service_encode(&args, service_check_oa_image_observe_arguments, enc_oa_image_observe_arguments, decode_oa_image_observe_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@1".into(), method: "Observe".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@1".into(), method: "Observe".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28285,9 +29728,8 @@ impl<T: FrameTransport> Image for ImageClient<T> {
     fn cancel(&self, operation: ::std::string::String) -> ::std::result::Result<Cancellation, Self::Error> {
         let args = OAImageCancelArguments { operation };
         let arguments = service_encode(&args, service_check_oa_image_cancel_arguments, enc_oa_image_cancel_arguments, decode_oa_image_cancel_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@1".into(), method: "Cancel".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@1".into(), method: "Cancel".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28347,9 +29789,8 @@ impl<T: FrameTransport> ImageV2 for ImageV2Client<T> {
     fn start_with_guarantees(&self, request: ImageRequestV2, guarantees: ::std::vec::Vec<::std::string::String>) -> ::std::result::Result<AdmissionV2, Self::Error> {
         let args = OAImageV2StartWithGuaranteesArguments { request, guarantees };
         let arguments = service_encode(&args, service_check_oa_image_v2_start_with_guarantees_arguments, enc_oa_image_v2_start_with_guarantees_arguments, decode_oa_image_v2_start_with_guarantees_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@2".into(), method: "StartWithGuarantees".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@2".into(), method: "StartWithGuarantees".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28371,9 +29812,8 @@ impl<T: FrameTransport> ImageV2 for ImageV2Client<T> {
     fn start(&self, request: ImageRequestV2) -> ::std::result::Result<AdmissionV2, Self::Error> {
         let args = OAImageV2StartArguments { request };
         let arguments = service_encode(&args, service_check_oa_image_v2_start_arguments, enc_oa_image_v2_start_arguments, decode_oa_image_v2_start_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@2".into(), method: "Start".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@2".into(), method: "Start".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28395,9 +29835,8 @@ impl<T: FrameTransport> ImageV2 for ImageV2Client<T> {
     fn observe(&self, operation: ::std::string::String, cursor: i64, max_deltas: i64, max_bytes: i64, wait_ms: i64) -> ::std::result::Result<DeltaPage, Self::Error> {
         let args = OAImageV2ObserveArguments { operation, cursor, max_deltas, max_bytes, wait_ms };
         let arguments = service_encode(&args, service_check_oa_image_v2_observe_arguments, enc_oa_image_v2_observe_arguments, decode_oa_image_v2_observe_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@2".into(), method: "Observe".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@2".into(), method: "Observe".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28419,9 +29858,8 @@ impl<T: FrameTransport> ImageV2 for ImageV2Client<T> {
     fn cancel(&self, operation: ::std::string::String) -> ::std::result::Result<Cancellation, Self::Error> {
         let args = OAImageV2CancelArguments { operation };
         let arguments = service_encode(&args, service_check_oa_image_v2_cancel_arguments, enc_oa_image_v2_cancel_arguments, decode_oa_image_v2_cancel_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@2".into(), method: "Cancel".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/image@2".into(), method: "Cancel".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28486,9 +29924,8 @@ impl<T: FrameTransport> Video for VideoClient<T> {
     fn start(&self, request: VideoRequest) -> ::std::result::Result<VideoAdmission, Self::Error> {
         let args = OAVideoStartArguments { request };
         let arguments = service_encode(&args, service_check_oa_video_start_arguments, enc_oa_video_start_arguments, decode_oa_video_start_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/video@1".into(), method: "Start".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/video@1".into(), method: "Start".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28510,9 +29947,8 @@ impl<T: FrameTransport> Video for VideoClient<T> {
     fn observe(&self, operation: ::std::string::String) -> ::std::result::Result<VideoObservation, Self::Error> {
         let args = OAVideoObserveArguments { operation };
         let arguments = service_encode(&args, service_check_oa_video_observe_arguments, enc_oa_video_observe_arguments, decode_oa_video_observe_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/video@1".into(), method: "Observe".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/video@1".into(), method: "Observe".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28534,9 +29970,8 @@ impl<T: FrameTransport> Video for VideoClient<T> {
     fn cancel(&self, operation: ::std::string::String) -> ::std::result::Result<Cancellation, Self::Error> {
         let args = OAVideoCancelArguments { operation };
         let arguments = service_encode(&args, service_check_oa_video_cancel_arguments, enc_oa_video_cancel_arguments, decode_oa_video_cancel_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/video@1".into(), method: "Cancel".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/video@1".into(), method: "Cancel".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28609,6 +30044,25 @@ pub trait Operator {
     /// 127.0.0.1:8793 when none is recorded. The setting survives a restart.
     /// Gated by host.manage.
     fn set_gateway(&self, expected_revision: ::std::string::String, open: bool, address: ::std::string::String) -> ::std::result::Result<GatewayChange, Self::Error>;
+    /// Read the Ollama surface setting, whether port 11434 is free and whether
+    /// OA holds it now. Gated by abstraction.inference/host.manage on resource
+    /// account.
+    fn ollama(&self) -> ::std::result::Result<OllamaState, Self::Error>;
+    /// Wait up to wait_ms milliseconds for anything the Hosts, Keys, Requests,
+    /// Gateway or standard-port read would answer differently: a key change, a
+    /// gateway or standard-port setting, a host reading or a new request record
+    /// (INF-P6). Each read counts only when the caller holds that read's rule,
+    /// rechecked after every read and wake; a caller holding none of them is
+    /// forbidden. Runtime restart or a foreign caller cursor gives gap. An
+    /// earlier operator@1 answers unknown_method.
+    fn observe_operator(&self, after: ::std::string::String, wait_ms: i64) -> ::std::result::Result<OperatorObservation, Self::Error>;
+    /// Conditionally write the Ollama surface setting to the runtime state and
+    /// apply it to the running runtime: standard_port listens on
+    /// 127.0.0.1:11434 for Ollama's API, and off stops that listener and its
+    /// connections. extension_origins replaces the list of browser extension
+    /// origins the /api routes answer; a web origin is never accepted. The
+    /// setting survives a restart. Gated by host.manage.
+    fn set_ollama(&self, expected_revision: ::std::string::String, standard_port: bool, extension_origins: ::std::vec::Vec<::std::string::String>) -> ::std::result::Result<OllamaChange, Self::Error>;
     /// Read one credential's durable per-program budgets and observed usage in
     /// the existing ceiling owner. Gated by abstraction.inference/host.manage
     /// on resource account for the native bound operator.
@@ -28641,9 +30095,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn hosts(&self) -> ::std::result::Result<HostList, Self::Error> {
         let args = OAOperatorHostsArguments {};
         let arguments = service_encode(&args, service_check_oa_operator_hosts_arguments, enc_oa_operator_hosts_arguments, decode_oa_operator_hosts_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Hosts".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Hosts".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28665,9 +30118,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn add_host(&self, expected_revision: ::std::string::String, host: HostEntry) -> ::std::result::Result<HostChange, Self::Error> {
         let args = OAOperatorAddHostArguments { expected_revision, host };
         let arguments = service_encode(&args, service_check_oa_operator_add_host_arguments, enc_oa_operator_add_host_arguments, decode_oa_operator_add_host_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "AddHost".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "AddHost".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28689,9 +30141,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn remove_host(&self, expected_revision: ::std::string::String, name: ::std::string::String) -> ::std::result::Result<HostChange, Self::Error> {
         let args = OAOperatorRemoveHostArguments { expected_revision, name };
         let arguments = service_encode(&args, service_check_oa_operator_remove_host_arguments, enc_oa_operator_remove_host_arguments, decode_oa_operator_remove_host_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "RemoveHost".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "RemoveHost".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28713,9 +30164,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn keys(&self) -> ::std::result::Result<KeyList, Self::Error> {
         let args = OAOperatorKeysArguments {};
         let arguments = service_encode(&args, service_check_oa_operator_keys_arguments, enc_oa_operator_keys_arguments, decode_oa_operator_keys_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Keys".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Keys".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28737,9 +30187,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn issue_key(&self, program: ::std::string::String, credential: ::std::string::String) -> ::std::result::Result<KeyIssued, Self::Error> {
         let args = OAOperatorIssueKeyArguments { program, credential };
         let arguments = service_encode(&args, service_check_oa_operator_issue_key_arguments, enc_oa_operator_issue_key_arguments, decode_oa_operator_issue_key_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "IssueKey".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "IssueKey".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28761,9 +30210,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn revoke_key(&self, program: ::std::string::String) -> ::std::result::Result<KeyRevoked, Self::Error> {
         let args = OAOperatorRevokeKeyArguments { program };
         let arguments = service_encode(&args, service_check_oa_operator_revoke_key_arguments, enc_oa_operator_revoke_key_arguments, decode_oa_operator_revoke_key_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "RevokeKey".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "RevokeKey".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28785,9 +30233,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn audit(&self, cursor: i64, max_entries: i64) -> ::std::result::Result<AuditPage, Self::Error> {
         let args = OAOperatorAuditArguments { cursor, max_entries };
         let arguments = service_encode(&args, service_check_oa_operator_audit_arguments, enc_oa_operator_audit_arguments, decode_oa_operator_audit_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Audit".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Audit".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28809,9 +30256,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn requests(&self, cursor: i64, max_entries: i64) -> ::std::result::Result<RequestPage, Self::Error> {
         let args = OAOperatorRequestsArguments { cursor, max_entries };
         let arguments = service_encode(&args, service_check_oa_operator_requests_arguments, enc_oa_operator_requests_arguments, decode_oa_operator_requests_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Requests".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Requests".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28833,9 +30279,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn gateway(&self) -> ::std::result::Result<GatewayState, Self::Error> {
         let args = OAOperatorGatewayArguments {};
         let arguments = service_encode(&args, service_check_oa_operator_gateway_arguments, enc_oa_operator_gateway_arguments, decode_oa_operator_gateway_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Gateway".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Gateway".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28857,9 +30302,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn set_gateway(&self, expected_revision: ::std::string::String, open: bool, address: ::std::string::String) -> ::std::result::Result<GatewayChange, Self::Error> {
         let args = OAOperatorSetGatewayArguments { expected_revision, open, address };
         let arguments = service_encode(&args, service_check_oa_operator_set_gateway_arguments, enc_oa_operator_set_gateway_arguments, decode_oa_operator_set_gateway_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "SetGateway".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "SetGateway".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28878,12 +30322,80 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
         Ok(result.value)
     }
 
+    fn ollama(&self) -> ::std::result::Result<OllamaState, Self::Error> {
+        let args = OAOperatorOllamaArguments {};
+        let arguments = service_encode(&args, service_check_oa_operator_ollama_arguments, enc_oa_operator_ollama_arguments, decode_oa_operator_ollama_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "Ollama".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.inference/operator@1" || reply.method != "Ollama" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_operator_ollama_result).map_err(CallError::Refusal)?;
+        Ok(result.value)
+    }
+
+    fn observe_operator(&self, after: ::std::string::String, wait_ms: i64) -> ::std::result::Result<OperatorObservation, Self::Error> {
+        let args = OAOperatorObserveOperatorArguments { after, wait_ms };
+        let arguments = service_encode(&args, service_check_oa_operator_observe_operator_arguments, enc_oa_operator_observe_operator_arguments, decode_oa_operator_observe_operator_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "ObserveOperator".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.inference/operator@1" || reply.method != "ObserveOperator" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_operator_observe_operator_result).map_err(CallError::Refusal)?;
+        Ok(result.value)
+    }
+
+    fn set_ollama(&self, expected_revision: ::std::string::String, standard_port: bool, extension_origins: ::std::vec::Vec<::std::string::String>) -> ::std::result::Result<OllamaChange, Self::Error> {
+        let args = OAOperatorSetOllamaArguments { expected_revision, standard_port, extension_origins };
+        let arguments = service_encode(&args, service_check_oa_operator_set_ollama_arguments, enc_oa_operator_set_ollama_arguments, decode_oa_operator_set_ollama_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "SetOllama".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.inference/operator@1" || reply.method != "SetOllama" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_operator_set_ollama_result).map_err(CallError::Refusal)?;
+        Ok(result.value)
+    }
+
     fn program_budgets(&self, credential: ::std::string::String) -> ::std::result::Result<ProgramBudgetPage, Self::Error> {
         let args = OAOperatorProgramBudgetsArguments { credential };
         let arguments = service_encode(&args, service_check_oa_operator_program_budgets_arguments, enc_oa_operator_program_budgets_arguments, decode_oa_operator_program_budgets_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "ProgramBudgets".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "ProgramBudgets".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28905,9 +30417,8 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
     fn set_program_budget(&self, request: ProgramBudgetChange) -> ::std::result::Result<ProgramBudgetResult, Self::Error> {
         let args = OAOperatorSetProgramBudgetArguments { request };
         let arguments = service_encode(&args, service_check_oa_operator_set_program_budget_arguments, enc_oa_operator_set_program_budget_arguments, decode_oa_operator_set_program_budget_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "SetProgramBudget".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/operator@1".into(), method: "SetProgramBudget".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -28924,6 +30435,19 @@ impl<T: FrameTransport> Operator for OperatorClient<T> {
         }
         let result = service_decode(&reply.payload, decode_oa_operator_set_program_budget_result).map_err(CallError::Refusal)?;
         Ok(result.value)
+    }
+}
+
+impl<T: FrameTransport> OperatorClient<T> {
+    pub fn observe_operator_pages(&self, after: ::std::string::String, wait_ms: i64) -> impl ::std::iter::Iterator<Item=::std::result::Result<OperatorObservation,CallError<T::Error>>> + '_ {
+        let mut after=after; let mut _observe_invalid=!(0..=30000).contains(&wait_ms); let mut _observe_closed=false;
+        ::std::iter::from_fn(move || {
+            if _observe_closed {return None;}
+            if _observe_invalid {_observe_invalid=false;_observe_closed=true;return Some(Err(CallError::Dispatch("invalid_request")));}
+            let _observe_result=self.observe_operator(after.clone(),wait_ms);
+            if let Ok(ref _observe_page)=_observe_result {after=_observe_page.next.clone();}
+            Some(_observe_result)
+        })
     }
 }
 
@@ -28989,9 +30513,8 @@ impl<T: FrameTransport> SelectionOperatorV2 for SelectionOperatorV2Client<T> {
     fn read_effective(&self, name: ::std::string::String) -> ::std::result::Result<SelectionReadV2, Self::Error> {
         let args = OASelectionOperatorV2ReadEffectiveArguments { name };
         let arguments = service_encode(&args, service_check_oa_selection_operator_v2_read_effective_arguments, enc_oa_selection_operator_v2_read_effective_arguments, decode_oa_selection_operator_v2_read_effective_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "ReadEffective".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "ReadEffective".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -29013,9 +30536,8 @@ impl<T: FrameTransport> SelectionOperatorV2 for SelectionOperatorV2Client<T> {
     fn read(&self, target_program: ::std::string::String, name: ::std::string::String) -> ::std::result::Result<SelectionReadV2, Self::Error> {
         let args = OASelectionOperatorV2ReadArguments { target_program, name };
         let arguments = service_encode(&args, service_check_oa_selection_operator_v2_read_arguments, enc_oa_selection_operator_v2_read_arguments, decode_oa_selection_operator_v2_read_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "Read".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "Read".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -29037,9 +30559,8 @@ impl<T: FrameTransport> SelectionOperatorV2 for SelectionOperatorV2Client<T> {
     fn put(&self, target_program: ::std::string::String, expected_revision: ::std::string::String, policy: SelectionPolicyV2) -> ::std::result::Result<SelectionChange, Self::Error> {
         let args = OASelectionOperatorV2PutArguments { target_program, expected_revision, policy };
         let arguments = service_encode(&args, service_check_oa_selection_operator_v2_put_arguments, enc_oa_selection_operator_v2_put_arguments, decode_oa_selection_operator_v2_put_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "Put".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "Put".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -29061,9 +30582,8 @@ impl<T: FrameTransport> SelectionOperatorV2 for SelectionOperatorV2Client<T> {
     fn delete_policy(&self, target_program: ::std::string::String, expected_revision: ::std::string::String, name: ::std::string::String) -> ::std::result::Result<SelectionChange, Self::Error> {
         let args = OASelectionOperatorV2DeletePolicyArguments { target_program, expected_revision, name };
         let arguments = service_encode(&args, service_check_oa_selection_operator_v2_delete_policy_arguments, enc_oa_selection_operator_v2_delete_policy_arguments, decode_oa_selection_operator_v2_delete_policy_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "DeletePolicy".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "DeletePolicy".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -29085,9 +30605,8 @@ impl<T: FrameTransport> SelectionOperatorV2 for SelectionOperatorV2Client<T> {
     fn read_account_default(&self, name: ::std::string::String) -> ::std::result::Result<SelectionReadV2, Self::Error> {
         let args = OASelectionOperatorV2ReadAccountDefaultArguments { name };
         let arguments = service_encode(&args, service_check_oa_selection_operator_v2_read_account_default_arguments, enc_oa_selection_operator_v2_read_account_default_arguments, decode_oa_selection_operator_v2_read_account_default_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "ReadAccountDefault".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "ReadAccountDefault".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -29109,9 +30628,8 @@ impl<T: FrameTransport> SelectionOperatorV2 for SelectionOperatorV2Client<T> {
     fn put_account_default(&self, expected_revision: ::std::string::String, policy: SelectionPolicyV2) -> ::std::result::Result<SelectionChange, Self::Error> {
         let args = OASelectionOperatorV2PutAccountDefaultArguments { expected_revision, policy };
         let arguments = service_encode(&args, service_check_oa_selection_operator_v2_put_account_default_arguments, enc_oa_selection_operator_v2_put_account_default_arguments, decode_oa_selection_operator_v2_put_account_default_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "PutAccountDefault".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "PutAccountDefault".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -29133,9 +30651,8 @@ impl<T: FrameTransport> SelectionOperatorV2 for SelectionOperatorV2Client<T> {
     fn delete_account_default(&self, expected_revision: ::std::string::String, name: ::std::string::String) -> ::std::result::Result<SelectionChange, Self::Error> {
         let args = OASelectionOperatorV2DeleteAccountDefaultArguments { expected_revision, name };
         let arguments = service_encode(&args, service_check_oa_selection_operator_v2_delete_account_default_arguments, enc_oa_selection_operator_v2_delete_account_default_arguments, decode_oa_selection_operator_v2_delete_account_default_arguments).map_err(CallError::Refusal)?;
-        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "DeleteAccountDefault".into(), arguments };
-        let frame = service_encode(&request, service_check_oa_service_frame, enc_oa_service_frame, decode_oa_service_frame).map_err(CallError::Refusal)?;
-        let reply = self.transport.exchange_frame(&frame).map_err(CallError::Transport)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.inference/selection-operator@2".into(), method: "DeleteAccountDefault".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
         let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
         if reply.version != 1 {
             return Err(CallError::Dispatch("unknown_version"));
@@ -29153,6 +30670,22 @@ impl<T: FrameTransport> SelectionOperatorV2 for SelectionOperatorV2Client<T> {
         let result = service_decode(&reply.payload, decode_oa_selection_operator_v2_delete_account_default_result).map_err(CallError::Refusal)?;
         Ok(result.value)
     }
+}
+
+/// A fresh key for the keyed methods of abstraction.inference/chat@3: 32 base64url characters from 24 random bytes.
+/// Keep the key to retry the same request; a new operation needs a new key.
+pub fn new_idempotency_key() -> ::std::io::Result<String> {
+    let mut nonce = [0u8; 24];
+    ::abstraction_frame::random_bytes(&mut nonce)?;
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::with_capacity(32);
+    for chunk in nonce.chunks(3) {
+        let v = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        for shift in [18u32, 12, 6, 0] {
+            text.push(char::from(ALPHABET[((v >> shift) & 63) as usize]));
+        }
+    }
+    Ok(text)
 }
 
 type OAImported0 = abstraction_job_api::RequestIdentity;
@@ -33783,6 +35316,120 @@ pub fn decode_gateway_change_document(data: &[u8]) -> ::std::result::Result<Gate
     Ok(v)
 }
 
+fn named_encode_ollama_state(v: &OllamaState, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let mut out = ::std::vec::Vec::new();
+        enc_ollama_state(&mut out, v, depth);
+        out
+    })) {
+        Ok(out) => Ok(out),
+        Err(p) => match p.downcast::<Refusal>() {
+            Ok(e) => Err(*e),
+            Err(p) => ::std::panic::resume_unwind(p),
+        },
+    }
+}
+
+fn decode_ollama_state_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(OllamaState, usize), Refusal> {
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    if depth < 0 || limit < 1 {
+        return r.refuse("depth_exceeded");
+    }
+    r.skip_ws();
+    let v = decode_ollama_state(&mut r)?;
+    Ok((v, r.pos))
+}
+
+fn check_ollama_state(v: &OllamaState, depth: i32, limit: i32) -> ::std::result::Result<(), Refusal> {
+    if depth < 0 || limit < 1 {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_ollama_state(v, depth)?;
+    decode_ollama_state_at(&out, depth, limit).map(|_| ())
+}
+
+fn encode_ollama_state_at(v: &OllamaState, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    if !(0..DEPTH_LIMIT).contains(&depth) {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_ollama_state(v, depth)?;
+    decode_ollama_state_at(&out, depth, DEPTH_LIMIT)?;
+    Ok(out)
+}
+
+pub fn encode_ollama_state_document(v: &OllamaState) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    let mut out = encode_ollama_state_at(v, 0)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+pub fn decode_ollama_state_document(data: &[u8]) -> ::std::result::Result<OllamaState, Refusal> {
+    let (v, n) = decode_ollama_state_at(data, 0, DEPTH_LIMIT)?;
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    r.skip_ws();
+    if r.pos != data.len() {
+        return r.refuse("trailing_bytes");
+    }
+    Ok(v)
+}
+
+fn named_encode_ollama_change(v: &OllamaChange, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let mut out = ::std::vec::Vec::new();
+        enc_ollama_change(&mut out, v, depth);
+        out
+    })) {
+        Ok(out) => Ok(out),
+        Err(p) => match p.downcast::<Refusal>() {
+            Ok(e) => Err(*e),
+            Err(p) => ::std::panic::resume_unwind(p),
+        },
+    }
+}
+
+fn decode_ollama_change_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(OllamaChange, usize), Refusal> {
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    if depth < 0 || limit < 1 {
+        return r.refuse("depth_exceeded");
+    }
+    r.skip_ws();
+    let v = decode_ollama_change(&mut r)?;
+    Ok((v, r.pos))
+}
+
+fn check_ollama_change(v: &OllamaChange, depth: i32, limit: i32) -> ::std::result::Result<(), Refusal> {
+    if depth < 0 || limit < 1 {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_ollama_change(v, depth)?;
+    decode_ollama_change_at(&out, depth, limit).map(|_| ())
+}
+
+fn encode_ollama_change_at(v: &OllamaChange, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    if !(0..DEPTH_LIMIT).contains(&depth) {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_ollama_change(v, depth)?;
+    decode_ollama_change_at(&out, depth, DEPTH_LIMIT)?;
+    Ok(out)
+}
+
+pub fn encode_ollama_change_document(v: &OllamaChange) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    let mut out = encode_ollama_change_at(v, 0)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+pub fn decode_ollama_change_document(data: &[u8]) -> ::std::result::Result<OllamaChange, Refusal> {
+    let (v, n) = decode_ollama_change_at(data, 0, DEPTH_LIMIT)?;
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    r.skip_ws();
+    if r.pos != data.len() {
+        return r.refuse("trailing_bytes");
+    }
+    Ok(v)
+}
+
 fn named_encode_program_budget(v: &ProgramBudget, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
     match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
         let mut out = ::std::vec::Vec::new();
@@ -34060,6 +35707,63 @@ pub fn encode_program_budget_change_document(v: &ProgramBudgetChange) -> ::std::
 
 pub fn decode_program_budget_change_document(data: &[u8]) -> ::std::result::Result<ProgramBudgetChange, Refusal> {
     let (v, n) = decode_program_budget_change_at(data, 0, DEPTH_LIMIT)?;
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    r.skip_ws();
+    if r.pos != data.len() {
+        return r.refuse("trailing_bytes");
+    }
+    Ok(v)
+}
+
+fn named_encode_operator_observation(v: &OperatorObservation, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let mut out = ::std::vec::Vec::new();
+        enc_operator_observation(&mut out, v, depth);
+        out
+    })) {
+        Ok(out) => Ok(out),
+        Err(p) => match p.downcast::<Refusal>() {
+            Ok(e) => Err(*e),
+            Err(p) => ::std::panic::resume_unwind(p),
+        },
+    }
+}
+
+fn decode_operator_observation_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(OperatorObservation, usize), Refusal> {
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    if depth < 0 || limit < 1 {
+        return r.refuse("depth_exceeded");
+    }
+    r.skip_ws();
+    let v = decode_operator_observation(&mut r)?;
+    Ok((v, r.pos))
+}
+
+fn check_operator_observation(v: &OperatorObservation, depth: i32, limit: i32) -> ::std::result::Result<(), Refusal> {
+    if depth < 0 || limit < 1 {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_operator_observation(v, depth)?;
+    decode_operator_observation_at(&out, depth, limit).map(|_| ())
+}
+
+fn encode_operator_observation_at(v: &OperatorObservation, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    if !(0..DEPTH_LIMIT).contains(&depth) {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_operator_observation(v, depth)?;
+    decode_operator_observation_at(&out, depth, DEPTH_LIMIT)?;
+    Ok(out)
+}
+
+pub fn encode_operator_observation_document(v: &OperatorObservation) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    let mut out = encode_operator_observation_at(v, 0)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+pub fn decode_operator_observation_document(data: &[u8]) -> ::std::result::Result<OperatorObservation, Refusal> {
+    let (v, n) = decode_operator_observation_at(data, 0, DEPTH_LIMIT)?;
     let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
     r.skip_ws();
     if r.pos != data.len() {
@@ -35259,6 +36963,30 @@ pub mod internal {
         super::encode_gateway_change_at(v, depth)
     }
 
+    pub fn decode_ollama_state_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::OllamaState, usize), super::Refusal> {
+        super::decode_ollama_state_at(data, depth, limit)
+    }
+
+    pub fn check_ollama_state(v: &super::OllamaState, depth: i32, limit: i32) -> ::std::result::Result<(), super::Refusal> {
+        super::check_ollama_state(v, depth, limit)
+    }
+
+    pub fn encode_ollama_state_at(v: &super::OllamaState, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
+        super::encode_ollama_state_at(v, depth)
+    }
+
+    pub fn decode_ollama_change_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::OllamaChange, usize), super::Refusal> {
+        super::decode_ollama_change_at(data, depth, limit)
+    }
+
+    pub fn check_ollama_change(v: &super::OllamaChange, depth: i32, limit: i32) -> ::std::result::Result<(), super::Refusal> {
+        super::check_ollama_change(v, depth, limit)
+    }
+
+    pub fn encode_ollama_change_at(v: &super::OllamaChange, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
+        super::encode_ollama_change_at(v, depth)
+    }
+
     pub fn decode_program_budget_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::ProgramBudget, usize), super::Refusal> {
         super::decode_program_budget_at(data, depth, limit)
     }
@@ -35317,6 +37045,18 @@ pub mod internal {
 
     pub fn encode_program_budget_change_at(v: &super::ProgramBudgetChange, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
         super::encode_program_budget_change_at(v, depth)
+    }
+
+    pub fn decode_operator_observation_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::OperatorObservation, usize), super::Refusal> {
+        super::decode_operator_observation_at(data, depth, limit)
+    }
+
+    pub fn check_operator_observation(v: &super::OperatorObservation, depth: i32, limit: i32) -> ::std::result::Result<(), super::Refusal> {
+        super::check_operator_observation(v, depth, limit)
+    }
+
+    pub fn encode_operator_observation_at(v: &super::OperatorObservation, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
+        super::encode_operator_observation_at(v, depth)
     }
 
     pub fn decode_selection_change_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::SelectionChange, usize), super::Refusal> {

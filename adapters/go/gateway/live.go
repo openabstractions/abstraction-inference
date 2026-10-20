@@ -21,7 +21,6 @@ import (
 const (
 	maxRealtimeAudioBytes      = 64 << 10
 	maxRealtimeTranscriptBytes = 1 << 20
-	realtimeAuthorityInterval  = 500 * time.Millisecond
 	// realtimeFallbackBudget bounds a connection whose preflight reported no
 	// idle_ms. It is the provider's own default idle.
 	realtimeFallbackBudget = 10 * time.Second
@@ -31,12 +30,24 @@ type liveWindowSession struct {
 	conn     *websocket.Conn
 	provider LiveProvider
 	subject  inference.Subject
-	cancel   context.CancelFunc
+	// ctx ends with the session; stop cancels it first, so its operation's
+	// cancel waits for nothing.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// authority runs the session's authority check: the connection binding
+	// and the local key. It returns the refusal's message, or "".
+	authority func(ctx context.Context) string
+	// refused carries a refusal Window.Recheck found to the session's loop,
+	// which sends it as the forbidden error and closes. closed closes once
+	// the session has stopped and left the window.
+	refused chan string
+	closed  chan struct{}
 
-	mu        sync.Mutex
-	operation string
-	ended     bool
-	stopOnce  sync.Once
+	mu            sync.Mutex
+	operation     string
+	ended         bool
+	interruptOnce sync.Once
+	stopOnce      sync.Once
 }
 
 func (s *liveWindowSession) setOperation(operation string) bool {
@@ -56,18 +67,24 @@ func (s *liveWindowSession) finish() {
 	s.mu.Unlock()
 }
 
+func (s *liveWindowSession) interrupt() {
+	s.interruptOnce.Do(func() {
+		s.cancel()
+		//unchecked: best-effort close during shutdown; no caller left to report the failure to
+		_ = s.conn.CloseNow()
+	})
+}
+
 func (s *liveWindowSession) stop() {
 	s.stopOnce.Do(func() {
-		s.cancel()
+		s.interrupt()
 		s.mu.Lock()
 		operation, ended := s.operation, s.ended
 		s.ended = true
 		s.operation = ""
 		s.mu.Unlock()
-		//unchecked: best-effort close in a sync.Once teardown helper that returns nothing; no caller left to report the failure to
-		_ = s.conn.CloseNow()
 		if operation != "" && !ended {
-			s.provider.CancelLive(s.subject, operation)
+			s.provider.CancelLive(s.ctx, s.subject, operation)
 		}
 	})
 }
@@ -87,8 +104,62 @@ func (w *Window) registerLive(session *liveWindowSession) bool {
 
 func (w *Window) unregisterLive(session *liveWindowSession) {
 	w.liveMu.Lock()
+	close(session.closed)
 	delete(w.live, session)
 	w.liveMu.Unlock()
+}
+
+// Recheck runs each live realtime session's authority check, the connection
+// binding and the local key, and returns once every refused session has
+// sent its forbidden error and closed (INF-W8). A key revoke and a rights
+// change call it before they return. When ctx ends first, it stops the
+// remaining refused sessions, joins them, then returns the context error.
+// A session whose check passes keeps running.
+func (w *Window) Recheck(ctx context.Context) error {
+	w.liveMu.Lock()
+	sessions := make([]*liveWindowSession, 0, len(w.live))
+	for session := range w.live {
+		sessions = append(sessions, session)
+	}
+	w.liveMu.Unlock()
+	var refused []*liveWindowSession
+	for _, session := range sessions {
+		if session.authority == nil {
+			continue
+		}
+		message := session.authority(ctx)
+		if message == "" {
+			continue
+		}
+		select {
+		case session.refused <- message:
+		default:
+			// A refusal is already on its way to this session.
+		}
+		refused = append(refused, session)
+	}
+	for i, session := range refused {
+		select {
+		case <-session.closed:
+		case <-ctx.Done():
+			for _, left := range refused[i:] {
+				left.stop()
+			}
+			closing := 0
+			for _, left := range refused[i:] {
+				select {
+				case <-left.closed:
+				default:
+					closing++
+				}
+			}
+			for _, left := range refused[i:] {
+				<-left.closed
+			}
+			return fmt.Errorf("gateway: %d refused realtime sessions were still closing when the recheck ended: %w", closing, ctx.Err())
+		}
+	}
+	return ctx.Err()
 }
 
 type realtimeFormat struct {
@@ -180,18 +251,34 @@ func (w *Window) openAIRealtime(rw http.ResponseWriter, r *http.Request, bound B
 	}
 	conn.SetReadLimit(MaxBodyBytes)
 	ctx, cancel := context.WithCancel(r.Context())
-	session := &liveWindowSession{conn: conn, provider: provider, subject: bound.Subject(), cancel: cancel}
-	if !w.registerLive(session) {
-		session.stop()
-		return
+	session := &liveWindowSession{conn: conn, provider: provider, subject: bound.Subject(), ctx: ctx, cancel: cancel,
+		refused: make(chan string, 1), closed: make(chan struct{})}
+	// The session's authority: the connection still answers for the
+	// program that opened it, and the local key is still verified with the
+	// grant it opened under. Window.Recheck runs it on each key and rights
+	// change; the session runs it at each inbound message.
+	session.authority = func(check context.Context) string {
+		if err := bound.Recheck(); err != nil {
+			return bindingRefusal
+		}
+		current, word := w.cfg.Keys(check, bound.Subject(), key)
+		if word != KeyVerified || current.Credential != grant.Credential {
+			return "the local key is no longer authorized for this session"
+		}
+		return ""
 	}
+	var workers sync.WaitGroup
 	defer func() {
 		session.stop()
+		workers.Wait()
 		w.unregisterLive(session)
 	}()
+	if !w.registerLive(session) {
+		return
+	}
 
 	eventSequence := int64(0)
-	send := func(value any) bool {
+	write := func(value any) bool {
 		if event, ok := value.(map[string]any); ok {
 			eventSequence++
 			event["event_id"] = fmt.Sprintf("event_gateway_%d", eventSequence)
@@ -203,14 +290,23 @@ func (w *Window) openAIRealtime(rw http.ResponseWriter, r *http.Request, bound B
 		return true
 	}
 	fail := func(code, message string) {
-		_ = send(map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "code": code, "message": message}})
+		_ = write(map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "code": code, "message": message}})
+	}
+	// Every outbound message first checks the connection binding; a moved
+	// peer gets the forbidden error in its place.
+	send := func(value any) bool {
+		if bound.Recheck() != nil {
+			fail("forbidden", bindingRefusal)
+			return false
+		}
+		return write(value)
 	}
 	if !send(map[string]any{"type": "session.created", "session": map[string]any{"type": "realtime"}}) {
 		return
 	}
 
 	inbound := make(chan realtimeInbound, 1)
-	go func() {
+	workers.Go(func() {
 		for {
 			typ, payload, err := conn.Read(ctx)
 			if err == nil && typ != websocket.MessageText {
@@ -225,18 +321,11 @@ func (w *Window) openAIRealtime(rw http.ResponseWriter, r *http.Request, bound B
 				return
 			}
 		}
-	}()
+	})
 
-	authority := time.NewTicker(realtimeAuthorityInterval)
-	defer authority.Stop()
 	checkAuthority := func() bool {
-		if err := bound.Recheck(); err != nil {
-			fail("forbidden", "the connection no longer answers for the program that opened it")
-			return false
-		}
-		current, word := w.cfg.Keys(ctx, bound.Subject(), key)
-		if word != KeyVerified || current.Credential != grant.Credential {
-			fail("forbidden", "the local key is no longer authorized for this session")
+		if message := session.authority(ctx); message != "" {
+			fail("forbidden", message)
 			return false
 		}
 		return true
@@ -281,10 +370,9 @@ func (w *Window) openAIRealtime(rw http.ResponseWriter, r *http.Request, bound B
 			}
 			fail("cancelled", "the connection sent no client event within the window's wait budget")
 			return
-		case <-authority.C:
-			if !checkAuthority() {
-				return
-			}
+		case message := <-session.refused:
+			fail("forbidden", message)
+			return
 		case message, ok := <-inbound:
 			if !ok {
 				return
@@ -332,7 +420,7 @@ func (w *Window) openAIRealtime(rw http.ResponseWriter, r *http.Request, bound B
 				}
 				operation = admission.Operation
 				if !session.setOperation(operation) {
-					provider.CancelLive(bound.Subject(), operation)
+					provider.CancelLive(ctx, bound.Subject(), operation)
 					return
 				}
 				configured = true
@@ -387,7 +475,7 @@ func (w *Window) openAIRealtime(rw http.ResponseWriter, r *http.Request, bound B
 				if !send(map[string]any{"type": "response.created", "response": map[string]any{"id": responseID, "object": "realtime.response", "status": "in_progress"}}) {
 					return
 				}
-				observed = observeLiveWindow(ctx, provider, bound.Subject(), operation)
+				observed = observeLiveWindow(ctx, provider, bound.Subject(), operation, &workers)
 			default:
 				fail("unsupported_event", "the single-turn window does not support this client event")
 				return
@@ -488,11 +576,11 @@ func decodeRealtime(payload []byte, into any) error {
 	return nil
 }
 
-func observeLiveWindow(ctx context.Context, provider LiveProvider, subject inference.Subject, operation string) <-chan liveObserved {
+func observeLiveWindow(ctx context.Context, provider LiveProvider, subject inference.Subject, operation string, workers *sync.WaitGroup) <-chan liveObserved {
 	out := make(chan liveObserved, 1)
-	go func() {
+	workers.Go(func() {
 		defer close(out)
-		for cursor := int64(0); ; {
+		for cursor := int64(0); ctx.Err() == nil; {
 			page := provider.ObserveLive(ctx, subject, operation, cursor, 256, 65536, 500)
 			if ctx.Err() != nil {
 				return
@@ -524,6 +612,10 @@ func observeLiveWindow(ctx context.Context, provider LiveProvider, subject infer
 				return
 			}
 		}
-	}()
+	})
 	return out
 }
+
+// bindingRefusal is the forbidden error's message once the connection no
+// longer answers for the program that opened it.
+const bindingRefusal = "the connection no longer answers for the program that opened it"

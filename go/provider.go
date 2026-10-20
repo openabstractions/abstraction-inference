@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	rightsclient "github.com/openabstractions/abstraction-rights/go/client"
+	"github.com/openabstractions/abstraction-rights/go/service/enforce"
 	"net/http"
 	"slices"
 	"sort"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	identity "github.com/openabstractions/abstraction-identity"
+	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
 	watch "github.com/openabstractions/abstraction-watch/go"
@@ -76,6 +78,29 @@ func WithPeer(ctx context.Context, peer *identity.Peer) context.Context {
 func PeerFromContext(ctx context.Context) *identity.Peer {
 	peer, _ := ctx.Value(peerKey{}).(*identity.Peer)
 	return peer
+}
+
+// BrowserExtension is the browser extension a gateway window call came from,
+// which the window admitted by the exact origin the person added
+// (GATEWAY-OLLAMA-SURFACE, ruling 39). The call's subject stays the browser
+// program the connection was bound to. Name is what the browser's
+// installed-extension record calls the extension, empty when it could not be
+// read; it is display text the extension itself wrote and proves nothing.
+// Browser is the browser program's display name.
+type BrowserExtension struct{ Origin, Name, Browser string }
+
+type extensionKey struct{}
+
+// WithExtension attaches the extension a call came from; a first-use
+// question the call admits names it beside its browser.
+func WithExtension(ctx context.Context, e BrowserExtension) context.Context {
+	return context.WithValue(ctx, extensionKey{}, e)
+}
+
+// ExtensionFromContext is the extension WithExtension attached to ctx.
+func ExtensionFromContext(ctx context.Context) (BrowserExtension, bool) {
+	e, ok := ctx.Value(extensionKey{}).(BrowserExtension)
+	return e, ok && e.Origin != ""
 }
 
 // Applier applies credential name for one outgoing request of subject to
@@ -265,6 +290,9 @@ type Record struct {
 	Preferred     string
 	PreferredHost string
 	Selection     string
+	// ChatInputSize is the optional numbers-only input measurement for an
+	// attested native chat@3 operation. Its estimates are separate from usage.
+	ChatInputSize *chatInputSize `json:"-"`
 }
 
 // selectionNote is a named policy's choice, carried from selection into the
@@ -298,7 +326,7 @@ type Config struct {
 	// applied for credential once more, only to cancel upstream work after
 	// the subject's use of that credential was refused (INF-A6); a refusal
 	// of complete alone tells it nothing. The runtime records it in the
-	// credential audit (credentials CRED-A7). Nil records nothing.
+	// credential audit (credentials CRED-A7). Nil disables this exception.
 	CancelledWith func(ctx context.Context, subject Subject, consumer, credential, target string)
 	// ImageEngine serves explicitly composed local image hosts. The inference
 	// provider retains request admission, bounds and caller-owned publication.
@@ -340,6 +368,11 @@ type Config struct {
 	// ResolveSelectionV2 reads the same scoped store with optional logical
 	// provider pins. When configured it serves both chat@2 and image@2.
 	ResolveSelectionV2 SelectionResolverV2
+	// DeclaredChooser reports whether the caller's kept declaration names a
+	// chooser called name of modality, a router profile. transcription@1
+	// and speech@1 StartByPolicy resolve only a declared chooser's policy.
+	// Nil refuses StartByPolicy as unavailable.
+	DeclaredChooser func(ctx context.Context, subject Subject, name, modality string) (bool, error)
 	// EvaluatePrefix, when set, serves preload@1 for the OpenAI-compatible
 	// servers this provider sends to itself: it has the server evaluate a
 	// chat request's prefix (INF-PL2). Nil answers unsupported_feature for
@@ -399,9 +432,16 @@ type Config struct {
 	Record func(Record)
 	// OnError receives provider faults. Messages carry no header value.
 	OnError func(error)
-	// HTTP sends upstream requests; nil uses a client without a total timeout,
-	// because a stream lasts as long as the model writes.
+	// HTTP sends hosted requests when SingleSend is false. Nil uses a
+	// client without a total timeout and with http.DefaultTransport. A
+	// host using this path must meet INF-C1. The cancel exception in CRED-A7
+	// requires the provider's SingleSend client.
 	HTTP *http.Client
+	// LocalHTTP returns the verified client for an admitted local HTTP host.
+	// The transport proves the engine program at connect. Local requests
+	// follow no redirects and use the request context's deadline. Nil refuses
+	// local HTTP hosts.
+	LocalHTTP func(ctx context.Context, host *router.Host) (*http.Client, error)
 	// LiveDialer opens local vendor realtime sessions after the service applies
 	// rights, budget, credential and redirect policy. Nil leaves local realtime
 	// unavailable; remote live sessions use the shared transport independently.
@@ -423,28 +463,61 @@ type Config struct {
 	RetainedDeltas int
 	// MaxOperations bounds a subject's unended operations; default 8.
 	MaxOperations int
-	// SurveyAge re-reads the router's hosts when its snapshot is older; default 30 s.
+	// SurveyAge opts into explicit full reads. Zero leaves timing to Router's per-host bounds.
 	SurveyAge time.Duration
 	// Now is the clock; nil uses time.Now.
 	Now func() time.Time
+	// SingleSend makes hosted requests use the provider's own HTTP/1.1
+	// client, with a new connection for each request. HTTP must be nil.
+	// This client is independent of changes to http.DefaultTransport.
+	SingleSend bool
 }
 
 // Provider serves chat@1 for bound subjects.
 type Provider struct {
-	chat3History    *chat3History
-	comfyRecipes    atomic.Pointer[comfyRecipeSet]
-	cfg             Config
-	mu              sync.Mutex
-	ops             map[string]*operation
-	observe         *watch.Gate
-	pendingModels   map[string]int
-	pendingSubjects map[Subject]int
-	surveyed        time.Time
-	survey          sync.Mutex
-	ctx             context.Context
-	stop            context.CancelFunc
-	done            chan struct{}
-	runs            sync.WaitGroup
+	chat3History     *chat3History
+	comfyRecipes     atomic.Pointer[comfyRecipeSet]
+	cfg              Config
+	hostedHTTP       *http.Client
+	hostedSingleSend bool
+	mu               sync.Mutex
+	ops              map[string]*operation
+	pendingStarts    map[*operation]struct{}
+	observe          *watch.Gate
+	pendingModels    map[string]int
+	pendingSubjects  map[Subject]int
+	surveyed         time.Time
+	survey           sync.Mutex
+	ctx              context.Context
+	stop             context.CancelFunc
+	done             chan struct{}
+	runs             sync.WaitGroup
+	// watchKick wakes the watch when an operation is admitted (wakeWatch).
+	watchKick chan struct{}
+}
+
+// admittedHTTP fixes the transport before features, rights, and effect checks.
+// A native, delegated, or provider-callback route makes no HTTP adapter call.
+func (p *Provider) admittedHTTP(ctx context.Context, host *router.Host, callback bool) (*http.Client, string) {
+	if callback || host.Wire == router.WireNative || host.Wire == router.WireRemote {
+		return nil, ""
+	}
+	if host.Hosted {
+		client := *p.hostedHTTP
+		return &client, ""
+	}
+	reason := "engine:unverified:" + host.Name
+	if p.cfg.LocalHTTP == nil {
+		return nil, reason
+	}
+	client, err := p.cfg.LocalHTTP(ctx, host)
+	if err != nil || client == nil || client.Transport == nil {
+		return nil, reason
+	}
+	verified := *client
+	verified.Timeout = 0
+	verified.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &verified, ""
 }
 
 // New starts a provider and its idle and retention watchdog. Close stops it.
@@ -454,11 +527,18 @@ type Provider struct {
 const DefaultMaxImageBytes = 20 << 20
 
 func New(cfg Config) (*Provider, error) {
+	if cfg.SingleSend && cfg.HTTP != nil {
+		return nil, errors.New("inference: HTTP must be nil when SingleSend is enabled")
+	}
 	if cfg.Router == nil || cfg.Decide == nil || cfg.Apply == nil {
 		return nil, errors.New("inference: router, decision function and applier required")
 	}
-	if cfg.HTTP == nil {
-		cfg.HTTP = &http.Client{}
+	hostedHTTP := cfg.HTTP
+	switch {
+	case cfg.SingleSend:
+		hostedHTTP = singleSendClient()
+	case hostedHTTP == nil:
+		hostedHTTP = &http.Client{}
 	}
 	if err := validateComfyRecipes(&cfg); err != nil {
 		return nil, err
@@ -503,14 +583,13 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.MaxOperations <= 0 {
 		cfg.MaxOperations = 8
 	}
-	if cfg.SurveyAge <= 0 {
-		cfg.SurveyAge = 30 * time.Second
-	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	p := &Provider{cfg: cfg, ops: map[string]*operation{}, pendingModels: map[string]int{}, pendingSubjects: map[Subject]int{}, ctx: ctx, stop: stop, done: make(chan struct{})}
+	p := &Provider{cfg: cfg, hostedHTTP: hostedHTTP, hostedSingleSend: cfg.SingleSend, ops: map[string]*operation{},
+		pendingStarts: map[*operation]struct{}{},
+		pendingModels: map[string]int{}, pendingSubjects: map[Subject]int{}, ctx: ctx, stop: stop, done: make(chan struct{}), watchKick: make(chan struct{}, 1)}
 	var err error
 	p.chat3History, err = newChat3History(cfg.Retention, cfg.MaxOperations, cfg.RetainedDeltas)
 	if err != nil {
@@ -640,14 +719,6 @@ func admitStartOutcome(reason string) wire.StartOutcome {
 	return wire.StartOutcomeUnavailable
 }
 
-// admitEmbedOutcome mirrors admitStartOutcome for embed@1.
-func admitEmbedOutcome(reason string) wire.EmbedOutcome {
-	if reason == "not_permitted" {
-		return wire.EmbedOutcomeNotPermitted
-	}
-	return wire.EmbedOutcomeUnavailable
-}
-
 func refusal(outcome wire.StartOutcome, reason string) wire.Admission {
 	return wire.Admission{Outcome: outcome, Reason: reason}
 }
@@ -664,6 +735,9 @@ type selectedRoute struct {
 	model     string
 	bindingID string
 	note      selectionNote
+	// hostVoice is true for a speech route whose alias lists no voice, on
+	// which an empty voice asks the host for its default.
+	hostVoice bool
 }
 
 // noteOf is the selection a route carries; an explicit request carries none.
@@ -735,6 +809,10 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 	if host == nil {
 		return refuse(wire.StartOutcomeNoHost, reason, nil, "")
 	}
+	upstream, reason := p.admittedHTTP(ctx, host, false)
+	if reason != "" {
+		return refuse(wire.StartOutcomeNoHost, reason, host, model)
+	}
 	// A call admitted under the host's declared credential is recorded and
 	// limited under that name (INF-W5).
 	if req.Credential == "" && host.Hosted && declaredCredential(ctx) {
@@ -747,20 +825,24 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 	if adapter == nil {
 		return refuse(wire.StartOutcomeUnsupportedFeature, "wire:"+host.Wire, host, model)
 	}
+	// An extension the model itself states it takes is supported whatever
+	// the wire's or the registration's own inventory names (ruling, native
+	// pass-through (a)); any other required key is judged by those.
+	caps := p.modelCapabilities(host, model)
 	if chat3 != nil {
-		if reason := chat3Supported(host, chat3.request); reason != "" {
+		if reason := chat3Supported(host, caps, chat3.request); reason != "" {
 			return refuse(wire.StartOutcomeUnsupportedFeature, reason, host, model)
 		}
 		if FreeCapacityAdmission(ctx) && host.Wire != router.WireNative && host.Wire != router.WireRemote && !p.supportsFreeCapacity() {
 			return refuse(wire.StartOutcomeUnsupportedFeature, "guarantee:free-capacity", host, model)
 		}
 	}
-	// An extension the model itself states it takes is supported whatever
-	// the wire's or the registration's own inventory names (ruling, native
-	// pass-through (a)); any other required key is judged by those.
-	caps := p.modelCapabilities(host, model)
 	modelRequired := req
 	modelRequired.RequiredExtensions = requiredBeyondModel(caps, req.RequiredExtensions)
+	if _, marked := req.Extensions[anthropicCacheExtension]; marked && chat3 != nil && host.Wire == router.WireAnthropicMessages {
+		remaining := slices.Clone(modelRequired.RequiredExtensions)
+		modelRequired.RequiredExtensions = slices.DeleteFunc(remaining, func(key string) bool { return key == anthropicCacheExtension })
+	}
 	if reason := adapter.unsupported(modelRequired); reason != "" {
 		return refuse(wire.StartOutcomeUnsupportedFeature, reason, host, model)
 	}
@@ -769,7 +851,45 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 			return refuse(wire.StartOutcomeUnsupportedFeature, reason, host, model)
 		}
 	}
-	word, err := p.cfg.Decide(ctx, subject, ActionComplete, ResourceHost(host.Name))
+	var frame *listen.FramedCall
+	if chat3 != nil {
+		frame, chat3.startFrame = chat3.startFrame, nil
+	}
+	canWait := chat3 != nil && (chat3.operationCaller.read != nil || frame != nil) && !host.Hosted && host.BindingID != "" && host.Wire != router.WireRemote
+	canAwaitRights := canWait && host.Wire != router.WireNative
+	var activation *chatActivation
+	if canWait && host.Wire == router.WireNative {
+		activation = &chatActivation{}
+	}
+	word, err := p.decideSelectedHostForStart(ctx, subject, host, canAwaitRights, activation, nil)
+	wait, waitingRights := err.(chatRightsUnavailable)
+	activate := activation.available()
+	if activation != nil && (activation.wait != nil || activation.recheck != nil) && !activate {
+		return refuse(wire.StartOutcomeUnavailable, "activation:unavailable", host, model)
+	}
+	canStartActivation := activate && err == nil && word == rightsclient.DecisionOutcomePermitted.String()
+	canWaitForRights := waitingRights && (canAwaitRights || activate)
+	if ctx.Err() == nil && (canWaitForRights || canStartActivation) {
+		id, err := operationID()
+		if err != nil {
+			p.report(err)
+			return refuse(wire.StartOutcomeUnavailable, "capacity", host, model)
+		}
+		op := newOperation(id, subject, host, model, "", p.cfg.RetainedDeltas, started)
+		op.chat3, op.cache, op.route, op.selection = chat3, cacheBinding, via, noteOf(selected)
+		if activate {
+			chat3.activation = activation
+		}
+		op.inputs = imagePartDigests(req)
+		var start startAdmission
+		defer p.releaseStart(&start)
+		runCtx := p.prepareStart(ctx, &start, op)
+		a := p.acceptAuthorizingChat(ctx, runCtx, &start, req, wait, adapter, frame)
+		if a.Outcome == wire.StartOutcomeAccepted || chat3.admission != nil {
+			return a
+		}
+		return refuse(a.Outcome, a.Reason, host, model)
+	}
 	if err != nil || ctx.Err() != nil {
 		p.report(err)
 		return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
@@ -777,7 +897,7 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 	outcome, _ := rightsclient.ParseDecisionOutcome(word)
 	switch {
 	case outcome == rightsclient.DecisionOutcomePermitted:
-	case rightsclient.Evaluated(outcome):
+	case enforce.Evaluated(outcome):
 		if outcome == rightsclient.DecisionOutcomeNotGranted && len(imagePartDigests(req)) > 0 {
 			p.askInput(ctx, subject, InputImage)
 		}
@@ -785,18 +905,12 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 	default:
 		return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
 	}
-	// Report selected-model capability only after the caller can use its host.
-	if chat3 != nil && !host.Hosted && caps != nil && slices.Equal(caps.Input, []string{"text"}) && len(imagePartDigests(req)) > 0 {
-		return refuse(wire.StartOutcomeUnsupportedFeature, "feature:"+FeatureVision, host, model)
-	}
-	images := map[string][]byte(nil)
-	if host.Wire != router.WireRemote {
-		var outcome wire.StartOutcome
-		var contentReason string
-		images, outcome, contentReason = p.resolveImages(ctx, subject, req)
-		if contentReason != "" {
-			return refuse(outcome, contentReason, host, model)
+	images, inputOutcome, inputReason := p.prepareChatImages(ctx, subject, req, host, caps, chat3 != nil)
+	if inputReason != "" {
+		if inputReason == chatImageReadForbidden {
+			p.askInput(ctx, subject, InputImage)
 		}
+		return refuse(inputOutcome, inputReason, host, model)
 	}
 	credential := ""
 	if host.Hosted {
@@ -812,10 +926,11 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 	if p.active(subject) >= p.cfg.MaxOperations {
 		return refuse(wire.StartOutcomeExhausted, "capacity", host, model)
 	}
-	var headers map[string]string
+	var start startAdmission
+	defer p.releaseStart(&start)
 	if credential != "" && !remote {
 		var outcome string
-		headers, outcome = p.cfg.Apply(ctx, subject, Contract, credential, router.Target(host.Base))
+		start.headers, outcome = p.cfg.Apply(ctx, subject, Contract, credential, router.Target(host.Base))
 		switch outcome {
 		case "applied":
 		case "unavailable", "":
@@ -826,37 +941,51 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 	}
 	id, err := operationID()
 	if err != nil {
-		clear(headers)
 		p.report(err)
 		return refuse(wire.StartOutcomeUnavailable, "capacity", host, model)
 	}
-	activity, admissionOutcome, admitReason := p.admitModel(ctx, host, router.ProfileChat, model, &subject, subject, credential)
-	if admissionOutcome != wire.StartOutcomeAccepted {
-		clear(headers)
-		return refuse(admissionOutcome, admitReason, host, model)
-	}
-	defer p.releaseModelActivity(activity)
-	if chat3 != nil && !p.commitChat3(ctx, subject, chat3) {
-		clear(headers)
-		return wire.Admission{Outcome: wire.StartOutcomeUnavailable, Reason: "history:resolved"}
-	}
 	op := newOperation(id, subject, host, model, credential, p.cfg.RetainedDeltas, started)
+	op.http = upstream
 	op.chat3 = chat3
 	op.cache = cacheBinding
 	op.route, op.remote, op.selection = via, remote, noteOf(selected)
 	op.inputs = imagePartDigests(req)
-	p.bindOperation(ctx, op)
-	runCtx, cancel := context.WithCancel(p.ctx)
-	op.cancel = cancel
-	if outcome, admitReason := p.admitOperationWithActivity(ctx, op, activity); outcome != wire.StartOutcomeAccepted {
-		cancel()
-		clear(headers)
+	runCtx := p.prepareStart(ctx, &start, op)
+	if outcome, reason := p.admitStart(ctx, &start); outcome != wire.StartOutcomeAccepted {
+		return refuse(outcome, reason, host, model)
+	}
+	if chat3 != nil {
+		owner, outcome, reason := p.commitChat3(ctx, &start, chat3)
+		if !owner {
+			if outcome != wire.StartOutcomeAccepted {
+				chat3.admission = nil
+				return refuse(outcome, reason, host, model)
+			}
+			return wire.Admission{Outcome: wire.StartOutcomeUnavailable, Reason: "history:resolved"}
+		}
+	}
+	if outcome, admitReason := p.admitOperationWithActivity(ctx, op, start.activity); outcome != wire.StartOutcomeAccepted {
 		return refuse(outcome, admitReason, host, model)
 	}
-	go p.run(runCtx, op, adapter, req, images, headers)
+	start.accepted = true
+	if chat3 != nil {
+		chat3.accepted = true
+	}
+	go p.run(runCtx, op, adapter, req, images, start.headers)
 	a := wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: id, Host: host.Name, Model: model}
 	p.bounds(&a)
 	return a
+}
+
+func (p *Provider) prepareChatImages(ctx context.Context, subject Subject, req wire.Request, host *router.Host, caps *router.ModelCapabilities, chat3 bool) (map[string][]byte, wire.StartOutcome, string) {
+	// Report selected-model capability only after the caller can use its host.
+	if chat3 && !host.Hosted && caps != nil && slices.Equal(caps.Input, []string{"text"}) && len(imagePartDigests(req)) > 0 {
+		return nil, wire.StartOutcomeUnsupportedFeature, "feature:" + FeatureVision
+	}
+	if host.Wire == router.WireRemote {
+		return nil, wire.StartOutcomeAccepted, ""
+	}
+	return p.resolveImages(ctx, subject, req)
 }
 
 func operationID() (string, error) {
@@ -872,7 +1001,7 @@ func (p *Provider) active(subject Subject) int {
 	defer p.mu.Unlock()
 	n := 0
 	for _, op := range p.ops {
-		if op.subject == subject && !op.isEnded() {
+		if op.subject == subject && op.usesStartCapacity() {
 			n++
 		}
 	}
@@ -948,6 +1077,12 @@ func (p *Provider) InFlightForModel(model string) int {
 // guarantees and credential. The router ranks competing hosted servers by the
 // standing of the caller ctx carries (router.RouteFor).
 func (p *Provider) pick(ctx context.Context, model string, guarantees []string, credential, profile string) (*router.Host, string, string) {
+	return p.pickAmong(ctx, model, guarantees, credential, profile, nil)
+}
+
+// pickAmong applies an optional host predicate to the router's allowance.
+// The router keeps its usual ranking and shared discovery.
+func (p *Provider) pickAmong(ctx context.Context, model string, guarantees []string, credential, profile string, eligible func(*router.Host) bool) (*router.Host, string, string) {
 	hosted := false
 	localOnly := false
 	for _, g := range guarantees {
@@ -980,6 +1115,9 @@ func (p *Provider) pick(ctx context.Context, model string, guarantees []string, 
 		if leaf, _ := ctx.Value(leafExecutionKey{}).(bool); leaf && (h.Wire == router.WireNative || h.Wire == router.WireRemote) {
 			continue
 		}
+		if eligible != nil && !eligible(h) {
+			continue
+		}
 		if !h.Hosted || hosted && (h.Credential == credential || credential == "" && declared) {
 			allowed = append(allowed, h.Name)
 			byName[h.Name] = h
@@ -987,12 +1125,19 @@ func (p *Provider) pick(ctx context.Context, model string, guarantees []string, 
 	}
 	fresh := false
 	p.survey.Lock()
-	if now := p.cfg.Now(); now.Sub(p.surveyed) >= p.cfg.SurveyAge {
+	if now := p.cfg.Now(); p.cfg.SurveyAge > 0 && now.Sub(p.surveyed) >= p.cfg.SurveyAge {
 		fresh, p.surveyed = true, now
 	}
-	d, observedAt := p.cfg.Router.RouteFor(ctx, router.Request{Model: model, Fresh: fresh, Hosts: &allowed, Profile: profile})
-	states, _, _, _, statesAt := p.cfg.Router.Residency(false)
+	// An empty allowance refuses every host. A nil Hosts field would allow
+	// all hosts, including the ones the planner excluded.
+	if len(allowed) == 0 {
+		ctx = p.cfg.Router.CommittedReadContext(ctx)
+	}
+	d, states, err := p.cfg.Router.RouteWithHostStates(ctx, router.Request{Model: model, Fresh: fresh, Hosts: &allowed, Profile: profile})
 	p.survey.Unlock()
+	if err != nil {
+		return nil, "", "router:unavailable"
+	}
 	switch d.Verdict {
 	case router.Resident, router.WouldLoad, router.Hosted:
 		if h := byName[d.Host]; h != nil {
@@ -1002,10 +1147,8 @@ func (p *Provider) pick(ctx context.Context, model string, guarantees []string, 
 			return h, d.Model, ""
 		}
 	}
-	if statesAt.Equal(observedAt) {
-		if reason := unverifiedEngineReason(d, states, byName, profile); reason != "" {
-			return nil, "", reason
-		}
+	if reason := unverifiedEngineReason(d, states, byName, profile); reason != "" {
+		return nil, "", reason
 	}
 	if reason := unavailableHostReason(d, byName); reason != "" {
 		return nil, "", reason
@@ -1084,7 +1227,7 @@ func (p *Provider) observeProfile(ctx context.Context, subject Subject, id, prof
 	op.observeBegin()
 	// A caller still connected when its page returns holds the handle and
 	// may resume after its own pause; one that left mid-wait has gone.
-	defer func() { op.observeEnd(p.cfg.Now(), ctx.Err() == nil && !page.AtEnd) }()
+	defer func() { p.observeEnd(op, ctx.Err() == nil && !page.AtEnd) }()
 	return op.pageChecked(ctx, cursor, maxDeltas, maxBytes, time.Duration(waitMS)*time.Millisecond, func() error {
 		if p.visibleProfile(subject, id, profile) != op {
 			return errors.New("operation no longer visible")
@@ -1093,15 +1236,19 @@ func (p *Provider) observeProfile(ctx context.Context, subject Subject, id, prof
 	})
 }
 
-// Cancel stops subject's operation and closes its upstream request.
-func (p *Provider) Cancel(subject Subject, id string) wire.Cancellation {
+// Cancel stops subject's operation and closes its upstream request. It waits
+// within ctx, the caller's context, for the operation to finish stopping, and
+// answers unavailable when ctx ends first; the stop stands either way. A
+// cleanup path whose caller has gone passes that caller's ended context and
+// waits for nothing.
+func (p *Provider) Cancel(ctx context.Context, subject Subject, id string) wire.Cancellation {
 	if op := p.visible(subject, id); op != nil && op.chat3 != nil {
 		return wire.Cancellation{Outcome: wire.CancelOutcomeUnknown}
 	}
-	return p.cancelProfile(subject, id, router.ProfileChat)
+	return p.cancelProfile(ctx, subject, id, router.ProfileChat)
 }
 
-func (p *Provider) cancelProfile(subject Subject, id, profile string) wire.Cancellation {
+func (p *Provider) cancelProfile(ctx context.Context, subject Subject, id, profile string) wire.Cancellation {
 	if subject.Account == "" || subject.Program == "" {
 		return wire.Cancellation{Outcome: wire.CancelOutcomeForbidden}
 	}
@@ -1112,20 +1259,20 @@ func (p *Provider) cancelProfile(subject Subject, id, profile string) wire.Cance
 	if op == nil {
 		return wire.Cancellation{Outcome: wire.CancelOutcomeUnknown}
 	}
-	if outcome, ended := op.endedOutcome(); ended {
-		return wire.Cancellation{Outcome: wire.CancelOutcomeEnded, ReplyOutcome: &outcome}
+	if result, ended := op.cancellationResult(false); ended {
+		return result
 	}
 	stopped := op.stop("cancel")
+	if stopped && op.chat3 != nil {
+		p.refreshNativeChatCaller(ctx, op)
+	}
 	select {
 	case <-op.finished:
-	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
 		return wire.Cancellation{Outcome: wire.CancelOutcomeUnavailable}
 	}
-	outcome, _ := op.endedOutcome()
-	if !stopped || outcome != wire.ReplyOutcomeCancelled {
-		return wire.Cancellation{Outcome: wire.CancelOutcomeEnded, ReplyOutcome: &outcome}
-	}
-	return wire.Cancellation{Outcome: wire.CancelOutcomeCancelled, ReplyOutcome: &outcome}
+	result, _ := op.cancellationResult(stopped)
+	return result
 }
 
 func (p *Provider) visible(subject Subject, id string) *operation {
@@ -1142,26 +1289,53 @@ func (p *Provider) visibleProfile(subject Subject, id, profile string) *operatio
 	return op
 }
 
-// watch cancels idle operations and retires ended ones after retention. On
-// its standing clock it decides every running operation again (INF-A6).
+// observeEnd ends one Observe of op. An Observe that leaves op no longer
+// resumable shortens its idle and retention limits, so it wakes the watch to
+// take the earlier deadline.
+func (p *Provider) observeEnd(op *operation, resumable bool) {
+	if op.observeEnd(p.cfg.Now(), resumable) {
+		p.wakeWatch()
+	}
+}
+
+// wakeWatch wakes the watch to take a newly admitted operation's deadlines.
+func (p *Provider) wakeWatch() {
+	select {
+	case p.watchKick <- struct{}{}:
+	default:
+	}
+}
+
+// watch cancels idle operations and retires ended ones after retention. It
+// sleeps until the soonest of those deadlines, and with no operation held it
+// sleeps until one is admitted (wakeWatch). An Observe or an end moves a
+// deadline later, never earlier, so the wake at the earlier one recomputes it;
+// an Observe that ends resumability moves both earlier and wakes it.
+// While an operation runs or awaits admission, the watch decides each again
+// every standingInterval (INF-A6); that wake also takes an operation that
+// ended meanwhile onto its retention.
 func (p *Provider) watch() {
 	defer close(p.done)
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-	standing := time.NewTicker(standingInterval)
-	defer standing.Stop()
+	var timer *time.Timer
+	var wake <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	var standingAt time.Time
 	for {
-		select {
-		case <-p.ctx.Done():
-			return
-		case <-standing.C:
-			p.Recheck(p.ctx)
-			continue
-		case <-tick.C:
+		var next time.Duration
+		armed := false
+		soon := func(wait time.Duration) {
+			if !armed || wait < next {
+				next, armed = wait, true
+			}
 		}
 		now := p.cfg.Now()
 		p.mu.Lock()
-		var idle, stalled []*operation
+		running := len(p.pendingStarts) > 0
+		var idle []*operation
 		ids := make([]string, 0, len(p.ops))
 		for id := range p.ops {
 			ids = append(ids, id)
@@ -1171,13 +1345,18 @@ func (p *Provider) watch() {
 			op := p.ops[id]
 			idleLimit, retention := p.limits(op)
 			if ended, at := op.endedAt(); ended {
-				if now.Sub(at) >= retention {
+				if left := retention - now.Sub(at); left > 0 {
+					soon(left)
+				} else {
 					delete(p.ops, id)
 				}
-			} else if op.idleSince(now) >= idleLimit {
+				continue
+			}
+			running = true
+			if left := idleLimit - op.idleSince(now); left > 0 {
+				soon(left)
+			} else {
 				idle = append(idle, op)
-			} else if op.generationExpired(now) {
-				stalled = append(stalled, op)
 			}
 		}
 		p.mu.Unlock()
@@ -1185,8 +1364,32 @@ func (p *Provider) watch() {
 			idleLimit, _ := p.limits(op)
 			op.stopIdle(now, idleLimit)
 		}
-		for _, op := range stalled {
-			op.stopStalled(now)
+		if running {
+			wall := time.Now()
+			switch {
+			case standingAt.IsZero():
+				standingAt = wall.Add(standingInterval)
+			case !wall.Before(standingAt):
+				p.Recheck(p.ctx)
+				standingAt = time.Now().Add(standingInterval)
+			}
+			soon(time.Until(standingAt))
+		} else {
+			standingAt = time.Time{}
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		timer, wake = nil, nil
+		if armed {
+			timer = time.NewTimer(next)
+			wake = timer.C
+		}
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-p.watchKick:
+		case <-wake:
 		}
 	}
 }

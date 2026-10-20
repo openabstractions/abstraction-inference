@@ -111,6 +111,10 @@ type Journal struct {
 	written  int
 	next     int64
 	now      func() time.Time
+	// appended holds the functions OnAppend added; appendedMu guards it and
+	// is never held while one runs.
+	appendedMu sync.Mutex
+	appended   []*func()
 }
 
 // OpenJournal reads the journal at path, an absolute file the runtime owns. An
@@ -157,8 +161,49 @@ func OpenJournal(path string, capacity int, now func() time.Time) (*Journal, err
 	return j, nil
 }
 
-// Append records r as the next entry.
+// Append records r as the next entry, then runs each OnAppend function once
+// the entry is readable.
 func (j *Journal) Append(r Record) error {
+	before := j.Next()
+	err := j.record(r)
+	if j.Next() != before {
+		j.appendedMu.Lock()
+		hooks := slices.Clone(j.appended)
+		j.appendedMu.Unlock()
+		for _, hook := range hooks {
+			(*hook)()
+		}
+	}
+	return err
+}
+
+// OnAppend adds appended, which runs after each entry Append retains, outside
+// the journal's lock; remove takes it away. operator@1 ObserveOperator wakes
+// on it (INF-P6).
+func (j *Journal) OnAppend(appended func()) (remove func()) {
+	if appended == nil {
+		return func() {}
+	}
+	entry := &appended
+	j.appendedMu.Lock()
+	j.appended = append(j.appended, entry)
+	j.appendedMu.Unlock()
+	return func() {
+		j.appendedMu.Lock()
+		defer j.appendedMu.Unlock()
+		j.appended = slices.DeleteFunc(slices.Clone(j.appended), func(e *func()) bool { return e == entry })
+	}
+}
+
+// Next is the sequence the next entry takes: the journal's end.
+func (j *Journal) Next() int64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.next
+}
+
+// record retains r as the next entry and appends it to the file.
+func (j *Journal) record(r Record) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	routeWord := r.Route

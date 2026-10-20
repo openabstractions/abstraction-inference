@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	"github.com/openabstractions/abstraction-identity/remote"
 	inference "github.com/openabstractions/abstraction-inference/go"
@@ -70,8 +69,8 @@ func TestHostPolicyRefusesNativeAndRemoteBeforeWork(t *testing.T) {
 		} {
 			t.Run(route+"/"+tc.name, func(t *testing.T) {
 				if route == "native" {
-					if err := identity.CanEver(listen.Program); err != nil {
-						t.Skip(err)
+					if programProofUnavailable() {
+						t.Skip("Program proof unavailable")
 					}
 				}
 				model := "fixture-model"
@@ -114,7 +113,7 @@ func TestHostPolicyRefusesNativeAndRemoteBeforeWork(t *testing.T) {
 					done := make(chan error, 1)
 					go func() { done <- h.Serve(ctx) }()
 					defer func() { cancel(); <-done }()
-					transport = listen.FrameClient{Endpoint: endpoint}
+					transport = listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)}
 				} else {
 					spki := []byte("inert receiving-policy fixture")
 					peer := remote.Peer{Certificate: &x509.Certificate{RawSubjectPublicKeyInfo: spki}, Key: sha256.Sum256(spki)}

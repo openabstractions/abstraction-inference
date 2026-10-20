@@ -7,9 +7,11 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	identity "github.com/openabstractions/abstraction-identity"
@@ -19,6 +21,7 @@ import (
 )
 
 type liveGatewayProvider struct {
+	nopChat
 	mu         sync.Mutex
 	request    wire.LiveRequest
 	preflight  wire.LiveRequest
@@ -38,9 +41,11 @@ type liveGatewayProvider struct {
 	// startRefuse, when set, is what StartLive answers with reason
 	// startReason, after adding startAsked to the call's first-use
 	// collector.
-	startRefuse wire.StartOutcome
-	startReason string
-	startAsked  []string
+	startRefuse      wire.StartOutcome
+	startReason      string
+	startAsked       []string
+	beforeStartReply func(context.Context)
+	onCancel         func(context.Context, inference.Subject, string)
 }
 
 func (p *liveGatewayProvider) PreflightLive(_ context.Context, subject inference.Subject, request wire.LiveRequest) wire.Admission {
@@ -55,19 +60,11 @@ func (p *liveGatewayProvider) PreflightLive(_ context.Context, subject inference
 	return wire.Admission{Outcome: wire.StartOutcomeAccepted, Host: "fixture-live", Model: request.Model, IdleMs: p.idleMS}
 }
 
-func (*liveGatewayProvider) Start(context.Context, inference.Subject, wire.Request) wire.Admission {
-	return wire.Admission{Outcome: wire.StartOutcomeUnavailable}
-}
-func (*liveGatewayProvider) Observe(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.DeltaPage {
-	return wire.DeltaPage{Outcome: wire.PageOutcomeUnknown}
-}
-func (*liveGatewayProvider) Cancel(inference.Subject, string) wire.Cancellation {
-	return wire.Cancellation{Outcome: wire.CancelOutcomeUnknown}
-}
 func (p *liveGatewayProvider) StartLive(ctx context.Context, subject inference.Subject, request wire.LiveRequest) wire.Admission {
 	p.mu.Lock()
 	p.subject, p.request = subject, request
 	refuse, reason, asked := p.startRefuse, p.startReason, p.startAsked
+	beforeReply := p.beforeStartReply
 	p.mu.Unlock()
 	p.starts.Add(1)
 	if refuse != 0 {
@@ -75,6 +72,9 @@ func (p *liveGatewayProvider) StartLive(ctx context.Context, subject inference.S
 			inference.AskedFrom(ctx).Add(id)
 		}
 		return wire.Admission{Outcome: refuse, Reason: reason}
+	}
+	if beforeReply != nil {
+		beforeReply(ctx)
 	}
 	return wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: "live-operation"}
 }
@@ -111,8 +111,14 @@ func (p *liveGatewayProvider) ObserveLive(ctx context.Context, _ inference.Subje
 		{Sequence: 3, Kind: wire.DeltaKindEnd, LiveEnd: &wire.LiveReply{Outcome: wire.ReplyOutcomeCompleted, Usage: wire.Usage{Input: 3, Output: 5}}},
 	}, Next: 4, AtEnd: true}
 }
-func (p *liveGatewayProvider) CancelLive(inference.Subject, string) wire.Cancellation {
+func (p *liveGatewayProvider) CancelLive(ctx context.Context, subject inference.Subject, operation string) wire.Cancellation {
 	p.cancels.Add(1)
+	p.mu.Lock()
+	onCancel := p.onCancel
+	p.mu.Unlock()
+	if onCancel != nil {
+		onCancel(ctx, subject, operation)
+	}
 	return wire.Cancellation{Outcome: wire.CancelOutcomeCancelled}
 }
 
@@ -334,8 +340,7 @@ func TestRealtimeGatewayClosesAnIdleConnection(t *testing.T) {
 			if body == nil || body["code"] != "cancelled" {
 				t.Fatalf("idle error = %#v", event)
 			}
-			deadline := time.Now().Add(3 * time.Second)
-			for f.provider.cancels.Load() != test.cancels && time.Now().Before(deadline) {
+			for f.provider.cancels.Load() != test.cancels && t.Context().Err() == nil {
 				time.Sleep(10 * time.Millisecond)
 			}
 			if f.provider.cancels.Load() != test.cancels {
@@ -529,8 +534,14 @@ func TestRealtimeGatewayTerminatesOnLostAuthorityDisconnectAndWindowClose(t *tes
 		name string
 		stop func(*liveGatewayFixture, *websocket.Conn)
 	}{
-		{name: "key revoked", stop: func(f *liveGatewayFixture, _ *websocket.Conn) { f.keyGone.Store(true) }},
-		{name: "peer moved", stop: func(f *liveGatewayFixture, _ *websocket.Conn) { f.bound.revoked.Store(true) }},
+		{name: "key revoked", stop: func(f *liveGatewayFixture, _ *websocket.Conn) {
+			f.keyGone.Store(true)
+			_ = f.window.Recheck(context.Background())
+		}},
+		{name: "peer moved", stop: func(f *liveGatewayFixture, _ *websocket.Conn) {
+			f.bound.revoked.Store(true)
+			_ = f.window.Recheck(context.Background())
+		}},
 		{name: "disconnect", stop: func(_ *liveGatewayFixture, c *websocket.Conn) { _ = c.CloseNow() }},
 		{name: "window close", stop: func(f *liveGatewayFixture, _ *websocket.Conn) { _ = f.window.Close() }},
 	} {
@@ -558,4 +569,343 @@ func TestRealtimeGatewayTerminatesOnLostAuthorityDisconnectAndWindowClose(t *tes
 			}
 		})
 	}
+}
+
+func TestClosedWindowKeepsRouteErrorShapes(t *testing.T) {
+	window := &Window{closed: true}
+	for _, path := range []string{"/api/tags", "/v1/models"} {
+		t.Run(path, func(t *testing.T) {
+			reply := httptest.NewRecorder()
+			window.serveHTTP(reply, httptest.NewRequest(http.MethodGet, path, nil))
+			if reply.Code != http.StatusServiceUnavailable || reply.Header().Get("Connection") != "close" {
+				t.Fatalf("shutdown response: %d %v", reply.Code, reply.Header())
+			}
+			var body struct{ Error json.RawMessage }
+			if err := json.Unmarshal(reply.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if path == "/api/tags" {
+				if string(body.Error) != `"the gateway window is closing"` {
+					t.Fatalf("Ollama error: %s", body.Error)
+				}
+				return
+			}
+			var problem struct{ Code, Message string }
+			if err := json.Unmarshal(body.Error, &problem); err != nil || problem.Code != "unavailable" || problem.Message != "the gateway window is closing" {
+				t.Fatalf("OpenAI error: %s (%v)", body.Error, err)
+			}
+		})
+	}
+}
+
+func TestWindowServeJoinsOrdinaryHandlerAfterClose(t *testing.T) {
+	for _, acceptFailure := range []bool{false, true} {
+		name := "close"
+		if acceptFailure {
+			name = "accept failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
+			defer releaseHandler()
+			window, err := Listen("127.0.0.1:0", Config{
+				Chat: &liveGatewayProvider{}, Account: "account",
+				Bind: func(net.Conn, time.Time) (Bound, error) {
+					return &liveGatewayBound{subject: inference.Subject{Account: "account", Program: "/apps/fixture"}}, nil
+				},
+				Keys: func(context.Context, inference.Subject, string) (Grant, string) {
+					return Grant{}, KeyVerified
+				},
+				Models: func(req context.Context, _ inference.Subject) []string {
+					close(entered)
+					<-req.Done()
+					close(canceled)
+					<-release
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = window.Close() })
+			served := make(chan error, 1)
+			go func() { served <- window.Serve(ctx) }()
+
+			transport := &http.Transport{DisableKeepAlives: true}
+			t.Cleanup(transport.CloseIdleConnections)
+			client := &http.Client{Transport: transport}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+window.Addr().String()+"/v1/models", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer fixture-key")
+			clientDone := make(chan struct{})
+			go func() {
+				defer close(clientDone)
+				if resp, err := client.Do(req); err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			wait := func(signal <-chan struct{}, what string) {
+				t.Helper()
+				select {
+				case <-signal:
+					if ctx.Err() != nil {
+						t.Fatalf("test deadline reached before %s", what)
+					}
+				case <-ctx.Done():
+					t.Fatalf("test deadline reached before %s", what)
+				}
+			}
+			wait(entered, "handler entry")
+
+			stopping := make(chan error, 1)
+			go func() {
+				if acceptFailure {
+					stopping <- window.listeners[0].Close()
+					return
+				}
+				stopping <- window.Close()
+			}()
+			select {
+			case err := <-stopping:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("stop waited for the handler")
+			}
+			wait(canceled, "request cancellation")
+			wait(clientDone, "connection close")
+			select {
+			case err := <-served:
+				t.Fatalf("Serve returned %v while the handler was still running", err)
+			case <-time.After(25 * time.Millisecond):
+			}
+			releaseHandler()
+			select {
+			case err := <-served:
+				if acceptFailure && !errors.Is(err, net.ErrClosed) || !acceptFailure && err != nil {
+					t.Fatalf("Serve returned %v after handler exit", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("Serve did not join the released handler")
+			}
+		})
+	}
+}
+
+// INF-W8: Window.Recheck runs each live session's authority check and
+// returns once every refused session has sent its forbidden error and
+// closed, so a key revoke that calls it ends the session before it
+// returns. A session whose check passes keeps running, and a session that
+// says nothing is never checked on a clock.
+func TestRealtimeWindowRecheckClosesARefusedSessionBeforeItReturns(t *testing.T) {
+	f := newLiveGatewayFixture(t)
+	conn := f.dial(t)
+	assertLiveType(t, readLiveEvent(t, conn), "session.created")
+	writeLiveEvent(t, conn, validLiveSession())
+	assertLiveType(t, readLiveEvent(t, conn), "session.updated")
+	if err := f.window.Recheck(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.provider.cancels.Load() != 0 {
+		t.Fatal("a recheck that passed ended the session")
+	}
+	f.keyGone.Store(true)
+	if err := f.window.Recheck(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The session has stopped by now: its native operation is cancelled
+	// and it has left the window.
+	if f.provider.cancels.Load() != 1 {
+		t.Fatalf("native cancels = %d when Recheck returned, want 1", f.provider.cancels.Load())
+	}
+	f.window.liveMu.Lock()
+	left := len(f.window.live)
+	f.window.liveMu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d sessions still in the window when Recheck returned", left)
+	}
+	event := readLiveEvent(t, conn)
+	assertLiveType(t, event, "error")
+	if detail, _ := event["error"].(map[string]any); detail["code"] != "forbidden" {
+		t.Fatalf("the refused session read %v", event)
+	}
+}
+
+func TestRealtimeWindowRecheckCancelsLateStartInSessionContext(t *testing.T) {
+	f := newLiveGatewayFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	started := make(chan context.Context, 1)
+	releaseStart, releaseCancel := make(chan struct{}), make(chan struct{})
+	type stoppedStart struct {
+		ctx       context.Context
+		subject   inference.Subject
+		operation string
+	}
+	stopped := make(chan stoppedStart, 1)
+	f.provider.mu.Lock()
+	f.provider.beforeStartReply = func(start context.Context) {
+		started <- start
+		select {
+		case <-releaseStart:
+		case <-ctx.Done():
+		}
+	}
+	f.provider.onCancel = func(stop context.Context, subject inference.Subject, operation string) {
+		stopped <- stoppedStart{ctx: stop, subject: subject, operation: operation}
+		select {
+		case <-releaseCancel:
+		case <-ctx.Done():
+		}
+	}
+	f.provider.mu.Unlock()
+
+	conn := f.dial(t)
+	defer conn.CloseNow()
+	assertLiveType(t, readLiveEvent(t, conn), "session.created")
+	writeLiveEvent(t, conn, validLiveSession())
+	var start context.Context
+	select {
+	case start = <-started:
+	case <-ctx.Done():
+		t.Fatal("start did not reach the late reply barrier")
+	}
+	f.window.liveMu.Lock()
+	var session *liveWindowSession
+	for live := range f.window.live {
+		session = live
+	}
+	f.window.liveMu.Unlock()
+	if session == nil {
+		t.Fatal("handler did not register its session")
+	}
+
+	f.keyGone.Store(true)
+	check, stopCheck := context.WithCancel(ctx)
+	defer stopCheck()
+	rechecked := make(chan error, 1)
+	go func() { rechecked <- f.window.Recheck(check) }()
+	select {
+	case <-session.refused:
+	case <-ctx.Done():
+		t.Fatal("Recheck did not refuse the held session")
+	}
+	stopCheck()
+	select {
+	case <-start.Done():
+	case <-ctx.Done():
+		t.Fatal("Recheck did not cancel the original session")
+	}
+	// This context signal comes from Recheck entering stop. Join that same
+	// once-owned stop before letting StartLive return its accepted operation.
+	session.stop()
+	close(releaseStart)
+	select {
+	case result := <-stopped:
+		if result.ctx.Done() != start.Done() || !errors.Is(result.ctx.Err(), context.Canceled) {
+			t.Errorf("late cancellation used a different context, err %v", result.ctx.Err())
+		}
+		if result.subject != f.bound.subject || result.operation != "live-operation" {
+			t.Errorf("late cancellation targeted %v, %q", result.subject, result.operation)
+		}
+	case <-ctx.Done():
+		t.Fatal("late operation was not canceled")
+	}
+	select {
+	case err := <-rechecked:
+		t.Fatalf("Recheck returned %v while cleanup was held", err)
+	default:
+	}
+	close(releaseCancel)
+	select {
+	case err := <-rechecked:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Recheck returned %v, want the caller's cancellation", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Recheck did not join the released session")
+	}
+	select {
+	case <-session.closed:
+	default:
+		t.Error("session is still open after Recheck returned")
+	}
+	if count := f.provider.cancels.Load(); count != 1 {
+		t.Errorf("canceled %d operations, want exactly one", count)
+	}
+}
+
+func TestRealtimeWindowRecheckJoinsRefusedSessionsAfterDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const refusal = "fixture refusal"
+		newSession := func(message string) *liveWindowSession {
+			session := &liveWindowSession{
+				authority: func(context.Context) string { return message },
+				refused:   make(chan string, 1),
+				closed:    make(chan struct{}),
+			}
+			// Simulate completed stop work while the handler still owns closed.
+			// This fixture has no socket or native operation to cancel.
+			session.stopOnce.Do(func() {})
+			return session
+		}
+		first, second, allowed := newSession(refusal), newSession(refusal), newSession("")
+		window := &Window{live: map[*liveWindowSession]struct{}{first: {}, second: {}, allowed: {}}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		returned := make(chan struct{})
+		var result error
+		go func() {
+			result = window.Recheck(ctx)
+			close(returned)
+		}()
+
+		synctest.Wait()
+		for _, session := range []*liveWindowSession{first, second} {
+			select {
+			case message := <-session.refused:
+				if message != refusal {
+					t.Errorf("unexpected refusal %q", message)
+				}
+			default:
+				t.Error("no refusal queued before the deadline")
+			}
+		}
+		select {
+		case message := <-allowed.refused:
+			t.Errorf("allowed session was refused: %q", message)
+		default:
+		}
+
+		assertWaiting := func(remaining int) {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case <-returned:
+				t.Errorf("Recheck returned %v with %d refused handlers still open", result, remaining)
+			default:
+			}
+		}
+		<-ctx.Done()
+		assertWaiting(2)
+		close(first.closed)
+		assertWaiting(1)
+		close(second.closed)
+		synctest.Wait()
+		select {
+		case <-returned:
+			if !errors.Is(result, context.DeadlineExceeded) {
+				t.Errorf("Recheck returned %v after the refused handlers closed", result)
+			}
+		default:
+			t.Error("Recheck still waited after both refused handlers closed")
+			close(allowed.closed)
+		}
+	})
 }

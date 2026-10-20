@@ -1,79 +1,62 @@
 package gateway
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
-	"math"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
-	"github.com/openabstractions/abstraction-inference/go/client"
 )
 
-// errUnsupported is a request field the window cannot express in chat@1.
-// plain, when set, is the message the client reads in place of the reason.
-type errUnsupported struct{ feature, plain string }
-
-func (e errUnsupported) Error() string { return "feature:" + e.feature }
-
-// oaiModeled names the chat completions fields the window translates. Any
-// other top-level field is ignored and named in one log line per request.
+// oaiModeled names the chat completions fields the window carries to chat@3.
 var oaiModeled = map[string]bool{
-	"model": true, "messages": true, "tools": true, "tool_choice": true,
-	"max_tokens": true, "max_completion_tokens": true, "temperature": true,
-	"stop": true, "stream": true, "stream_options": true, "response_format": true, "n": true,
-	"reasoning_effort": true,
+	"model": true, "messages": true, "tools": true, "tool_choice": true, "parallel_tool_calls": true,
+	"max_tokens": true, "max_completion_tokens": true, "temperature": true, "stop": true,
+	"top_p": true, "seed": true, "frequency_penalty": true, "presence_penalty": true,
+	"logprobs": true, "top_logprobs": true, "stream": true, "stream_options": true,
+	"response_format": true, "n": true, "reasoning_effort": true, "prompt_cache_key": true,
 }
 
-// oaiIgnored returns the sorted names of the top-level fields of body that
-// the window does not translate.
-func oaiIgnored(body map[string]json.RawMessage) []string {
-	var names []string
-	for name := range body {
-		if !oaiModeled[name] {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-	return names
-}
+// oaiBookkeeping are client bookkeeping fields the window accepts, ignores
+// and names in one log line (rulings 2026-11-22, 0.9.0 polish tickets).
+var oaiBookkeeping = map[string]bool{"user": true, "metadata": true, "store": true}
 
-// oaiToolChoice reads tool_choice. "auto" and an absent value keep the
-// tools; "none" withholds them from the model. "required" and a named
-// function are unsupported: chat@1 carries no tool choice.
-func oaiToolChoice(raw json.RawMessage) (withhold bool, err error) {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || string(raw) == "null" {
-		return false, nil
-	}
-	const accepted = `the gateway accepts tool_choice "auto" or "none"`
-	var word string
-	if json.Unmarshal(raw, &word) != nil {
-		return false, errUnsupported{"openai/tool_choice:function", "tool_choice naming a function is unsupported: " + accepted}
-	}
-	switch word {
-	case "auto":
-		return false, nil
-	case "none":
-		return true, nil
-	}
-	return false, errUnsupported{"openai/tool_choice:" + word, fmt.Sprintf("tool_choice %q is unsupported: %s", word, accepted)}
+// oaiReasonFields names the client field behind a provider's unsupported
+// reason word.
+var oaiReasonFields = map[string]string{
+	"feature:tool-choice":                    "tool_choice",
+	"feature:strict-tools":                   "tools[].function.strict",
+	"feature:parallel-tools":                 "parallel_tool_calls",
+	"feature:" + inference.FeatureTools:      "tools",
+	"feature:" + inference.FeatureJSONSchema: "response_format",
+	"feature:" + inference.FeatureVision:     "image content",
+	"extension:sampling/top_p":               "top_p",
+	"extension:sampling/seed":                "seed",
+	"extension:sampling/frequency_penalty":   "frequency_penalty",
+	"extension:sampling/presence_penalty":    "presence_penalty",
+	"extension:openai/reasoning_effort":      "reasoning_effort",
 }
 
 type oaiRequest struct {
 	Model               string          `json:"model"`
 	Messages            []oaiMessage    `json:"messages"`
 	Tools               []oaiTool       `json:"tools"`
+	ToolChoice          json.RawMessage `json:"tool_choice"`
+	ParallelToolCalls   *bool           `json:"parallel_tool_calls"`
 	MaxTokens           int64           `json:"max_tokens"`
 	MaxCompletionTokens int64           `json:"max_completion_tokens"`
 	Temperature         *float64        `json:"temperature"`
+	TopP                json.RawMessage `json:"top_p"`
+	Seed                json.RawMessage `json:"seed"`
+	FrequencyPenalty    json.RawMessage `json:"frequency_penalty"`
+	PresencePenalty     json.RawMessage `json:"presence_penalty"`
+	Logprobs            *bool           `json:"logprobs"`
+	TopLogprobs         *int64          `json:"top_logprobs"`
 	Stop                json.RawMessage `json:"stop"`
 	Stream              bool            `json:"stream"`
 	StreamOptions       *struct {
@@ -85,9 +68,9 @@ type oaiRequest struct {
 			Schema json.RawMessage `json:"schema"`
 		} `json:"json_schema"`
 	} `json:"response_format"`
-	N               *int64          `json:"n"`
-	ToolChoice      json.RawMessage `json:"tool_choice"`
-	ReasoningEffort *string         `json:"reasoning_effort"`
+	N               *int64  `json:"n"`
+	ReasoningEffort *string `json:"reasoning_effort"`
+	PromptCacheKey  string  `json:"prompt_cache_key"`
 }
 
 type oaiMessage struct {
@@ -112,34 +95,44 @@ type oaiTool struct {
 		Name        string          `json:"name"`
 		Description string          `json:"description"`
 		Parameters  json.RawMessage `json:"parameters"`
+		Strict      *bool           `json:"strict"`
 	} `json:"function"`
 }
 
-// oaiText reads OpenAI content: a string, null, or an array of parts of which
-// only text parts are expressible without a storage digest.
-func oaiText(raw json.RawMessage) ([]string, error) {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || string(raw) == "null" {
+// oaiContent reads OpenAI content: a string, null, or an array of text and
+// image_url parts. An image_url's data URL becomes an image part naming the
+// digest of its bytes, which images collects for the store.
+func oaiContent(raw json.RawMessage, images *inlineImages) ([]wire.ChatInputPart, error) {
+	if !present(raw) {
 		return nil, nil
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return []string{s}, nil
+		return []wire.ChatInputPart{{Kind: wire.PartKindText, Text: s}}, nil
 	}
 	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		ImageURL json.RawMessage `json:"image_url"`
 	}
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		return nil, errors.New("content is neither a string nor an array of parts")
 	}
-	var out []string
+	var out []wire.ChatInputPart
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
-			out = append(out, p.Text)
-		case "image_url", "input_image", "image":
-			return nil, errUnsupported{feature: inference.FeatureVision}
+			out = append(out, wire.ChatInputPart{Kind: wire.PartKindText, Text: p.Text})
+		case "image_url":
+			part, err := oaiImage(p.ImageURL, images)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, part)
+		case "input_image", "image":
+			return nil, unsupported(p.Type + " content")
+		case "input_audio", "file":
+			return nil, unsupported(p.Type + " content")
 		default:
 			return nil, fmt.Errorf("content part type %q", p.Type)
 		}
@@ -147,80 +140,175 @@ func oaiText(raw json.RawMessage) ([]string, error) {
 	return out, nil
 }
 
-func textParts(texts []string) []wire.Part {
-	parts := make([]wire.Part, 0, len(texts))
-	for _, t := range texts {
-		parts = append(parts, wire.Part{Kind: wire.PartKindText, Text: t})
+// oaiImage reads an image_url: an object with a url and an optional detail,
+// or the url alone. The model sees the whole image, which is detail auto and
+// high; detail low is refused.
+func oaiImage(raw json.RawMessage, images *inlineImages) (wire.ChatInputPart, error) {
+	var image struct {
+		URL    string `json:"url"`
+		Detail string `json:"detail"`
 	}
-	return parts
+	if json.Unmarshal(raw, &image.URL) != nil {
+		if err := json.Unmarshal(raw, &image); err != nil {
+			return wire.ChatInputPart{}, errors.New("image_url is neither an object nor a URL")
+		}
+	}
+	switch image.Detail {
+	case "", "auto", "high":
+	default:
+		return wire.ChatInputPart{}, unsupported(fmt.Sprintf("image_url.detail %q", image.Detail))
+	}
+	data, err := dataURL("image_url", image.URL)
+	if err != nil {
+		return wire.ChatInputPart{}, err
+	}
+	return images.part("image_url", data)
 }
 
-func milli(t float64) *wire.Temperature {
-	return &wire.Temperature{Milli: int64(math.Round(t * 1000))}
+// partTexts is the text of parts, refusing an image where the role takes
+// text only.
+func partTexts(parts []wire.ChatInputPart, role string) ([]string, error) {
+	var texts []string
+	for _, p := range parts {
+		if p.Kind == wire.PartKindImage {
+			return nil, unsupported("image content in a " + role + " message")
+		}
+		texts = append(texts, p.Text)
+	}
+	return texts, nil
 }
 
-// fromOpenAI translates a chat completions request into chat@1.
-func fromOpenAI(in oaiRequest) (wire.Request, error) {
-	req := wire.Request{Model: in.Model, Messages: []wire.Message{}}
+// oaiToolChoice reads tool_choice. "none" withholds the tools from the
+// model; every other choice travels as chat@3's tool choice, which the
+// provider serves or refuses for the chosen model.
+func oaiToolChoice(raw json.RawMessage) (choice *wire.ChatToolChoice, withhold bool, err error) {
+	if !present(raw) {
+		return nil, false, nil
+	}
+	var word string
+	if json.Unmarshal(raw, &word) == nil {
+		switch word {
+		case "auto":
+			return &wire.ChatToolChoice{Kind: wire.ChatToolChoiceKindAuto}, false, nil
+		case "none":
+			return nil, true, nil
+		case "required":
+			return &wire.ChatToolChoice{Kind: wire.ChatToolChoiceKindRequired}, false, nil
+		}
+		return nil, false, unsupported(fmt.Sprintf("tool_choice %q", word))
+	}
+	var named struct {
+		Type     string `json:"type"`
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if json.Unmarshal(raw, &named) != nil || named.Type != "function" || named.Function.Name == "" {
+		return nil, false, unsupported("tool_choice")
+	}
+	return &wire.ChatToolChoice{Kind: wire.ChatToolChoiceKindNamed, Name: named.Function.Name}, false, nil
+}
+
+// fromOpenAI translates a chat completions request into chat@3, with the
+// images its user messages carry. Every field it reads reaches the provider;
+// a field it cannot carry is unsupported.
+func fromOpenAI(in oaiRequest) (wire.RequestV3, []inlineImage, error) {
+	var images inlineImages
+	req, err := fromOpenAIInto(in, &images)
+	return req, images.list, err
+}
+
+func fromOpenAIInto(in oaiRequest, images *inlineImages) (wire.RequestV3, error) {
+	req := wire.RequestV3{Target: wire.ChatTarget{Model: in.Model}}
+	c := &req.Content
 	if in.N != nil && *in.N != 1 {
-		return req, errUnsupported{feature: "openai/n"}
+		return req, unsupported("n other than 1")
+	}
+	if in.Logprobs != nil && *in.Logprobs {
+		return req, unsupported("logprobs")
+	}
+	if in.TopLogprobs != nil && *in.TopLogprobs != 0 {
+		return req, unsupported("top_logprobs")
 	}
 	for _, m := range in.Messages {
-		texts, err := oaiText(m.Content)
+		content, err := oaiContent(m.Content, images)
+		if err != nil {
+			return req, err
+		}
+		if m.Role == "user" {
+			if len(content) == 0 {
+				content = textParts(nil)
+			}
+			c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleUser, Parts: content})
+			continue
+		}
+		texts, err := partTexts(content, m.Role)
 		if err != nil {
 			return req, err
 		}
 		switch m.Role {
 		case "system", "developer":
-			req.Messages = append(req.Messages, wire.Message{Role: wire.RoleSystem, Parts: textParts(texts)})
-		case "user":
-			req.Messages = append(req.Messages, wire.Message{Role: wire.RoleUser, Parts: textParts(texts)})
+			c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleSystem, Parts: textParts(texts)})
 		case "assistant":
-			parts := textParts(texts)
+			// A reasoning trace the client returns is not history: the
+			// service echoes the server's own (INF-Q9).
+			var parts []wire.ChatInputPart
+			for _, t := range texts {
+				parts = append(parts, wire.ChatInputPart{Kind: wire.PartKindText, Text: t})
+			}
 			for _, call := range m.ToolCalls {
-				parts = append(parts, wire.Part{Kind: wire.PartKindToolCall, CallID: call.ID, Name: call.Function.Name, Arguments: call.Function.Arguments})
+				parts = append(parts, wire.ChatInputPart{Kind: wire.PartKindToolCall, CallID: call.ID, Name: call.Function.Name, Arguments: call.Function.Arguments})
 			}
 			if len(parts) == 0 {
-				parts = []wire.Part{{Kind: wire.PartKindText}}
+				parts = textParts(nil)
 			}
-			req.Messages = append(req.Messages, wire.Message{Role: wire.RoleAssistant, Parts: parts})
+			c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleAssistant, Parts: parts})
 		case "tool":
-			req.Messages = append(req.Messages, wire.Message{Role: wire.RoleTool, Parts: []wire.Part{{Kind: wire.PartKindToolResult, CallID: m.ToolCallID, Text: strings.Join(texts, "")}}})
+			c.Messages = append(c.Messages, wire.ChatMessage{Role: wire.RoleTool, Parts: []wire.ChatInputPart{{Kind: wire.PartKindToolResult, CallID: m.ToolCallID, Text: strings.Join(texts, "")}}})
 		default:
 			return req, fmt.Errorf("message role %q", m.Role)
 		}
 	}
-	withhold, err := oaiToolChoice(in.ToolChoice)
+	choice, withhold, err := oaiToolChoice(in.ToolChoice)
 	if err != nil {
 		return req, err
 	}
-	tools := in.Tools
-	if withhold {
-		tools = nil
-	}
-	for _, t := range tools {
-		if t.Type != "function" {
-			return req, fmt.Errorf("tool type %q", t.Type)
+	if !withhold {
+		for _, t := range in.Tools {
+			if t.Type != "function" {
+				return req, unsupported(fmt.Sprintf("tool type %q", t.Type))
+			}
+			params := string(t.Function.Parameters)
+			if !present(t.Function.Parameters) {
+				params = `{"type":"object","properties":{}}`
+			}
+			c.Tools = append(c.Tools, wire.ChatTool{Name: t.Function.Name, Description: t.Function.Description, Parameters: params, Strict: t.Function.Strict})
 		}
-		params := string(t.Function.Parameters)
-		if params == "" || params == "null" {
-			params = `{"type":"object","properties":{}}`
+		if choice != nil {
+			options(c).ToolChoice = choice
 		}
-		req.Tools = append(req.Tools, wire.Tool{Name: t.Function.Name, Description: t.Function.Description, Parameters: params})
+		if in.ParallelToolCalls != nil {
+			options(c).ParallelTools = in.ParallelToolCalls
+		}
 	}
-	options := wire.Options{MaxOutput: in.MaxTokens}
 	if in.MaxCompletionTokens > 0 {
-		options.MaxOutput = in.MaxCompletionTokens
+		options(c).MaxOutput = in.MaxCompletionTokens
+	} else if in.MaxTokens != 0 {
+		options(c).MaxOutput = in.MaxTokens
 	}
 	if in.Temperature != nil {
-		options.Temperature = milli(*in.Temperature)
+		options(c).Temperature = milli(*in.Temperature)
 	}
-	if stop := bytes.TrimSpace(in.Stop); len(stop) > 0 && string(stop) != "null" {
+	if present(in.Stop) {
 		var one string
-		if json.Unmarshal(stop, &one) == nil {
-			options.Stop = []string{one}
-		} else if err := json.Unmarshal(stop, &options.Stop); err != nil {
+		var many []string
+		if json.Unmarshal(in.Stop, &one) == nil {
+			many = []string{one}
+		} else if err := json.Unmarshal(in.Stop, &many); err != nil {
 			return req, errors.New("stop is neither a string nor an array of strings")
+		}
+		if len(many) > 0 {
+			options(c).Stop = many
 		}
 	}
 	if f := in.ResponseFormat; f != nil {
@@ -228,142 +316,193 @@ func fromOpenAI(in oaiRequest) (wire.Request, error) {
 		case "", "text":
 		case "json_object":
 			// JSON mode is the schema every JSON object meets.
-			options.JSONSchema = `{"type":"object"}`
+			options(c).JSONSchema = `{"type":"object"}`
 		case "json_schema":
-			if f.JSONSchema == nil || len(f.JSONSchema.Schema) == 0 {
+			if f.JSONSchema == nil || !present(f.JSONSchema.Schema) {
 				return req, errors.New("response_format json_schema without a schema")
 			}
-			options.JSONSchema = string(f.JSONSchema.Schema)
+			options(c).JSONSchema = string(f.JSONSchema.Schema)
 		default:
-			return req, errUnsupported{feature: "openai/response_format:" + f.Type}
+			return req, unsupported(fmt.Sprintf("response_format %q", f.Type))
 		}
 	}
-	if options.MaxOutput != 0 || options.Temperature != nil || len(options.Stop) > 0 || options.JSONSchema != "" {
-		req.Options = &options
-	}
 	if e := in.ReasoningEffort; e != nil && *e != "" {
-		// An optional extension: a wire that maps it sends it, and the rest
-		// serve the request without it (INF-W7).
-		req.Extensions = map[string]string{"openai/reasoning_effort": *e}
+		if effort, ok := wire.ParseChatReasoningEffort(*e); ok {
+			options(c).Reasoning = &wire.ChatReasoning{Effort: effort}
+		} else {
+			// A host's own word travels as its native extension, required:
+			// a model that does not take it refuses the request (INF-Q11).
+			c.Extensions = map[string]string{"openai/reasoning_effort": *e}
+			c.RequiredExtensions = []string{"openai/reasoning_effort"}
+		}
+	}
+	for _, s := range []struct {
+		field   string
+		raw     json.RawMessage
+		integer bool
+	}{{"top_p", in.TopP, false}, {"seed", in.Seed, true}, {"frequency_penalty", in.FrequencyPenalty, false}, {"presence_penalty", in.PresencePenalty, false}} {
+		if err := sampling(c, s.field, s.raw, s.integer); err != nil {
+			return req, err
+		}
+	}
+	// prompt_cache_key is the client's cache affinity label: chat@3's
+	// conversation. A key chat@3 cannot carry keeps the account and program
+	// partition without affinity.
+	if key := in.PromptCacheKey; key != "" && len(key) <= 128 && utf8.ValidString(key) && !strings.ContainsFunc(key, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		req.Conversation = key
 	}
 	return req, nil
 }
 
-func openAIFinish(reason wire.StopReason) string {
-	switch reason {
-	case wire.StopReasonMaxOutput:
+func openAIFinish(reason *wire.FinishReason) string {
+	if reason == nil {
+		return "stop"
+	}
+	switch *reason {
+	case wire.FinishReasonLength, wire.FinishReasonContextWindow:
 		return "length"
-	case wire.StopReasonToolCalls:
+	case wire.FinishReasonToolCalls:
 		return "tool_calls"
-	case wire.StopReasonContentFilter:
+	case wire.FinishReasonContentFilter, wire.FinishReasonModelRefusal:
 		return "content_filter"
 	}
 	return "stop"
 }
 
-func openAIUsage(u wire.Usage) map[string]any {
-	out := map[string]any{"prompt_tokens": u.Input, "completion_tokens": u.Output, "total_tokens": u.Input + u.Output}
-	if u.Cached > 0 {
-		out["prompt_tokens_details"] = map[string]any{"cached_tokens": u.Cached}
+func openAIUsage(u wire.ChatUsage) map[string]any {
+	in, out := usageCount(u.Input), usageCount(u.Output)
+	usage := map[string]any{"prompt_tokens": in, "completion_tokens": out, "total_tokens": in + out}
+	if cached := usageCount(u.CacheRead); cached > 0 {
+		usage["prompt_tokens_details"] = map[string]any{"cached_tokens": cached}
 	}
-	return out
+	if u.Reasoning != nil {
+		usage["completion_tokens_details"] = map[string]any{"reasoning_tokens": *u.Reasoning}
+	}
+	return usage
 }
 
 // badRequest answers a request the window cannot translate. An unsupported
-// feature is recorded like a provider refusal of the same word.
+// field is recorded and answered as the provider's unsupported refusal.
 func (w *Window) badRequest(rw http.ResponseWriter, b Bound, model string, err error) {
-	var unsupported errUnsupported
-	outcome, reason := "invalid", "window:"+err.Error()
-	if errors.As(err, &unsupported) {
-		outcome, reason = "unsupported_feature", unsupported.Error()
+	w.requestRefusal(b, model, err).write(rw)
+}
+
+// requestRefusal records and returns the answer to a request the window
+// cannot translate (badRequest).
+func (w *Window) requestRefusal(b Bound, model string, err error) refusal {
+	var unsupportedField errUnsupported
+	outcome, reason := wire.ChatStartOutcomeInvalid.String(), "window:"+err.Error()
+	if errors.As(err, &unsupportedField) {
+		outcome, reason = wire.ChatStartOutcomeUnsupported.String(), unsupportedField.Error()
 	}
 	subject := b.Subject()
-	w.record(inference.Record{Rung: b.Rung(), Account: subject.Account, Program: subject.Program, Model: model, Outcome: outcome, Reason: reason})
+	w.record(inference.Record{ChatVersion: 3, Rung: b.Rung(), Account: subject.Account, Program: subject.Program, Model: model, Outcome: outcome, Reason: reason})
 	answer := refusalOf(outcome, reason)
-	if unsupported.plain != "" {
-		answer.message = unsupported.plain
+	if unsupportedField.fields != nil {
+		answer.message = unsupportedField.message()
 	}
-	answer.write(rw)
+	return answer
+}
+
+func (w *Window) writeOpenAIServiceError(rw http.ResponseWriter, code wire.ServiceErrorCode) {
+	word := string(code)
+	status, known := ipcE2HTTPStatus(word)
+	if !known {
+		w.report(errors.New("gateway: unrecognized native chat service error"))
+		word = string(wire.ServiceErrorCodeInternal)
+		status = ipcE2InternalHTTPStatus
+	}
+	writeError(rw, status, word, "the inference provider did not complete the request")
 }
 
 func (w *Window) openAIChat(rw http.ResponseWriter, r *http.Request, b Bound, grant Grant) {
 	var body json.RawMessage
-	if !w.readBody(rw, r, b, &body) {
+	if !w.readBodyWithin(rw, r, b, &body, maxChatBodyBytes) {
 		return
 	}
 	var in oaiRequest
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &in); err != nil {
-		writeError(rw, http.StatusBadRequest, "invalid", "the request body is not a chat completions request: "+err.Error())
-		return
-	}
 	if err := json.Unmarshal(body, &fields); err != nil {
 		writeError(rw, http.StatusBadRequest, "invalid", "the request body is not a JSON object: "+err.Error())
 		return
 	}
-	req, err := fromOpenAI(in)
+	if err := json.Unmarshal(body, &in); err != nil {
+		writeError(rw, http.StatusBadRequest, "invalid", "the request body is not a chat completions request: "+err.Error())
+		return
+	}
+	kept, unknown := topFields(fields, oaiModeled, oaiBookkeeping)
+	if len(unknown) > 0 {
+		w.badRequest(rw, b, in.Model, unsupported(unknown...))
+		return
+	}
+	req, images, err := fromOpenAI(in)
 	if err != nil {
 		w.badRequest(rw, b, in.Model, err)
 		return
 	}
-	if ignored := oaiIgnored(fields); len(ignored) > 0 {
-		// Names only: a field's value can carry the caller's data.
-		log.Printf("inference gateway: chat completions request from %s for model %q ignored fields: %s",
-			b.Subject().Program, in.Model, strings.Join(ignored, ", "))
-	}
-	admission := w.start(r, b, grant, req)
-	if admission.Outcome != wire.StartOutcomeAccepted {
-		refusalOf(admission.Outcome.String(), admission.Reason).write(rw)
+	logBookkeeping("chat completions", b, in.Model, kept)
+	admission, stored := w.startChat(r, b, grant, req, images)
+	if !w.answerAdmission(rw, b, in.Model, admission, stored, oaiReasonFields) {
 		return
 	}
-	id := "chatcmpl-" + admission.Operation
+	id := "chatcmpl-" + admission.Request
 	created := time.Now().Unix()
 	if !in.Stream {
-		var fold client.Fold
-		end, ok := w.observe(r, b, admission.Operation, func(d wire.Delta) bool { fold.Add(d); return true })
+		reply, code, ok := w.foldOpenAIChat(r, b, in.Model, admission.Request)
 		if !ok {
 			return
 		}
-		if end.Outcome != wire.ReplyOutcomeCompleted {
-			refusalOf(end.Outcome.String(), end.Reason).write(rw)
+		if reply.Result.Outcome != wire.ChatResultOutcomeCompleted {
+			if code != "" {
+				w.writeOpenAIServiceError(rw, code)
+			} else {
+				resultRefusal(&reply.Result).write(rw)
+			}
 			return
 		}
-		reply, _ := fold.Reply()
 		message := map[string]any{"role": "assistant", "content": nil}
-		var text strings.Builder
+		var text, reasoning, refused strings.Builder
 		var calls []map[string]any
-		for _, part := range reply.Message.Parts {
+		for _, part := range reply.Blocks {
 			switch part.Kind {
-			case wire.PartKindText:
+			case wire.ChatPartKindText:
 				//unchecked: strings.Builder.WriteString never returns a non-nil error
 				text.WriteString(part.Text)
-			case wire.PartKindToolCall:
+			case wire.ChatPartKindReasoning, wire.ChatPartKindReasoningSummary:
+				//unchecked: strings.Builder.WriteString never returns a non-nil error
+				reasoning.WriteString(part.Text)
+			case wire.ChatPartKindModelRefusal:
+				//unchecked: strings.Builder.WriteString never returns a non-nil error
+				refused.WriteString(part.Text)
+			case wire.ChatPartKindToolCall:
 				calls = append(calls, map[string]any{"id": part.CallID, "type": "function", "function": map[string]any{"name": part.Name, "arguments": part.Arguments}})
 			}
 		}
-		if text.Len() > 0 || len(calls) == 0 {
+		if text.Len() > 0 || (len(calls) == 0 && refused.Len() == 0) {
 			message["content"] = text.String()
+		}
+		if reasoning.Len() > 0 {
+			message["reasoning_content"] = reasoning.String()
+		}
+		if refused.Len() > 0 {
+			message["refusal"] = refused.String()
 		}
 		if len(calls) > 0 {
 			message["tool_calls"] = calls
 		}
 		rw.Header().Set("Content-Type", "application/json")
 		//unchecked: terminal write of the response; headers and status are already committed and this package has no logger to report a write failure to (matches writeError and the other Encode calls in this package)
-		json.NewEncoder(rw).Encode(map[string]any{"id": id, "object": "chat.completion", "created": created, "model": reply.Model,
-			"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": openAIFinish(reply.StopReason)}},
-			"usage":   openAIUsage(reply.Usage)})
+		json.NewEncoder(rw).Encode(map[string]any{"id": id, "object": "chat.completion", "created": created, "model": admission.Model,
+			"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": openAIFinish(reply.Result.FinishReason)}},
+			"usage":   openAIUsage(reply.Result.Usage)})
 		return
 	}
 	flusher, _ := rw.(http.Flusher)
 	rw.Header().Set("Content-Type", "text/event-stream")
 	rw.Header().Set("Cache-Control", "no-cache")
 	rw.WriteHeader(http.StatusOK)
-	send := func(v any) bool {
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return false
-		}
-		if _, err := fmt.Fprintf(rw, "data: %s\n\n", raw); err != nil {
+	write := func(frame string) bool {
+		if _, err := fmt.Fprint(rw, frame); err != nil {
 			return false
 		}
 		if flusher != nil {
@@ -371,48 +510,83 @@ func (w *Window) openAIChat(rw http.ResponseWriter, r *http.Request, b Bound, gr
 		}
 		return true
 	}
+	send := func(v any) bool {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return false
+		}
+		return write("data: " + string(raw) + "\n\n")
+	}
 	chunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": admission.Model,
 			"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
 	}
 	if !send(chunk(map[string]any{"role": "assistant", "content": ""}, nil)) {
-		w.cfg.Chat.Cancel(b.Subject(), admission.Operation)
+		w.cfg.Chat.CancelV3(r.Context(), b.Subject(), admission.Request)
 		return
 	}
+	// Load progress travels as SSE comments, which every parser skips. Until
+	// the first output it is repeated after each silent wait, so a client
+	// that times out on a silent read keeps the request (INF-W12).
+	progress, answered := "", false
 	toolIndex := map[int64]int{}
-	end, ok := w.observe(r, b, admission.Operation, func(d wire.Delta) bool {
-		if d.Kind != wire.DeltaKindPart || d.Part == nil {
+	end, ok := w.observeChat(r, b, in.Model, admission.Request, streamWaitMS, func(e wire.ChatEvent) bool {
+		switch {
+		case e.Kind == wire.ChatEventKindProgress && e.Progress != nil:
+			progress = ": " + progressLine(e.Progress) + "\n\n"
+			return write(progress)
+		case e.Kind != wire.ChatEventKindPart || e.Part == nil:
 			return true
 		}
-		switch d.Part.Kind {
-		case wire.PartKindText:
-			return send(chunk(map[string]any{"content": d.Part.Text}, nil))
-		case wire.PartKindToolCall:
-			index, seen := toolIndex[d.Index]
-			call := map[string]any{"function": map[string]any{"arguments": d.Part.Arguments}}
+		answered = true
+		p := e.Part
+		switch p.Kind {
+		case wire.ChatPartKindText:
+			if p.Text == "" {
+				return true
+			}
+			return send(chunk(map[string]any{"content": p.Text}, nil))
+		case wire.ChatPartKindReasoning, wire.ChatPartKindReasoningSummary:
+			if p.Text == "" {
+				return true
+			}
+			return send(chunk(map[string]any{"reasoning_content": p.Text}, nil))
+		case wire.ChatPartKindModelRefusal:
+			if p.Text == "" {
+				return true
+			}
+			return send(chunk(map[string]any{"refusal": p.Text}, nil))
+		case wire.ChatPartKindToolCall:
+			index, seen := toolIndex[p.Block]
+			call := map[string]any{"function": map[string]any{"arguments": p.Arguments}}
 			if !seen {
 				index = len(toolIndex)
-				toolIndex[d.Index] = index
-				call["id"], call["type"] = d.Part.CallID, "function"
-				call["function"].(map[string]any)["name"] = d.Part.Name
+				toolIndex[p.Block] = index
+				call["id"], call["type"] = p.CallID, "function"
+				call["function"].(map[string]any)["name"] = p.Name
+			} else if p.Arguments == "" {
+				return true
 			}
 			call["index"] = index
 			return send(chunk(map[string]any{"tool_calls": []any{call}}, nil))
 		}
 		return true
+	}, func() bool {
+		if answered || progress == "" {
+			return true
+		}
+		return write(progress)
 	})
 	if !ok {
 		return
 	}
-	if end.Outcome != wire.ReplyOutcomeCompleted {
-		send(refusalOf(end.Outcome.String(), end.Reason).body())
+	if end.Outcome != wire.ChatResultOutcomeCompleted {
+		send(resultRefusal(end).body())
 	} else {
-		send(chunk(map[string]any{}, openAIFinish(end.StopReason)))
+		send(chunk(map[string]any{}, openAIFinish(end.FinishReason)))
 		if in.StreamOptions != nil && in.StreamOptions.IncludeUsage {
-			send(map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": end.Model, "choices": []any{}, "usage": openAIUsage(end.Usage)})
+			send(map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": admission.Model, "choices": []any{}, "usage": openAIUsage(end.Usage)})
 		}
 	}
-	if _, err := fmt.Fprint(rw, "data: [DONE]\n\n"); err == nil && flusher != nil {
-		flusher.Flush()
-	}
+	write("data: [DONE]\n\n")
 }

@@ -11,8 +11,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
+	"unicode/utf8"
 
+	"github.com/openabstractions/abstraction-facade/go-core/redact"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
 )
@@ -29,22 +30,19 @@ type adapter interface {
 
 type wireAdapterDeclaration struct {
 	chat  adapter
-	stall time.Duration
 	relay bool
 }
 
 // One declaration per router wire_kinds member, plus the native IPC binding.
-// Generation's stall belongs to its wire adapter (Architect Codex 268).
-// Longer provider bounds must cite documented provider behaviour here.
 var wireAdapters = map[string]wireAdapterDeclaration{
-	router.WireOpenAICompatible:     {chat: openAI{}, stall: defaultGenerationStall},
-	router.WireAnthropicMessages:    {chat: anthropic{}, stall: defaultGenerationStall},
-	router.WireDeepgramPrerecorded:  {stall: defaultGenerationStall},
-	router.WireElevenLabsStream:     {stall: defaultGenerationStall},
-	router.WireStabilityV2Beta:      {stall: defaultGenerationStall},
-	router.WireFalQueue:             {stall: defaultGenerationStall},
-	router.WireReplicatePredictions: {stall: defaultGenerationStall},
-	router.WireOpenAIRealtime:       {stall: defaultGenerationStall},
+	router.WireOpenAICompatible:     {chat: openAI{}},
+	router.WireAnthropicMessages:    {chat: anthropic{}},
+	router.WireDeepgramPrerecorded:  {},
+	router.WireElevenLabsStream:     {},
+	router.WireStabilityV2Beta:      {},
+	router.WireFalQueue:             {},
+	router.WireReplicatePredictions: {},
+	router.WireOpenAIRealtime:       {},
 	router.WireRemote:               {chat: remoteChat{}, relay: true},
 	router.WireNative:               {chat: nativeChat{}, relay: true},
 }
@@ -114,6 +112,10 @@ func post(ctx context.Context, client *http.Client, address string, body any, he
 		r := failed(wire.ReplyOutcomeInvalid, "upstream:encoding")
 		return nil, &r
 	}
+	return postEncoded(ctx, client, address, raw, headers, nil)
+}
+
+func postEncoded(ctx context.Context, client *http.Client, address string, raw []byte, headers map[string]string, diagnostic *string) (*http.Response, *wire.Reply) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, bytes.NewReader(raw))
 	if err != nil {
 		r := failed(wire.ReplyOutcomeUnavailable, "upstream:address")
@@ -132,14 +134,11 @@ func post(ctx context.Context, client *http.Client, address string, body any, he
 	}
 	postResponse(ctx, resp)
 	if resp.StatusCode != http.StatusOK {
-		// The body is read only to recognise a context-window refusal and its
-		// two numbers (INF-Q7); nothing else from it is kept.
-		//unchecked: a short or failed read leaves the status-code outcome below
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBody+1))
+		defer clear(body)
 		//unchecked: cleanup before returning the more specific status-code error
 		resp.Body.Close()
 		window, input, overflow := contextOverflow(body)
-		clear(body)
 		if overflow && resp.StatusCode != http.StatusTooManyRequests {
 			r := overflowed(window, input)
 			return nil, &r
@@ -148,10 +147,64 @@ func post(ctx context.Context, client *http.Client, address string, body any, he
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			outcome = wire.ReplyOutcomeUnavailable
 		}
+		if diagnostic != nil && readErr == nil {
+			*diagnostic = upstreamDiagnostic(body, headers)
+		}
 		r := failed(outcome, "upstream:"+strconv.Itoa(resp.StatusCode))
 		return nil, &r
 	}
 	return resp, nil
+}
+
+const maxUpstreamErrorBody = 64 << 10
+
+// upstreamDiagnostic projects provider error text for the owning caller.
+// The provider can echo submitted credentials, including values whose
+// spelling alone does not identify them as credentials.
+func upstreamDiagnostic(raw []byte, headers map[string]string) string {
+	if len(raw) > maxUpstreamErrorBody {
+		return ""
+	}
+	var envelope struct {
+		Error   json.RawMessage
+		Message string
+	}
+	var message string
+	if json.Unmarshal(raw, &envelope) == nil {
+		message = envelope.Message
+		if len(envelope.Error) > 0 {
+			var nested struct{ Message string }
+			if json.Unmarshal(envelope.Error, &nested) == nil && nested.Message != "" {
+				message = nested.Message
+			} else if message == "" {
+				_ = json.Unmarshal(envelope.Error, &message)
+			}
+		}
+	} else if json.Unmarshal(raw, &message) != nil {
+		text := bytes.TrimSpace(raw)
+		if len(text) > 0 && !bytes.ContainsRune([]byte("{[\""), rune(text[0])) &&
+			utf8.Valid(text) && strings.HasPrefix(http.DetectContentType(text), "text/plain;") {
+			message = string(text)
+		}
+	}
+	return redact.LineWithSecrets(message, 1024, appliedCredentialValues(headers))
+}
+
+func appliedCredentialValues(headers map[string]string) []string {
+	var values []string
+	for name, value := range headers {
+		if value == "" {
+			continue
+		}
+		values = append(values, value)
+		if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Proxy-Authorization") {
+			trimmed := strings.Trim(value, " \t")
+			if separator := strings.IndexAny(trimmed, " \t"); separator >= 0 {
+				values = append(values, strings.TrimLeft(trimmed[separator:], " \t"))
+			}
+		}
+	}
+	return values
 }
 
 // events reads server-sent events, calling fn with each event name and data

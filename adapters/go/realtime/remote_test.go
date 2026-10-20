@@ -342,7 +342,7 @@ func TestLiveRemoteCancelPropagates(t *testing.T) {
 	if got := f.local.AppendLive(context.Background(), f.localCaller, admission.Operation, 0, make([]byte, 9600)); got.Outcome != wire.LiveInputOutcomeAccepted {
 		t.Fatal(got)
 	}
-	cancelled := f.local.CancelLive(f.localCaller, admission.Operation)
+	cancelled := f.local.CancelLive(context.Background(), f.localCaller, admission.Operation)
 	if cancelled.Outcome != wire.CancelOutcomeCancelled {
 		t.Fatalf("cancel = %+v", cancelled)
 	}

@@ -30,6 +30,7 @@ type chat3UpstreamResult struct {
 	Cost         *wire.Cost
 	StopSequence *string
 	Cause        string
+	Diagnostic   string
 	Err          error
 	RetryAfterMs *int64
 }
@@ -265,8 +266,8 @@ func runChat3OpenAI(ctx context.Context, client *http.Client, host *router.Host,
 	ctx = chat3ObserveRetry(ctx, sink, &retry)
 	body := chat3OpenAIBody(model, req, options, tools, images)
 	chat3ApplyReasoning(ctx, body)
-	chat3ApplyReplay(ctx, router.WireOpenAICompatible, req, body, images)
-	resp, refused := chat3Post(ctx, client, host.ChatURL(), body, headers)
+	chat3ApplyReplay(ctx, router.WireOpenAICompatible, req, body, images, anthropicCacheControls{})
+	resp, refused := chat3Post(ctx, client, host.ChatURL(), body, headers, &r.Diagnostic)
 	if refused != nil {
 		r.Cause = refused.Reason
 		if refused.Outcome == wire.ReplyOutcomeUnavailable {
@@ -320,6 +321,7 @@ func runChat3OpenAI(ctx context.Context, client *http.Client, host *router.Host,
 		}
 		if len(c.Error) > 0 && string(c.Error) != "null" {
 			r.Cause = "upstream:error"
+			r.Diagnostic = upstreamDiagnostic(c.Error, headers)
 			return false
 		}
 		for _, choice := range c.Choices {
@@ -426,8 +428,18 @@ func runChat3Anthropic(ctx context.Context, client *http.Client, host *router.Ho
 	}
 	body := chat3AnthropicBody(model, req, options, tools, images)
 	chat3ApplyReasoning(ctx, body)
-	chat3ApplyReplay(ctx, router.WireAnthropicMessages, req, body, images)
-	resp, refused := chat3Post(ctx, client, host.ChatURL(), body, with)
+	var cache anthropicCacheControls
+	if raw, present := req.Extensions[anthropicCacheExtension]; present {
+		var ok bool
+		cache, ok = readAnthropicCacheControls(raw)
+		if !ok {
+			r.Cause = "extension:" + anthropicCacheExtension
+			return r
+		}
+		cache.applyBody(body, req.Messages)
+	}
+	chat3ApplyReplay(ctx, router.WireAnthropicMessages, req, body, images, cache)
+	resp, refused := chat3Post(ctx, client, host.ChatURL(), body, with, &r.Diagnostic)
 	clear(with)
 	if refused != nil {
 		r.Cause = refused.Reason
@@ -609,6 +621,7 @@ func runChat3Anthropic(ctx context.Context, client *http.Client, host *router.Ho
 			return false
 		case "error":
 			r.Cause = "upstream:error"
+			r.Diagnostic = upstreamDiagnostic([]byte(data), headers)
 			return false
 		}
 		if x != nil {

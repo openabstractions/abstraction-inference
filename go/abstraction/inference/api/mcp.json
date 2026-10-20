@@ -102,6 +102,13 @@
       "class": "effect",
       "contract": "abstraction.inference/transcription@1",
       "idempotency_key": "",
+      "method": "StartByPolicy",
+      "trait": ""
+    },
+    {
+      "class": "effect",
+      "contract": "abstraction.inference/transcription@1",
+      "idempotency_key": "",
       "method": "Observe",
       "trait": "idempotent"
     },
@@ -117,6 +124,13 @@
       "contract": "abstraction.inference/speech@1",
       "idempotency_key": "",
       "method": "Start",
+      "trait": ""
+    },
+    {
+      "class": "effect",
+      "contract": "abstraction.inference/speech@1",
+      "idempotency_key": "",
+      "method": "StartByPolicy",
       "trait": ""
     },
     {
@@ -306,6 +320,27 @@
       "contract": "abstraction.inference/operator@1",
       "idempotency_key": "",
       "method": "SetGateway",
+      "trait": "idempotent"
+    },
+    {
+      "class": "read",
+      "contract": "abstraction.inference/operator@1",
+      "idempotency_key": "",
+      "method": "Ollama",
+      "trait": "readonly"
+    },
+    {
+      "class": "read",
+      "contract": "abstraction.inference/operator@1",
+      "idempotency_key": "",
+      "method": "ObserveOperator",
+      "trait": "readonly"
+    },
+    {
+      "class": "effect",
+      "contract": "abstraction.inference/operator@1",
+      "idempotency_key": "",
+      "method": "SetOllama",
       "trait": "idempotent"
     },
     {

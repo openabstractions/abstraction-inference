@@ -173,13 +173,15 @@ func TestSubmicroReportedCostsCannotBypassNativeProgramBudget(t *testing.T) {
 			if err := c.SetProgramLimit("openrouter", caller, Ceiling{MicrosPerDay: 6}); err != nil {
 				t.Fatal(err)
 			}
-			f := setup(t, router.WireOpenAICompatible, func(cfg *Config) { cfg.Ceilings = c })
-			// All traffic goes to the inert fixture, including the fixed binding.
-			target, err := url.Parse(f.up.server.URL)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.provider.cfg.HTTP = &http.Client{Transport: programCostFixtureTransport{target}}
+			f := setup(t, router.WireOpenAICompatible, func(cfg *Config) {
+				cfg.Ceilings = c
+				// All traffic goes to the inert fixture, including the fixed binding.
+				target, err := url.Parse(cfg.Router.Hosts()[0].Base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.HTTP = &http.Client{Transport: programCostFixtureTransport{target}}
+			})
 			f.provider.cfg.Router.Hosts()[0].Base = "https://openrouter.ai/api/v1"
 			f.up.cost = raw
 			for i := 0; i < 6; i++ {

@@ -111,7 +111,7 @@ func TestChatV2CloudListingUnavailableSelectsOllama(t *testing.T) {
 	defer ollama.Close()
 	r := router.New(router.NewHosted("cloud", cloud.URL, router.WireOpenAICompatible, "cloudcred"), router.Ollama(ollama.URL))
 	r.UseCredentials(func(context.Context, string, string, string) (map[string]string, error) { return nil, nil })
-	provider, err := New(Config{Router: r, ResolveSelectionV2: func(context.Context, Subject, string) (wire.SelectionPolicyV2, bool, error) {
+	provider, err := New(Config{Router: r, LocalHTTP: fixtureEngineHTTP(ollama.Client()), ResolveSelectionV2: func(context.Context, Subject, string) (wire.SelectionPolicyV2, bool, error) {
 		return wire.SelectionPolicyV2{Name: "offline", Candidates: []wire.SelectionCandidateV2{
 			{Model: "cloud-model", Placement: wire.CandidatePlacementHosted, Credential: "cloudcred"},
 			{Model: "local-model", Placement: wire.CandidatePlacementLocal}}}, true, nil

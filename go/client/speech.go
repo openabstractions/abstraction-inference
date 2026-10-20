@@ -12,9 +12,6 @@ import (
 // Speech calls abstraction.inference/speech@1.
 type Speech struct{ transport listen.FrameClient }
 
-func NewSpeech(endpoint string) *Speech {
-	return NewSpeechWithTransport(listen.FrameClient{Endpoint: endpoint})
-}
 func NewSpeechWithTransport(transport listen.FrameClient) *Speech {
 	return &Speech{transport: transport.WithDefaults(callMargin, 1<<20)}
 }

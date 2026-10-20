@@ -12,9 +12,12 @@ import (
 	"testing"
 	"time"
 
+	identity "github.com/openabstractions/abstraction-identity"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
 )
+
+const speechFixtureTimeout = 5 * time.Second
 
 type speechStore struct {
 	mu             sync.Mutex
@@ -22,7 +25,6 @@ type speechStore struct {
 	digest         string
 	data           []byte
 	prepareOutcome ContentOutcome
-	commitOutcome  ContentOutcome
 	commitStarted  chan struct{}
 	commitRelease  chan struct{}
 }
@@ -47,9 +49,6 @@ func (s *speechStore) prepare(_ context.Context, subject Subject, profile, media
 		if s.commitRelease != nil {
 			<-s.commitRelease
 		}
-		if s.commitOutcome != "" && s.commitOutcome != ContentResolved {
-			return s.commitOutcome
-		}
 		s.digest, s.data = digest, append([]byte(nil), data...)
 		return ContentResolved
 	}, ContentResolved
@@ -69,7 +68,7 @@ func TestSpeechCancelWaitsForStartedOutputCommit(t *testing.T) {
 		t.Fatal("commit did not start")
 	}
 	cancelled := make(chan wire.Cancellation, 1)
-	go func() { cancelled <- f.provider.CancelSpeech(caller, a.Operation) }()
+	go func() { cancelled <- f.provider.CancelSpeech(context.Background(), caller, a.Operation) }()
 	select {
 	case result := <-cancelled:
 		t.Fatalf("cancel returned during commit: %+v", result)
@@ -99,7 +98,7 @@ func drainSpeech(t *testing.T, p *Provider, subject Subject, id string) ([]byte,
 	t.Helper()
 	var audio []byte
 	var deltas []wire.Delta
-	for cursor, deadline := int64(0), time.Now().Add(5*time.Second); time.Now().Before(deadline); {
+	for cursor, deadline := int64(0), time.Now().Add(speechFixtureTimeout); time.Now().Before(deadline); {
 		page := p.ObserveSpeech(context.Background(), subject, id, cursor, 256, 65536, 500)
 		if page.Outcome != wire.PageOutcomePage {
 			t.Fatalf("observe %+v", page)
@@ -134,7 +133,7 @@ func TestSpeechChunksConcatenateToCommittedDigest(t *testing.T) {
 	if got := f.provider.Observe(context.Background(), caller, a.Operation, 0, 1, 65536, 0); got.Outcome != wire.PageOutcomeUnknown {
 		t.Fatalf("cross-profile observe %+v", got)
 	}
-	if got := f.provider.Cancel(caller, a.Operation); got.Outcome != wire.CancelOutcomeUnknown {
+	if got := f.provider.Cancel(context.Background(), caller, a.Operation); got.Outcome != wire.CancelOutcomeUnknown {
 		t.Fatalf("cross-profile cancel %+v", got)
 	}
 	audio, deltas, end := drainSpeech(t, f.provider, caller, a.Operation)
@@ -172,7 +171,7 @@ func TestSpeechCannotObserveOrCancelChatOperation(t *testing.T) {
 	if got := f.provider.ObserveSpeech(context.Background(), caller, a.Operation, 0, 1, 65536, 0); got.Outcome != wire.PageOutcomeUnknown {
 		t.Fatalf("cross-profile observe %+v", got)
 	}
-	if got := f.provider.CancelSpeech(caller, a.Operation); got.Outcome != wire.CancelOutcomeUnknown {
+	if got := f.provider.CancelSpeech(context.Background(), caller, a.Operation); got.Outcome != wire.CancelOutcomeUnknown {
 		t.Fatalf("cross-profile cancel %+v", got)
 	}
 	_, end, _ := drain(t, f.provider, caller, a.Operation)
@@ -213,16 +212,41 @@ func TestSpeechCapacityRefusalPrecedesCredentialApplication(t *testing.T) {
 	if f.applier.count() != before {
 		t.Fatalf("capacity applied credential: %d/%d", f.applier.count(), before)
 	}
-	_ = f.provider.Cancel(caller, chat.Operation)
+	_ = f.provider.Cancel(context.Background(), caller, chat.Operation)
 }
 
 func TestSpeechRevokedOutputGrantFailsTerminalCommit(t *testing.T) {
-	store := &speechStore{commitOutcome: ContentForbidden}
-	f := setup(t, router.WireOpenAICompatible, func(c *Config) { c.PrepareContentWrite = store.prepare })
-	a := f.provider.StartSpeech(context.Background(), caller, speechRequest("hello"))
+	admitted := &identity.Peer{}
+	publishing := make(chan *identity.Peer, 1)
+	revoked := make(chan struct{})
+	var once sync.Once
+	revoke := func() { once.Do(func() { close(revoked) }) }
+	defer revoke()
+	f := setup(t, router.WireOpenAICompatible, func(c *Config) {
+		c.PrepareContentWrite = func(ctx context.Context, _ Subject, _, _ string, _ int64) (ContentCommitter, ContentOutcome) {
+			if PeerFromContext(ctx) != admitted {
+				return nil, ContentForbidden
+			}
+			return func(ctx context.Context, _ string, _ []byte) ContentOutcome {
+				publishing <- PeerFromContext(ctx)
+				<-revoked
+				return ContentForbidden
+			}, ContentResolved
+		}
+	})
+	a := f.provider.StartSpeech(WithPeer(t.Context(), admitted), caller, speechRequest("hello"))
 	if a.Outcome != wire.StartOutcomeAccepted {
 		t.Fatalf("admission %+v", a)
 	}
+	select {
+	case peer := <-publishing:
+		if peer != admitted {
+			t.Fatal("speech output recheck lost the admitted peer")
+		}
+	case <-time.After(speechFixtureTimeout):
+		t.Fatal("speech did not reach output publication")
+	}
+	revoke()
 	_, _, end := drainSpeech(t, f.provider, caller, a.Operation)
 	if end.Outcome != wire.ReplyOutcomeForbidden || end.Reason != "output:forbidden" {
 		t.Fatalf("end %+v", end)
@@ -272,6 +296,7 @@ func TestPiperRefusesUnsupportedFormatBeforeOutputPreparation(t *testing.T) {
 		Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
 			return nil, "applied"
 		},
+		LocalHTTP: fixtureEngineHTTP(nil),
 		PrepareContentWrite: func(context.Context, Subject, string, string, int64) (ContentCommitter, ContentOutcome) {
 			prepared++
 			return nil, ContentUnavailable
@@ -335,7 +360,10 @@ func TestSpeechSpeedAndInstructionsReachTheServerOrAreRefused(t *testing.T) {
 	r.Survey()
 	prepared := 0
 	p, err := New(Config{Router: r, Decide: func(context.Context, Subject, string, string) (string, error) { return "permitted", nil },
-		Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) { return nil, "applied" },
+		Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
+			return nil, "applied"
+		},
+		LocalHTTP: fixtureEngineHTTP(nil),
 		PrepareContentWrite: func(context.Context, Subject, string, string, int64) (ContentCommitter, ContentOutcome) {
 			prepared++
 			return nil, ContentUnavailable

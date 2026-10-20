@@ -9,9 +9,6 @@ import (
 // ImageV2 calls image@2 with an explicit model or scoped selection policy.
 type ImageV2 struct{ transport listen.FrameClient }
 
-func NewImageV2(endpoint string) *ImageV2 {
-	return NewImageV2WithTransport(listen.FrameClient{Endpoint: endpoint})
-}
 func NewImageV2WithTransport(transport listen.FrameClient) *ImageV2 {
 	return &ImageV2{transport: transport.WithDefaults(callMargin, 1<<20)}
 }
@@ -44,9 +41,6 @@ func (c *ImageV2) Cancel(ctx context.Context, operation string) (Cancellation, e
 // Image calls abstraction.inference/image@1.
 type Image struct{ transport listen.FrameClient }
 
-func NewImage(endpoint string) *Image {
-	return NewImageWithTransport(listen.FrameClient{Endpoint: endpoint})
-}
 func NewImageWithTransport(transport listen.FrameClient) *Image {
 	return &Image{transport: transport.WithDefaults(callMargin, 1<<20)}
 }

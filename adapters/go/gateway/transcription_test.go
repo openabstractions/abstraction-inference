@@ -15,19 +15,11 @@ import (
 )
 
 type fakeTranscriber struct {
+	nopChat
 	request wire.TranscriptionRequest
 	starts  int
 }
 
-func (*fakeTranscriber) Start(context.Context, inference.Subject, wire.Request) wire.Admission {
-	return wire.Admission{Outcome: wire.StartOutcomeUnavailable}
-}
-func (*fakeTranscriber) Observe(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.DeltaPage {
-	return wire.DeltaPage{Outcome: wire.PageOutcomeUnknown}
-}
-func (*fakeTranscriber) Cancel(inference.Subject, string) wire.Cancellation {
-	return wire.Cancellation{Outcome: wire.CancelOutcomeUnknown}
-}
 func (f *fakeTranscriber) StartTranscription(_ context.Context, _ inference.Subject, req wire.TranscriptionRequest) wire.Admission {
 	f.request, f.starts = req, f.starts+1
 	return wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: "op"}
@@ -40,7 +32,7 @@ func (*fakeTranscriber) ObserveTranscription(_ context.Context, _ inference.Subj
 	return wire.DeltaPage{Outcome: wire.PageOutcomePage, Deltas: []wire.Delta{{Sequence: 1, Kind: wire.DeltaKindEnd,
 		TranscriptionEnd: &wire.TranscriptionReply{Outcome: wire.ReplyOutcomeCompleted, Language: "en", DurationMs: 30000}}}, Next: 2, AtEnd: true}
 }
-func (*fakeTranscriber) CancelTranscription(inference.Subject, string) wire.Cancellation {
+func (*fakeTranscriber) CancelTranscription(context.Context, inference.Subject, string) wire.Cancellation {
 	return wire.Cancellation{Outcome: wire.CancelOutcomeCancelled}
 }
 

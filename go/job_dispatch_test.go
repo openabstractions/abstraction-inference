@@ -3,6 +3,8 @@ package inference
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -290,6 +292,22 @@ func TestInferenceJobBackedOffUncertainWorkHoldsNoSlot(t *testing.T) {
 	}
 }
 
+// TestInferenceJobHeldElsewhereIsTakenWhenItsLeaseRunsOut: a job another
+// runtime claimed and left is executed here once its lease runs out. The
+// lapse writes nothing to the store, so Serve's timer at the lease's end
+// is what finds it.
+func TestInferenceJobHeldElsewhereIsTakenWhenItsLeaseRunsOut(t *testing.T) {
+	backend := newHostGatedBackend()
+	fixture := newDispatchFixture(t, backend)
+	store := job.NewMemoryStore()
+	submitDispatchJob(t, fixture, store, "stranded", "replicate")
+	if _, err := store.Claim("stranded", "another-runtime", 300*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	serveDispatch(t, fixture, store)
+	waitRecord(t, store, "stranded", "completion after the other lease ran out", complete)
+}
+
 // TestInferenceJobLimitsDefaultToOnePerLocalServer: a local engine runs one
 // job at a time unless configured; hosted services have their own limit.
 func TestInferenceJobLimitsDefaultToOnePerLocalServer(t *testing.T) {
@@ -383,12 +401,16 @@ func TestInferenceJobShutdownDuringAPollDecisionSaysStopped(t *testing.T) {
 }
 
 // TestInferenceJobCancelWhileQueuedSendsNothing: a job cancelled while it
-// waits for its server ends cancelled without reaching the upstream.
+// waits for its server ends cancelled without reaching the upstream. The
+// cancel reaches it on the store's change: the poll interval is an hour, no
+// backoff is pending and both jobs' leases are this runtime's, so no timer
+// is due before the test's own deadline.
 func TestInferenceJobCancelWhileQueuedSendsNothing(t *testing.T) {
 	backend := newHostGatedBackend("replicate")
 	fixture := newDispatchFixture(t, backend)
 	fixture.execution.SetHostConcurrency(1, 1)
-	store := job.NewMemoryStore()
+	fixture.execution.pollInterval = time.Hour
+	store := newWakingStore()
 	serveDispatch(t, fixture, store)
 	submitDispatchJob(t, fixture, store, "running", "replicate")
 	waitPolling(t, backend, "replicate")
@@ -526,14 +548,17 @@ func (s *stallRenewStore) Update(id string, epoch int64, mutate func(*job.Record
 }
 
 func (s *stallRenewStore) Claim(id, owner string, ttl time.Duration) (*job.Record, error) {
-	s.claims.Add(1)
+	if id == "held" {
+		s.claims.Add(1)
+	}
 	return s.Store.Claim(id, owner, ttl)
 }
 
 // TestInferenceJobLapsedLeaseIsNotReclaimedWhileExecuting: a job whose lease
 // lapses while this runtime still executes it is not claimed and executed a
 // second time here. Two sweeps find it claimable: the first one's dispatch
-// has ended when the second one lists the store.
+// has ended when the second one lists the store. Each sweep follows the
+// submission of another job.
 func TestInferenceJobLapsedLeaseIsNotReclaimedWhileExecuting(t *testing.T) {
 	backend := newHostGatedBackend("replicate")
 	fixture := newDispatchFixture(t, backend)
@@ -543,10 +568,24 @@ func TestInferenceJobLapsedLeaseIsNotReclaimedWhileExecuting(t *testing.T) {
 	submitDispatchJob(t, fixture, store, "held", "replicate")
 	waitPolling(t, backend, "replicate")
 	store.stalled.Store(true)
-	for deadline := time.Now().Add(dispatchFailsafe); store.orphaned.Load() < 2; time.Sleep(5 * time.Millisecond) {
+	// The store announces writes and holds no clock, so the lease's lapse
+	// alone starts no sweep: each submission below follows it.
+	for deadline := time.Now().Add(dispatchFailsafe); ; time.Sleep(5 * time.Millisecond) {
+		if record, err := store.Load("held"); err == nil && !record.Lease.Held(time.Now()) {
+			break
+		}
 		if time.Now().After(deadline) {
 			close(store.release)
-			t.Fatal("no two sweeps found the lapsed job")
+			t.Fatal("the stalled lease never lapsed")
+		}
+	}
+	for sweeps := int32(1); sweeps <= 2; sweeps++ {
+		submitDispatchJob(t, fixture, store, fmt.Sprintf("other-%d", sweeps), "replicate-b")
+		for deadline := time.Now().Add(dispatchFailsafe); store.orphaned.Load() < sweeps; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				close(store.release)
+				t.Fatalf("sweep %d did not find the lapsed job", sweeps)
+			}
 		}
 	}
 	claims := store.claims.Load()
@@ -768,3 +807,115 @@ func TestInferenceJobShutdownReturnsWithinTheLeaseWhileARenewalHangs(t *testing.
 		t.Fatal("Serve did not return after shutdown while a renewal hung")
 	}
 }
+
+// wakingStore is a MemoryStore that tells job.Watch of every write, as a
+// store that wakes its watchers on writes does.
+type wakingStore struct {
+	*job.MemoryStore
+	mu   sync.Mutex
+	subs []*wakingSubscription
+}
+
+func newWakingStore() *wakingStore { return &wakingStore{MemoryStore: job.NewMemoryStore()} }
+
+// wakingSubscription holds the newest snapshot of its kind, unread.
+type wakingSubscription struct {
+	store   *wakingStore
+	kind    string
+	changes chan []*job.Record
+}
+
+func (s *wakingStore) Subscribe(kind string) (job.Subscription, error) {
+	sub := &wakingSubscription{store: s, kind: kind, changes: make(chan []*job.Record, 1)}
+	s.mu.Lock()
+	s.subs = append(s.subs, sub)
+	s.mu.Unlock()
+	sub.publish()
+	return sub, nil
+}
+
+func (s *wakingStore) wrote() {
+	s.mu.Lock()
+	subs := slices.Clone(s.subs)
+	s.mu.Unlock()
+	for _, sub := range subs {
+		sub.publish()
+	}
+}
+
+func (sub *wakingSubscription) publish() {
+	records := sub.Records()
+	select {
+	case <-sub.changes:
+	default:
+	}
+	sub.changes <- records
+}
+
+func (sub *wakingSubscription) Records() []*job.Record {
+	all, _ := sub.store.List()
+	var mine []*job.Record
+	for _, record := range all {
+		if record.Kind == sub.kind {
+			mine = append(mine, record)
+		}
+	}
+	return mine
+}
+
+func (sub *wakingSubscription) Next(ctx context.Context) (job.Notice, error) {
+	select {
+	case records := <-sub.changes:
+		return job.Notice{Records: records}, nil
+	case <-ctx.Done():
+		return job.Notice{}, ctx.Err()
+	}
+}
+
+func (sub *wakingSubscription) Changes() <-chan []*job.Record { return sub.changes }
+
+func (sub *wakingSubscription) Close() error { return nil }
+
+func (s *wakingStore) Submit(r job.Record) (string, error) {
+	defer s.wrote()
+	return s.MemoryStore.Submit(r)
+}
+
+func (s *wakingStore) Claim(id, owner string, ttl time.Duration) (*job.Record, error) {
+	defer s.wrote()
+	return s.MemoryStore.Claim(id, owner, ttl)
+}
+
+func (s *wakingStore) Renew(id string, epoch int64, ttl time.Duration) (*job.Record, error) {
+	defer s.wrote()
+	return s.MemoryStore.Renew(id, epoch, ttl)
+}
+
+func (s *wakingStore) Release(id string, epoch int64) error {
+	defer s.wrote()
+	return s.MemoryStore.Release(id, epoch)
+}
+
+func (s *wakingStore) Update(id string, epoch int64, mutate func(*job.Record) error) (*job.Record, error) {
+	defer s.wrote()
+	return s.MemoryStore.Update(id, epoch, mutate)
+}
+
+func (s *wakingStore) SetIntent(id string, want job.Want, by string) (*job.Record, error) {
+	defer s.wrote()
+	return s.MemoryStore.SetIntent(id, want, by)
+}
+
+func (s *wakingStore) Recall(id string, epoch int64, reason, by string, grace time.Duration) (*job.Record, error) {
+	defer s.wrote()
+	return s.MemoryStore.Recall(id, epoch, reason, by, grace)
+}
+
+// The wrapping stores announce the wrapped store's writes, as the stores
+// Serve runs on do: job.Watch has no polling fallback for a store that does
+// not say when it changed.
+func (s *slowReleaseStore) WatchChanges() *job.StoreChanges { return job.WatchChanges(s.Store) }
+func (s *lostLeaseStore) WatchChanges() *job.StoreChanges   { return job.WatchChanges(s.Store) }
+func (s *stallRenewStore) WatchChanges() *job.StoreChanges  { return job.WatchChanges(s.Store) }
+func (s *blockRenewStore) WatchChanges() *job.StoreChanges  { return job.WatchChanges(s.Store) }
+func (s *hangRenewStore) WatchChanges() *job.StoreChanges   { return job.WatchChanges(s.Store) }

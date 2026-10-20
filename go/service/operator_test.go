@@ -91,7 +91,7 @@ func (o *operatorRecorder) SetProgramBudget(_ context.Context, s inference.Subje
 // the program the boundary bound, and a chat@1 admission records the native
 // route and the rung of that binding.
 func TestOperatorProfileSharesTheEndpointAndBindsTheCaller(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	exe, err := os.Executable()
@@ -121,7 +121,7 @@ func TestOperatorProfileSharesTheEndpointAndBindsTheCaller(t *testing.T) {
 	go func() { done <- h.Serve(ctx) }()
 	t.Cleanup(func() { cancel(); <-done; p.Close() })
 
-	operator := client.NewOperator(endpoint)
+	operator := client.NewOperatorWithTransport(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)})
 	call, stop := context.WithTimeout(context.Background(), 30*time.Second)
 	defer stop()
 	hosts, err := operator.Hosts(call)
@@ -169,7 +169,7 @@ func TestOperatorProfileSharesTheEndpointAndBindsTheCaller(t *testing.T) {
 	}
 	recorder.mu.Unlock()
 
-	chat := client.New(endpoint)
+	chat := client.NewWithTransport(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)})
 	reply, err := chat.Complete(call, wire.Request{Model: "nothing:1b", Guarantees: []wire.RequestGuarantee{wire.RequestGuaranteeLocalOnly},
 		Messages: []wire.Message{{Role: wire.RoleUser, Parts: []wire.Part{{Kind: wire.PartKindText, Text: "hi"}}}}})
 	if err != nil || reply.Outcome != wire.ReplyOutcomeNoHost {

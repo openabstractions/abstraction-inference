@@ -3,9 +3,12 @@ package inference
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
 
+	identity "github.com/openabstractions/abstraction-identity"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	modelid "github.com/openabstractions/abstraction-model/identity"
 	router "github.com/openabstractions/abstraction-router/go"
@@ -23,6 +26,7 @@ type operation struct {
 	id         string
 	subject    Subject
 	host       *router.Host
+	http       *http.Client
 	placement  wire.ServedPlace
 	bindingID  string
 	model      string
@@ -39,6 +43,13 @@ type operation struct {
 	// remoteValues retains receiving authorization values across the ingress
 	// call's lifetime. Standing supplies its own current cancellation/deadline.
 	remoteValues context.Context
+	// peer is the process a local operation was admitted for (WithPeer).
+	// Each standing decision names it again, so a decision about a program
+	// whose image several processes share names the one that asked.
+	peer *identity.Peer
+	// pendingChat identifies one admission attempt of an authorizing chat.
+	// The operation lock guards publication and removal of this identity.
+	pendingChat *pendingChatStanding
 	// inputs are the content digests the request names as input, held until
 	// the request ends (INF-V4). Set before the operation is admitted.
 	inputs []string
@@ -47,23 +58,25 @@ type operation struct {
 	// the operation is admitted.
 	job string
 
-	mu          sync.Mutex
-	deltas      []wire.Delta // the retained window; deltas[0] has sequence base
-	base        int64
-	next        int64
-	observe     *watch.Gate
-	ended       bool
-	finishing   bool
-	endAt       time.Time
-	outcome     wire.ReplyOutcome
-	observing   int
-	lastObserve time.Time
+	mu              sync.Mutex
+	deltas          []wire.Delta // the retained window; deltas[0] has sequence base
+	base            int64
+	next            int64
+	observe         *watch.Gate
+	ended           bool
+	finishing       bool
+	authorizing     bool // accepted chat awaiting its first usable Rights decision
+	endAt           time.Time
+	outcome         wire.ReplyOutcome
+	stopUnconfirmed bool
+	observing       int
+	lastObserve     time.Time
 	// resumable is true when the last Observe returned its page before the
 	// end to a caller still connected: that caller holds the handle and may
 	// resume after its own pause (Provider.limits).
 	resumable  bool
 	stopReason string
-	generation generationWatchdog
+	generation generationProgress
 	timing     requestClock // operation.mu owns all timing facts
 	cancel     context.CancelFunc
 	finished   chan struct{}
@@ -77,10 +90,20 @@ type operationStandingContext struct {
 func (c operationStandingContext) Value(key any) any { return c.values.Value(key) }
 
 func (op *operation) standingContext(ctx context.Context) context.Context {
+	return op.standingContextForPeer(ctx, op.standingPeer())
+}
+
+func (op *operation) standingContextForPeer(ctx context.Context, peer *identity.Peer) context.Context {
 	if op.remoteValues == nil {
-		return ctx
+		return WithPeer(ctx, peer)
 	}
 	return operationStandingContext{Context: ctx, values: op.remoteValues}
+}
+
+func (op *operation) standingPeer() *identity.Peer {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	return op.peer
 }
 
 func newOperation(id string, subject Subject, host *router.Host, model, credential string, capacity int, started time.Time) *operation {
@@ -92,6 +115,12 @@ func (op *operation) isEnded() bool {
 	op.mu.Lock()
 	defer op.mu.Unlock()
 	return op.ended
+}
+
+func (op *operation) usesStartCapacity() bool {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	return !op.ended && !op.authorizing
 }
 
 func (op *operation) endedAt() (bool, time.Time) {
@@ -106,10 +135,35 @@ func (op *operation) endedOutcome() (wire.ReplyOutcome, bool) {
 	return op.outcome, op.ended
 }
 
+func (op *operation) noteUnconfirmedStop() {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	op.stopUnconfirmed = true
+}
+
+func (op *operation) hasUnconfirmedStop() bool {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	return op.stopUnconfirmed
+}
+
+func (op *operation) cancellationResult(stopped bool) (wire.Cancellation, bool) {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if op.stopUnconfirmed {
+		return wire.Cancellation{Outcome: wire.CancelOutcomeUnavailable}, op.ended
+	}
+	outcome := op.outcome
+	if stopped && outcome == wire.ReplyOutcomeCancelled {
+		return wire.Cancellation{Outcome: wire.CancelOutcomeCancelled, ReplyOutcome: &outcome}, op.ended
+	}
+	return wire.Cancellation{Outcome: wire.CancelOutcomeEnded, ReplyOutcome: &outcome}, op.ended
+}
+
 func (op *operation) idleSince(now time.Time) time.Duration {
 	op.mu.Lock()
 	defer op.mu.Unlock()
-	if op.observing > 0 {
+	if op.authorizing || op.observing > 0 {
 		return 0
 	}
 	return now.Sub(op.lastObserve)
@@ -123,13 +177,16 @@ func (op *operation) observeBegin() {
 
 // observeEnd ends one Observe at now. resumable says it returned its page
 // before the end to a caller still connected; an Observe its caller left
-// mid-wait, or one that read the end, is not.
-func (op *operation) observeEnd(now time.Time, resumable bool) {
+// mid-wait, or one that read the end, is not. It reports whether op's idle
+// and retention limits became shorter (Provider.limits).
+func (op *operation) observeEnd(now time.Time, resumable bool) bool {
 	op.mu.Lock()
+	defer op.mu.Unlock()
 	op.observing--
 	op.lastObserve = now
+	shorter := op.resumable && !resumable
 	op.resumable = resumable
-	op.mu.Unlock()
+	return shorter
 }
 
 func (op *operation) isResumable() bool {
@@ -142,15 +199,30 @@ func (op *operation) isResumable() bool {
 // call stopped an unended operation.
 func (op *operation) stop(reason string) bool {
 	op.mu.Lock()
-	if op.ended || op.finishing || op.stopReason != "" {
-		op.mu.Unlock()
+	cancel := op.stopLocked(reason)
+	op.mu.Unlock()
+	if cancel == nil {
 		return false
 	}
-	op.stopReason = reason
-	cancel := op.cancel
-	op.mu.Unlock()
 	cancel()
 	return true
+}
+
+func (op *operation) recordStandingStop(peer *identity.Peer, reason string, pending *pendingChatStanding) context.CancelFunc {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if op.peer != peer || pending != nil && op.pendingChat != pending {
+		return nil
+	}
+	return op.stopLocked(reason)
+}
+
+func (op *operation) stopLocked(reason string) context.CancelFunc {
+	if op.ended || op.finishing || op.stopReason != "" {
+		return nil
+	}
+	op.stopReason = reason
+	return op.cancel
 }
 
 // stopIdle cancels only if the operation is still idle at the cancellation
@@ -158,7 +230,7 @@ func (op *operation) stop(reason string) bool {
 // an Observe may begin between that selection and this call.
 func (op *operation) stopIdle(now time.Time, idle time.Duration) bool {
 	op.mu.Lock()
-	if op.ended || op.finishing || op.stopReason != "" || op.observing > 0 || now.Sub(op.lastObserve) < idle {
+	if op.ended || op.finishing || op.authorizing || op.stopReason != "" || op.observing > 0 || now.Sub(op.lastObserve) < idle {
 		op.mu.Unlock()
 		return false
 	}
@@ -191,7 +263,7 @@ func (op *operation) emit(d wire.Delta, now time.Time) {
 	}
 	if d.Part != nil && (d.Part.Text != "" || d.Part.Arguments != "" || d.Part.Name != "") {
 		op.timing.token(now)
-		op.generation.progress(now, true, false)
+		op.generation.output = true
 	}
 	d.Sequence = op.next
 	op.next++
@@ -209,6 +281,7 @@ func (op *operation) emit(d wire.Delta, now time.Time) {
 			op.outcome = d.LiveEnd.Outcome
 		case d.ImageEnd != nil:
 			op.outcome = d.ImageEnd.Outcome
+			op.stopUnconfirmed = op.stopUnconfirmed || imageStopUnconfirmed(d.ImageEnd.Outcome, d.ImageEnd.Reason)
 		case d.TranscriptionEnd != nil:
 			op.outcome = d.TranscriptionEnd.Outcome
 		case d.SpeechEnd != nil:
@@ -283,10 +356,17 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 	defer p.runs.Done()
 	defer close(op.finished)
 	defer op.cancel()
+	var nativeCaller *nativeChatCaller
+	if op.chat3 != nil && op.chat3.nativeCaller != nil {
+		// A Darwin Unix session remains the caller's connection through
+		// execution. Its last close can still cancel the request.
+		nativeCaller = op.chat3.nativeCaller
+		defer nativeCaller.close()
+	}
 	op.mu.Lock()
 	op.timing.begin(op.started, p.cfg.Now())
 	op.mu.Unlock()
-	s := &stream{op: op, now: p.cfg.Now}
+	s := &stream{op: op, now: p.cfg.Now, report: p.report}
 	ctx = context.WithValue(ctx, executionCacheScopeKey{}, op.cache)
 	ctx = context.WithValue(ctx, executionObservationKey{}, func(value ExecutionObservation) *int64 {
 		op.mu.Lock()
@@ -306,9 +386,7 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 		op.mu.Lock()
 		defer op.mu.Unlock()
 		op.timing.send(p.cfg.Now())
-		if op.generation.deadline.IsZero() {
-			op.generation.arm(p.cfg.Now(), wireAdapters[op.host.Wire].stall)
-		}
+		op.generation.started = true
 	})
 	if !wireAdapters[op.host.Wire].relay {
 		ctx = context.WithValue(ctx, executionPrefillKey{}, func(processed, total int64) bool {
@@ -317,7 +395,7 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 			if op.ended || op.finishing || op.stopReason != "" {
 				return false
 			}
-			return op.generation.prefill(p.cfg.Now(), processed, total)
+			return op.generation.prefill(processed, total)
 		})
 		ctx = context.WithValue(ctx, executionProgressKey{}, func(phase string) {
 			if phase == "" {
@@ -331,14 +409,25 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 					return
 				}
 			}
+		})
+		waiting := ""
+		ctx = context.WithValue(ctx, executionWaitingKey{}, func(word string) {
 			op.mu.Lock()
-			op.generation.progress(now, false, true)
+			changed := word != waiting
+			waiting = word
 			op.mu.Unlock()
+			if !changed || op.chat3 == nil {
+				return
+			}
+			progress := wire.ChatProgress{Phase: wire.ChatProgressPhaseQueued, Waiting: word}
+			if err := op.emitChat3(wire.ChatEvent{Kind: wire.ChatEventKindProgress, Progress: &progress}, p.cfg.Now()); err != nil {
+				p.report(err)
+			}
 		})
 	}
 	var end wire.Reply
 	reason, ready := "", true
-	if p.cfg.WaitExecution != nil {
+	if p.cfg.WaitExecution != nil && (op.chat3 == nil || op.chat3.activation == nil) {
 		prepared := p.cfg.WaitExecution(WithAdmissionProfile(ctx, "chat"), op.host, op.model)
 		reason, ready = prepared.Reason, prepared.Ready
 		op.mu.Lock()
@@ -349,13 +438,18 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 	if ready {
 		window, input, over = p.windowOverflow(ctx, op.host, op.model, req)
 	}
-	if over {
+	if nativeCaller != nil {
+		nativeCaller.stopDisconnected()
+	}
+	if nativeCaller != nil && ctx.Err() != nil {
+		end = wire.Reply{Outcome: wire.ReplyOutcomeCancelled, Reason: "caller", StopReason: wire.StopReasonNoStop}
+	} else if over {
 		end = overflowed(window, input)
 	} else if ready {
 		if op.chat3 != nil {
 			end = p.runChat3(ctx, op, req, images, headers)
 		} else {
-			end = adapter.run(ctx, p.cfg.HTTP, op.host, op.model, req, images, headers, s)
+			end = adapter.run(ctx, op.http, op.host, op.model, req, images, headers, s)
 		}
 	} else {
 		end = wire.Reply{Outcome: wire.ReplyOutcomeUnavailable, Reason: reason, StopReason: wire.StopReasonNoStop}
@@ -366,15 +460,12 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 	op.timing.finish(p.cfg.Now())
 	op.mu.Unlock()
 	clear(headers)
-	uncertain := remoteExecutionUncertain(op, end.Outcome, end.Reason)
+	uncertain := executionUncertain(op, end.Outcome, end.Reason)
 	if op.chat3 != nil && end.Outcome == wire.ReplyOutcomeUnavailable && end.Reason == "remote:uncertain" {
 		uncertain = true
 	}
 	if reason := op.stopped(); reason != "" && !uncertain {
 		end.Outcome, end.Reason, end.StopReason = wire.ReplyOutcomeCancelled, reason, wire.StopReasonNoStop
-		if reason == "stalled" {
-			end.Outcome = wire.ReplyOutcomeUnavailable
-		}
 	} else if p.ctx.Err() != nil && !uncertain {
 		end.Outcome, end.Reason, end.StopReason = wire.ReplyOutcomeCancelled, "caller", wire.StopReasonNoStop
 	} else if end.Outcome == wire.ReplyOutcomeRefused {
@@ -416,10 +507,14 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 		Domain: op.route.domain, Claim: op.route.claim, Timing: &timing}
 	if op.chat3 != nil {
 		r.ChatVersion = 3
+		r.ChatInputSize = op.chat3.inputSize()
 		op.mu.Lock()
 		if terminal := op.chat3.terminal; terminal != nil {
 			r.DelegatedTiming = op.delegatedTimingLocked()
 			r.Outcome, r.Reason = terminal.Outcome.String(), terminal.Cause
+			if strings.HasPrefix(r.Reason, "upstream:") {
+				r.Reason, _, _ = strings.Cut(r.Reason, ": ")
+			}
 			if terminal.FinishReason != nil {
 				r.FinishReason = string(*terminal.FinishReason)
 			}
@@ -450,6 +545,26 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 type stream struct {
 	op  *operation
 	now func() time.Time
+	// report hears a fault no caller is left to receive; nil drops it.
+	report func(error)
+}
+
+// fault hands err to report.
+func (s *stream) fault(err error) {
+	if err != nil && s != nil && s.report != nil {
+		s.report(err)
+	}
+}
+
+// UpstreamCleanupBudget bounds the cancel a run sends upstream for an
+// operation whose caller has gone. No caller deadline is left to derive it
+// from, and the cancel must not hold the run's goroutine.
+const UpstreamCleanupBudget = 5 * time.Second
+
+// upstreamCleanup is the context of that cancel: ctx's values without its
+// cancellation, ending after UpstreamCleanupBudget.
+func upstreamCleanup(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), UpstreamCleanupBudget)
 }
 
 func (s *stream) part(index int64, part wire.Part) {
@@ -470,7 +585,7 @@ func (s *stream) token() {
 	}
 	s.op.mu.Lock()
 	s.op.timing.token(now)
-	s.op.generation.progress(now, true, false)
+	s.op.generation.output = true
 	s.op.mu.Unlock()
 }
 

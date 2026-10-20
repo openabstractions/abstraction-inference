@@ -31,9 +31,19 @@ func remoteRequestReason(err error) string {
 	return "remote:uncertain"
 }
 
-// A local stop cannot establish that an unanswered remote submission stopped.
-func remoteExecutionUncertain(op *operation, outcome wire.ReplyOutcome, reason string) bool {
-	return op.remote && outcome == wire.ReplyOutcomeUnavailable && reason == "remote:uncertain"
+const engineStopUnconfirmed = "engine:stop_unconfirmed"
+
+func imageStopUnconfirmed(outcome wire.ReplyOutcome, reason string) bool {
+	return outcome == wire.ReplyOutcomeUnavailable && reason == engineStopUnconfirmed
+}
+
+// A cancellation request cannot establish that engine or remote work ended.
+func executionUncertain(op *operation, outcome wire.ReplyOutcome, reason string) bool {
+	if outcome != wire.ReplyOutcomeUnavailable {
+		return false
+	}
+	return op.remote && reason == "remote:uncertain" ||
+		op.profile == router.ProfileImage && (reason == engineStopUnconfirmed || op.hasUnconfirmedStop())
 }
 
 // forwardedRemoteExtensions carries a display claim for the bound local
@@ -97,10 +107,6 @@ func (remoteChat) run(ctx context.Context, _ *http.Client, host *router.Host, mo
 		if !validateRelayChatPage(page, cursor) {
 			cancel()
 			return failed(wire.ReplyOutcomeUnavailable, "remote:invalid_page")
-		}
-		if len(page.Deltas) == 0 && !idleRelay(ctx) {
-			cancel()
-			return failed(wire.ReplyOutcomeCancelled, "caller")
 		}
 		for _, d := range page.Deltas {
 			switch d.Kind {

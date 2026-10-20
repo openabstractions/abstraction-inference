@@ -25,7 +25,7 @@ func (p *Provider) reserveModelActivity(model string, subject *Subject) (*modelA
 	if subject != nil {
 		active := p.pendingSubjects[*subject]
 		for _, op := range p.ops {
-			if op.subject == *subject && !op.isEnded() {
+			if op.subject == *subject && op.usesStartCapacity() {
 				active++
 			}
 		}

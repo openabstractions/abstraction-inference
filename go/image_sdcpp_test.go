@@ -59,10 +59,14 @@ func TestImageEngineDirectiveRefusedBeforeUpstream(t *testing.T) {
 	}
 }
 
-// localLemonadeFixture is a person's own Lemonade, declared as the router
-// does: a local OpenAI-compatible host named lemonade serving images, which
-// Lemonade answers through sd-server.
+// localLemonadeFixture is a local OpenAI-compatible image server that sizes
+// freely, as Lemonade's sd-server does. Its declaration (AnyImageSize) admits
+// sizes past the OpenAI list; its name is a fixture's, so nothing keys on it.
 func localLemonadeFixture(t *testing.T, client *http.Client) (*Provider, *[]string) {
+	return freeSizeImageFixture(t, client, true)
+}
+
+func freeSizeImageFixture(t *testing.T, client *http.Client, anySize bool) (*Provider, *[]string) {
 	t.Helper()
 	var mu sync.Mutex
 	posted := []string{}
@@ -73,8 +77,9 @@ func localLemonadeFixture(t *testing.T, client *http.Client) (*Provider, *[]stri
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"b64_json": base64.StdEncoding.EncodeToString(pngOne)}}})
 	}))
 	t.Cleanup(server.Close)
-	host := router.OpenAICompatible("lemonade", server.URL, "/api/v1", []string{"sd-turbo"})
+	host := router.OpenAICompatible("fixture-image-engine", server.URL, "/api/v1", []string{"sd-turbo"})
 	host.Profiles = []string{router.ProfileImage}
+	host.AnyImageSize = anySize
 	routes := router.New(host)
 	routes.Survey()
 	store := &imageStore{}
@@ -86,6 +91,7 @@ func localLemonadeFixture(t *testing.T, client *http.Client) (*Provider, *[]stri
 	if client != nil {
 		cfg.HTTP = client
 	}
+	cfg.LocalHTTP = fixtureEngineHTTP(cfg.HTTP)
 	p, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -109,6 +115,31 @@ func TestLemonadeImageSizeBoundBeforeUpstream(t *testing.T) {
 		t.Fatalf("oversized request reached the host: %v", *posted)
 	}
 	req := wire.ImageRequest{Model: "sd-turbo", Mode: wire.ImageModeGenerate, Prompt: "a lighthouse", Size: "2048x2048", Count: 1}
+	a := p.StartImage(context.Background(), caller, req)
+	if a.Outcome != wire.StartOutcomeAccepted {
+		t.Fatalf("admission %+v", a)
+	}
+	if _, end := drainImage(t, p, caller, a.Operation); end.Outcome != wire.ReplyOutcomeCompleted {
+		t.Fatalf("end %+v", end)
+	}
+}
+
+// A host's image sizes are its declaration: the same host without
+// AnyImageSize keeps the OpenAI list, and Lemonade's own declaration sizes
+// freely.
+func TestImageSizesFollowTheHostDeclaration(t *testing.T) {
+	if !router.Lemonade("http://127.0.0.1:9").AnyImageSize {
+		t.Fatal("Lemonade's host declaration does not admit free sizes")
+	}
+	p, posted := freeSizeImageFixture(t, nil, false)
+	req := wire.ImageRequest{Model: "sd-turbo", Mode: wire.ImageModeGenerate, Prompt: "a lighthouse", Size: "768x768", Count: 1}
+	if a := p.StartImage(context.Background(), caller, req); a.Outcome != wire.StartOutcomeUnsupportedFeature || a.Reason != "size:768x768" {
+		t.Fatalf("admission %+v", a)
+	}
+	if len(*posted) != 0 {
+		t.Fatalf("refused size reached the host: %v", *posted)
+	}
+	req.Size = "1024x1024"
 	a := p.StartImage(context.Background(), caller, req)
 	if a.Outcome != wire.StartOutcomeAccepted {
 		t.Fatalf("admission %+v", a)

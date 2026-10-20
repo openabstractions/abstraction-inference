@@ -10,10 +10,6 @@ import (
 // Transcriptions calls abstraction.inference/transcription@1.
 type Transcriptions struct{ transport listen.FrameClient }
 
-func NewTranscriptions(endpoint string) *Transcriptions {
-	return NewTranscriptionsWithTransport(listen.FrameClient{Endpoint: endpoint})
-}
-
 func NewTranscriptionsWithTransport(transport listen.FrameClient) *Transcriptions {
 	return &Transcriptions{transport: transport.WithDefaults(callMargin, 1<<20)}
 }

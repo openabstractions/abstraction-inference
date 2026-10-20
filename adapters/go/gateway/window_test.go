@@ -25,6 +25,7 @@ import (
 	identity "github.com/openabstractions/abstraction-identity"
 	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/client"
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
@@ -38,6 +39,8 @@ type upstream struct {
 	server *httptest.Server
 	chats  atomic.Int64
 	last   atomic.Value // the last chat request body, a string
+	// ps is the /api/ps answer, a string; unset reports nothing loaded.
+	ps atomic.Value
 }
 
 func newUpstream(t *testing.T) *upstream {
@@ -46,7 +49,13 @@ func newUpstream(t *testing.T) *upstream {
 	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte(`{"models":[{"name":"` + model + `"}]}`))
 	})
-	mux.HandleFunc("/api/ps", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte(`{"models":[]}`)) })
+	mux.HandleFunc("/api/ps", func(w http.ResponseWriter, _ *http.Request) {
+		ps, ok := u.ps.Load().(string)
+		if !ok {
+			ps = `{"models":[]}`
+		}
+		w.Write([]byte(ps))
+	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		u.chats.Add(1)
 		raw, _ := io.ReadAll(r.Body)
@@ -56,6 +65,11 @@ func newUpstream(t *testing.T) *upstream {
 		flusher := w.(http.Flusher)
 		send := func(data string) { fmt.Fprintf(w, "data: %s\n\n", data); flusher.Flush() }
 		switch {
+		case strings.Contains(body, "think first"):
+			send(`{"choices":[{"delta":{"reasoning_content":"Weighing "}}]}`)
+			send(`{"choices":[{"delta":{"reasoning_content":"it."}}]}`)
+			send(`{"choices":[{"delta":{"content":"Thought through"}}]}`)
+			send(`{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":6,"completion_tokens":7,"completion_tokens_details":{"reasoning_tokens":4}}}`)
 		case strings.Contains(body, `"tools"`) && !strings.Contains(body, `"role":"tool"`):
 			send(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"replace_lines","arguments":"{\"path\":"}}]}}]}`)
 			send(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.py\"}"}}]}}]}`)
@@ -97,6 +111,9 @@ type fixture struct {
 	recorded chan struct{}
 	// decided holds the peer each rights decision carried.
 	decided []*identity.Peer
+	// extensions holds the browser extension each rights decision carried,
+	// the zero value for a call that came from none.
+	extensions []inference.BrowserExtension
 }
 
 func (f *fixture) grant(key, program string, complete bool) {
@@ -143,8 +160,53 @@ func account(t *testing.T) string {
 
 func setup(t *testing.T, bind Binder) *fixture {
 	t.Helper()
+	return setupLoading(t, bind, nil)
+}
+
+// setupLoading is setup with a provider that prepares each accepted chat
+// request through wait, as the runtime's model loading does.
+func setupLoading(t *testing.T, bind Binder, wait func(context.Context, *router.Host, string) inference.ExecutionPreparation) *fixture {
+	t.Helper()
+	return setupDeclaring(t, bind, wait, nil)
+}
+
+// setupDeclaring is setupLoading over a host that declares caps for model,
+// as a server's owner states them (router Host.DeclareModel); nil declares
+// none.
+func setupDeclaring(t *testing.T, bind Binder, wait func(context.Context, *router.Host, string) inference.ExecutionPreparation, caps *router.ModelCapabilities) *fixture {
+	t.Helper()
+	return setupWith(t, fixtureOptions{bind: bind, wait: wait, caps: caps})
+}
+
+// fixtureOptions compose a fixture: the binder, the provider's preparation
+// of each request, the capabilities the host declares for model, and the
+// content store the window stores uploads in and the provider resolves them
+// from (nil leaves both unset).
+type fixtureOptions struct {
+	bind    Binder
+	wait    func(context.Context, *router.Host, string) inference.ExecutionPreparation
+	caps    *router.ModelCapabilities
+	content *memContent
+	// ps is the fake host's /api/ps answer, empty for nothing loaded.
+	ps string
+	// origins are the extension origins the window admits; apiOnly opens
+	// the standard-port window.
+	origins func() []string
+	apiOnly bool
+}
+
+func setupWith(t *testing.T, o fixtureOptions) *fixture {
+	t.Helper()
+	bind, wait, caps := o.bind, o.wait, o.caps
 	f := &fixture{up: newUpstream(t), keys: map[string]string{}, allowed: map[string]bool{}, recorded: make(chan struct{}, 64)}
-	r := router.New(router.Ollama(f.up.server.URL))
+	if o.ps != "" {
+		f.up.ps.Store(o.ps)
+	}
+	host := router.Ollama(f.up.server.URL)
+	if caps != nil {
+		host.DeclareModel(model, caps, nil)
+	}
+	r := router.New(host)
 	r.Survey()
 	record := func(rec inference.Record) {
 		f.mu.Lock()
@@ -155,11 +217,24 @@ func setup(t *testing.T, bind Binder) *fixture {
 		default:
 		}
 	}
-	provider, err := inference.New(inference.Config{Router: r, SurveyAge: time.Hour, Record: record,
+	var resolve inference.ContentResolver
+	if o.content != nil {
+		resolve = o.content.read
+	}
+	provider, err := inference.New(inference.Config{Router: r, SurveyAge: time.Hour, Record: record, WaitExecution: wait, ResolveContent: resolve,
+		LocalHTTP: func(_ context.Context, selected *router.Host) (*http.Client, error) {
+			// This fixture owns the model server and its client.
+			if selected.Name != host.Name || selected.Base != f.up.server.URL {
+				return nil, errors.New("gateway fixture received an unexpected local host")
+			}
+			return f.up.server.Client(), nil
+		},
 		Decide: func(ctx context.Context, s inference.Subject, action, resource string) (string, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.decided = append(f.decided, inference.PeerFromContext(ctx))
+			extension, _ := inference.ExtensionFromContext(ctx)
+			f.extensions = append(f.extensions, extension)
 			if action == inference.ActionComplete && resource == "host:ollama" && f.allowed[strings.ToLower(s.Program)] {
 				return "permitted", nil
 			}
@@ -172,6 +247,10 @@ func setup(t *testing.T, bind Binder) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { provider.Close() })
+	// The runtime's trusted composition binds the chat@3 history owner.
+	if err := provider.BindChatV3LogicalOwner("gateway-test"); err != nil {
+		t.Fatal(err)
+	}
 	cfg := Config{Chat: provider, Account: account(t), Bind: bind, Record: record,
 		Keys: func(_ context.Context, s inference.Subject, key string) (Grant, string) {
 			f.mu.Lock()
@@ -185,8 +264,19 @@ func setup(t *testing.T, bind Binder) *fixture {
 			}
 			return Grant{}, KeyVerified
 		},
-		Models:  func(context.Context, inference.Subject) []string { return []string{model} },
-		OnError: func(err error) { t.Log(err) }}
+		Models: func(context.Context, inference.Subject) []string { return []string{model} },
+		Families: func(context.Context) []router.Family {
+			families, _ := r.Models(false)
+			return families
+		},
+		Hosts: func(context.Context) []router.HostState {
+			hosts, _, _, _, _ := r.Residency(false)
+			return hosts
+		},
+		OnError: func(err error) { t.Log(err) }, ExtensionOrigins: o.origins, APIOnly: o.apiOnly}
+	if o.content != nil {
+		cfg.StoreContent, cfg.ReadContent = o.content.write, o.content.read
+	}
 	f.window, err = Listen("127.0.0.1:0", cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -502,15 +592,22 @@ func TestAPeerThatMovesBeforeAdmissionIsRefused(t *testing.T) {
 	}
 }
 
+// nopChat is a chat@3 provider whose history window is open and which admits
+// nothing.
 type nopChat struct{}
 
-func (nopChat) Start(context.Context, inference.Subject, wire.Request) wire.Admission {
-	return wire.Admission{}
+func (nopChat) GetChatHistoryWindow(inference.Subject) wire.ChatHistoryRead {
+	return wire.ChatHistoryRead{Outcome: wire.ChatHistoryOutcomeAvailable, Window: &client.HistoryWindow{LogicalOwner: "test", HistoryEpoch: "epoch"}}
 }
-func (nopChat) Observe(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.DeltaPage {
-	return wire.DeltaPage{}
+func (nopChat) StartV3(context.Context, inference.Subject, wire.RequestV3) wire.ChatAdmission {
+	return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable}
 }
-func (nopChat) Cancel(inference.Subject, string) wire.Cancellation { return wire.Cancellation{} }
+func (nopChat) ObserveV3(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.ChatPage {
+	return wire.ChatPage{Outcome: wire.PageOutcomeUnknown}
+}
+func (nopChat) CancelV3(context.Context, inference.Subject, string) wire.ChatCancellation {
+	return wire.ChatCancellation{Outcome: wire.CancelOutcomeUnknown}
+}
 
 // The window refuses to listen anywhere but IPv4 loopback.
 func TestTheWindowListensOnLoopbackOnly(t *testing.T) {
@@ -600,7 +697,7 @@ func TestARequestOnAConnectionWhoseBindFailedIsRefused(t *testing.T) {
 	defer client.Close()
 	accepted := make(chan net.Conn, 1)
 	go func() {
-		c, err := w.listener.Accept()
+		c, err := w.listeners[0].Accept()
 		if err == nil {
 			accepted <- c
 		}
@@ -629,9 +726,9 @@ type countingChat struct {
 	starts atomic.Int64
 }
 
-func (c *countingChat) Start(ctx context.Context, s inference.Subject, r wire.Request) wire.Admission {
+func (c *countingChat) StartV3(ctx context.Context, s inference.Subject, r wire.RequestV3) wire.ChatAdmission {
 	c.starts.Add(1)
-	return c.nopChat.Start(ctx, s, r)
+	return c.nopChat.StartV3(ctx, s, r)
 }
 
 // A keep-alive connection whose code verdict has outlived its five minutes

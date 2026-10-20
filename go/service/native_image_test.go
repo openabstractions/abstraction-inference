@@ -27,6 +27,7 @@ var nativeImagePNG = []byte("\x89PNG\r\n\x1a\nnative-image")
 
 type nativeTestEngine struct {
 	waitCancel       bool
+	stopUnconfirmed  bool
 	expectExtensions bool
 	started          chan struct{}
 	cancelled        chan struct{}
@@ -44,44 +45,51 @@ func (e nativeTestEngine) Run(ctx context.Context, _ string, _ wire.ImageRequest
 		progress(1, "started")
 		<-ctx.Done()
 		close(e.cancelled)
+		if e.stopUnconfirmed {
+			return inference.ImageEngineReply{Outcome: wire.ReplyOutcomeUnavailable, StopUnconfirmed: true}
+		}
 		return inference.ImageEngineReply{Outcome: wire.ReplyOutcomeCancelled, Reason: "caller"}
 	}
 	return inference.ImageEngineReply{Outcome: wire.ReplyOutcomeCompleted, Images: []inference.ImageOutput{{Data: nativeImagePNG, MediaType: "image/png"}}}
 }
 
 func TestNativeImageCopiesProviderOutputIntoCallerStore(t *testing.T) {
-	runNativeImageScenario(t, false, true, false, false)
+	runNativeImageScenario(t, false, true, false, false, false)
 }
 
 func TestNativeImageEditUploadsVerifiedInput(t *testing.T) {
-	runNativeImageScenario(t, true, true, false, false)
+	runNativeImageScenario(t, true, true, false, false, false)
 }
 
 func TestNativeImageDoesNotForwardInaccessibleOutputDigest(t *testing.T) {
-	runNativeImageScenario(t, false, false, false, false)
+	runNativeImageScenario(t, false, false, false, false, false)
 }
 
 func TestNativeImageCancelPropagatesToProviderEngine(t *testing.T) {
-	runNativeImageScenario(t, false, true, true, false)
+	runNativeImageScenario(t, false, true, true, false, false)
+}
+
+func TestNativeImageCancelRelaysUnconfirmedProviderStop(t *testing.T) {
+	runNativeImageScenario(t, false, true, true, false, true)
 }
 
 func TestNativeImageDeniedRequestNeverStartsProvider(t *testing.T) {
-	runNativeImageScenario(t, false, true, false, true)
+	runNativeImageScenario(t, false, true, false, true, false)
 }
 
 func TestNativeImageAdvertisedRequiredExtensionReachesSelectedProvider(t *testing.T) {
-	runNativeImageScenario(t, false, true, false, false, true)
+	runNativeImageScenario(t, false, true, false, false, false, true)
 }
 
 func TestNativeImageUnadvertisedRequiredExtensionRefusesBeforeAdmission(t *testing.T) {
-	runNativeImageScenario(t, false, true, false, false, true, false)
+	runNativeImageScenario(t, false, true, false, false, false, true, false)
 }
 
-func runNativeImageScenario(t *testing.T, edit, persistOutput, cancelWork, deny bool, require ...bool) {
+func runNativeImageScenario(t *testing.T, edit, persistOutput, cancelWork, deny, stopUnconfirmed bool, require ...bool) {
 	withExtension := len(require) > 0 && require[0]
 	advertiseExtension := len(require) < 2 || require[1]
-	if err := identity.CanEver(listen.Program); err != nil {
-		t.Skip(err)
+	if programProofUnavailable() {
+		t.Skip("Program proof unavailable")
 	}
 	store, err := storage.NewContentStore("engine", t.TempDir())
 	if err != nil {
@@ -99,7 +107,7 @@ func runNativeImageScenario(t *testing.T, edit, persistOutput, cancelWork, deny 
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine := nativeTestEngine{waitCancel: cancelWork, expectExtensions: withExtension, started: make(chan struct{}), cancelled: make(chan struct{})}
+	engine := nativeTestEngine{waitCancel: cancelWork, stopUnconfirmed: stopUnconfirmed, expectExtensions: withExtension, started: make(chan struct{}), cancelled: make(chan struct{})}
 	leaf, err := inference.New(inference.Config{Router: router.New(engineHost), ImageEngine: engine, ImageEngineHost: engineHost,
 		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
 		Apply: func(context.Context, inference.Subject, string, string, string) (map[string]string, string) {
@@ -119,6 +127,10 @@ func runNativeImageScenario(t *testing.T, edit, persistOutput, cancelWork, deny 
 		PrepareContentWrite: func(_ context.Context, _ inference.Subject, _, _ string, _ int64) (inference.ContentCommitter, inference.ContentOutcome) {
 			return func(_ context.Context, digest string, data []byte) inference.ContentOutcome {
 				if !persistOutput {
+					return inference.ContentResolved
+				}
+				// Held bytes resolve as the runtime's committer answers them.
+				if _, held := store.Find(digest); held {
 					return inference.ContentResolved
 				}
 				ref, err := store.Place(digest, int64(len(data)))
@@ -244,8 +256,12 @@ func runNativeImageScenario(t *testing.T, edit, persistOutput, cancelWork, deny 
 		if progress.Outcome != wire.PageOutcomePage || len(progress.Deltas) == 0 || progress.Deltas[0].ImageProgress == nil {
 			t.Fatalf("provider progress not relayed before cancellation %+v", progress)
 		}
-		if result := mediator.CancelImage(subject, a.Operation); result.Outcome != wire.CancelOutcomeCancelled {
-			t.Fatalf("cancel %+v", result)
+		wantCancel := wire.CancelOutcomeCancelled
+		if stopUnconfirmed {
+			wantCancel = wire.CancelOutcomeUnavailable
+		}
+		if result := mediator.CancelImage(t.Context(), subject, a.Operation); result.Outcome != wantCancel {
+			t.Fatalf("cancel %+v, want %s", result, wantCancel)
 		}
 		select {
 		case <-engine.cancelled:
@@ -268,6 +284,12 @@ func runNativeImageScenario(t *testing.T, edit, persistOutput, cancelWork, deny 
 			t.Fatalf("missing image terminal %+v", page)
 		}
 		cursor = page.Next
+	}
+	if stopUnconfirmed {
+		if end.Outcome != wire.ReplyOutcomeUnavailable || end.Reason != "engine:stop_unconfirmed" || len(end.Deliveries) != 0 || saved != nil {
+			t.Fatalf("unconfirmed native image end %+v", end)
+		}
+		return
 	}
 	if cancelWork {
 		if end.Outcome != wire.ReplyOutcomeCancelled {

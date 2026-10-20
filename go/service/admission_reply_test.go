@@ -2,11 +2,11 @@ package service
 
 import (
 	"context"
-	"runtime"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
-	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
@@ -21,13 +21,16 @@ import (
 // unavailable activating:modelhost was written into a closed pipe; the
 // plugin then showed "The last request may still have run".
 func TestNativeStartOntoALaunchingHostAnswersWhileTheCallerListens(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
-	host := router.OpenAICompatible("launching", "http://launching.invalid", "/v1", []string{"fixture-model"})
+	engine := httptest.NewServer(http.NotFoundHandler())
+	defer engine.Close()
+	host := router.OpenAICompatible("launching", engine.URL, "/v1", []string{"fixture-model"})
 	host.Profiles = []string{router.ProfileChat}
 	p, err := inference.New(inference.Config{ChatLogicalOwner: "fixture-owner", Router: router.New(host),
-		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
+		LocalHTTP: fixtureLocalEngine(t, engine),
+		Decide:    func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
 		Apply: func(context.Context, inference.Subject, string, string, string) (map[string]string, string) {
 			return nil, "applied"
 		},
@@ -58,7 +61,7 @@ func TestNativeStartOntoALaunchingHostAnswersWhileTheCallerListens(t *testing.T)
 		<-done
 		p.Close()
 	})
-	transport := listen.FrameClient{Endpoint: endpoint}.WithDefaults(listen.DefaultFrameTimeout, MaxFrameBytes)
+	transport := listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)}.WithDefaults(listen.DefaultFrameTimeout, MaxFrameBytes)
 	client := wire.NewChatV3Client(transport)
 	window, err := client.GetHistoryWindow()
 	if err != nil || window.Window == nil {

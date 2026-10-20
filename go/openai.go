@@ -20,9 +20,35 @@ var openAIFeatures = map[string]bool{FeatureTools: true, FeatureJSONSchema: true
 // openAIExtensions are the extension keys this wire maps onto request fields.
 var openAIExtensions = map[string]string{"openai/reasoning_effort": "reasoning_effort", "openai/user": "user"}
 
+// samplingExtensions are the OA-standard sampling extensions this wire maps
+// onto request fields (architect rulings 2026-11-22 review, ruling 4). Each
+// value is a JSON number; seed is an integer.
+var samplingExtensions = map[string]string{"sampling/top_p": "top_p", "sampling/seed": "seed",
+	"sampling/frequency_penalty": "frequency_penalty", "sampling/presence_penalty": "presence_penalty"}
+
+// samplingValue is value as the JSON number key's field takes, or false when
+// it is no such number.
+func samplingValue(key, value string) (json.Number, bool) {
+	var n json.Number
+	if json.Unmarshal([]byte(value), &n) != nil || strings.TrimSpace(value) != value {
+		return "", false
+	}
+	if key == "sampling/seed" {
+		if _, err := n.Int64(); err != nil {
+			return "", false
+		}
+	} else if _, err := n.Float64(); err != nil {
+		return "", false
+	}
+	return n, true
+}
+
 func (openAI) unsupported(req wire.Request) string {
 	known := map[string]bool{}
 	for k := range openAIExtensions {
+		known[k] = true
+	}
+	for k := range samplingExtensions {
 		known[k] = true
 	}
 	return unsupportedBy(req, openAIFeatures, known)
@@ -95,6 +121,11 @@ func openAIBody(model string, req wire.Request, images map[string][]byte) map[st
 	for key, value := range req.Extensions {
 		if field, ok := openAIExtensions[key]; ok {
 			body[field] = value
+		}
+		if field, ok := samplingExtensions[key]; ok {
+			if n, ok := samplingValue(key, value); ok {
+				body[field] = n
+			}
 		}
 	}
 	return body

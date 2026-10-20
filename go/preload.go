@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	rightsclient "github.com/openabstractions/abstraction-rights/go/client"
+	"github.com/openabstractions/abstraction-rights/go/service/enforce"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
@@ -129,7 +130,7 @@ func (p *Provider) Preload(ctx context.Context, subject Subject, req wire.Reques
 			return refuse(wire.PreloadOutcomeUnsupportedFeature, reason)
 		}
 	}
-	word, err := p.cfg.Decide(ctx, subject, ActionComplete, ResourceHost(host.Name))
+	word, err := p.decideSelectedHost(ctx, subject, host)
 	if err != nil || ctx.Err() != nil {
 		p.report(err)
 		return refuse(wire.PreloadOutcomeUnavailable, "rights:unavailable")
@@ -137,7 +138,7 @@ func (p *Provider) Preload(ctx context.Context, subject Subject, req wire.Reques
 	outcome, _ := rightsclient.ParseDecisionOutcome(word)
 	switch {
 	case outcome == rightsclient.DecisionOutcomePermitted:
-	case rightsclient.Evaluated(outcome):
+	case enforce.Evaluated(outcome):
 		return refuse(wire.PreloadOutcomeNotPermitted, "rights:"+word)
 	default:
 		return refuse(wire.PreloadOutcomeUnavailable, "rights:unavailable")
@@ -169,7 +170,7 @@ func (p *Provider) Preload(ctx context.Context, subject Subject, req wire.Reques
 	}
 	// The readiness hook may wait without any operation or model reservation
 	// for Recheck to observe. Re-read complete before evaluating the prefix.
-	if refusal, err := p.standing(ctx, subject, host.Name, ""); err != nil {
+	if refusal, err := p.standing(ctx, subject, host, ""); err != nil {
 		return refuse(wire.PreloadOutcomeUnavailable, "rights:unavailable")
 	} else if refusal != "" {
 		return refuse(wire.PreloadOutcomeNotPermitted, refusal)
@@ -182,7 +183,11 @@ func (p *Provider) Preload(ctx context.Context, subject Subject, req wire.Reques
 		if err != nil {
 			return refuse(wire.PreloadOutcomeInvalid, "upstream:encoding")
 		}
-		outcome, reason, tokens := p.cfg.EvaluatePrefix(ctx, host, model, raw)
+		// The provider may keep the evaluated prefix in its persisted
+		// prompt cache under the caller's own partition, never another's.
+		partition, _ := chatCacheScope(subject, "")
+		evaluate := context.WithValue(ctx, executionCacheScopeKey{}, chatCacheBinding{partition: partition, persist: partition != ""})
+		outcome, reason, tokens := p.cfg.EvaluatePrefix(evaluate, host, model, raw)
 		reply = wire.PreloadReply{Outcome: outcome, Reason: reason, Tokens: tokens}
 	}
 	if !reply.Outcome.Known() {

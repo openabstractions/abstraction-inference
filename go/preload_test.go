@@ -7,13 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
@@ -251,14 +249,14 @@ func (f preloaderFunc) Preload(req wire.Request) (wire.PreloadReply, error) { re
 // beside chat@1, and returns the router host the runtime builds for it.
 func nativePreloadFixture(t *testing.T, preloads bool, preload func(wire.Request) (wire.PreloadReply, error)) *router.Host {
 	t.Helper()
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoint := listen.Endpoint("inf-preload-" + fixtureSuffix())
+	endpoint := nativeFixtureEndpoint(t, "inf-preload-"+fixtureSuffix())
 	l, err := listen.ListenFramed(endpoint, listen.Program)
 	if err != nil {
 		t.Fatal(err)

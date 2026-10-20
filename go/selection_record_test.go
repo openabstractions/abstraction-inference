@@ -46,6 +46,9 @@ func (selectionRemoteInventory) Offer(routerwire.OfferRequest) (routerwire.Offer
 func (selectionRemoteInventory) ObserveOffer(routerwire.OfferRequest, string, int64) (routerwire.OfferObservation, error) {
 	return routerwire.OfferObservation{}, nil
 }
+func (selectionRemoteInventory) ObserveHosts(string, int64) (routerwire.HostsObservation, error) {
+	return routerwire.HostsObservation{Outcome: routerwire.HostsObservationOutcomeUnavailable}, nil
+}
 
 // selectionRemoteChat is the remote runtime's chat@1. observe decides how the
 // accepted operation's observation is answered.
@@ -169,6 +172,7 @@ func newSelectionFixture(t *testing.T, reachable bool, observe func() (wire.Delt
 	routes := router.New(lab, router.OpenAICompatible("local", local.URL, "/v1", []string{"local-model"}))
 	records := make(chan inference.Record, 16)
 	provider, err := inference.New(inference.Config{Router: routes, SurveyAge: time.Hour, Record: func(r inference.Record) { records <- r },
+		LocalHTTP: func(context.Context, *router.Host) (*http.Client, error) { return local.Client(), nil },
 		Decide: func(_ context.Context, _ inference.Subject, _ string, resource string) (string, error) {
 			if decide != nil {
 				return decide(resource), nil

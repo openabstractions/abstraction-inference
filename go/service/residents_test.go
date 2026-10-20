@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
@@ -23,7 +24,7 @@ import (
 // states its residents on Describe (MODELHOST-H10), and the router reads
 // them as the host's residency.
 func TestDesignatedLeafStatesItsResidentsToTheRouter(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	exe, err := os.Executable()
@@ -49,13 +50,21 @@ func TestDesignatedLeafStatesItsResidentsToTheRouter(t *testing.T) {
 		t.Fatal(err)
 	}
 	endpoint := endpointFor(t)
-	leaf, err := ListenDesignatedLeaf(endpoint, provider, inference.ExecutionLocal, program)
+	leaf, err := listenDesignatedAt(endpoint, provider, inference.ExecutionLocal, program)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var mu sync.Mutex
 	loaded := []string{"qwen3.6-35b-a3b"}
 	leaf.Residents = func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(loaded) }
+	// The model host's holder states the card, size, last use and unload
+	// time of each loaded model (models ps).
+	lastUsed := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	stated := router.ResidentModel{Model: "qwen3.6-35b-a3b", Cards: []string{"card:0"}, Bytes: 21 << 30,
+		LastUsed: lastUsed, UnloadAt: lastUsed.Add(5 * time.Minute)}
+	leaf.ResidentModels = func() []router.ResidentModel {
+		return []router.ResidentModel{stated, {Model: "not-loaded", Bytes: 1}}
+	}
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- leaf.Serve(ctx) }()
@@ -90,6 +99,10 @@ func TestDesignatedLeafStatesItsResidentsToTheRouter(t *testing.T) {
 	if len(states) != 1 || !slices.Equal(states[0].Resident, []string{"qwen3.6-35b-a3b"}) || states[0].Why != "" {
 		t.Fatalf("host state %+v", states)
 	}
+	if got := states[0].Residents; len(got) != 1 || got[0].Model != stated.Model || !slices.Equal(got[0].Cards, stated.Cards) ||
+		got[0].Bytes != stated.Bytes || !got[0].LastUsed.Equal(stated.LastUsed) || !got[0].UnloadAt.Equal(stated.UnloadAt) {
+		t.Fatalf("residents %+v, want only %+v", got, stated)
+	}
 	decision, _ := routes.Route(router.Request{Model: "qwen3.6-35b-a3b", Profile: router.ProfileChat})
 	if decision.Verdict != router.Resident {
 		t.Fatalf("route %s, want resident", decision.Verdict)
@@ -104,7 +117,7 @@ func TestDesignatedLeafStatesItsResidentsToTheRouter(t *testing.T) {
 		t.Fatalf("residency after unload %v", got)
 	}
 	states, _, _, _, _ = routes.Residency(false)
-	if len(states) != 1 || len(states[0].Resident) != 0 || states[0].Why != "" {
+	if len(states) != 1 || len(states[0].Resident) != 0 || len(states[0].Residents) != 0 || states[0].Why != "" {
 		t.Fatalf("host state after unload %+v", states)
 	}
 }
@@ -124,6 +137,33 @@ func TestResidentCapabilitiesRoundTrip(t *testing.T) {
 		many[i] = string(rune('a'+i%26)) + string(rune('a'+i/26))
 	}
 	if capabilities := router.ResidentCapabilities(many); len(capabilities) > 32 {
+		t.Fatalf("%d capabilities exceed the description's 32", len(capabilities))
+	}
+}
+
+// A resident's facts ride beside its name within the description's 32
+// entries and read back as stated; a name with no facts states none.
+func TestResidentModelCapabilitiesRoundTrip(t *testing.T) {
+	at := time.Date(2026, 11, 24, 12, 0, 0, 123456000, time.UTC)
+	models := []router.ResidentModel{
+		{Model: "a", Cards: []string{"card:0", "card:1"}, Bytes: 4096, LastUsed: at, UnloadAt: at.Add(time.Minute)},
+		{Model: "c", Bytes: 7},
+	}
+	capabilities := router.ResidentModelCapabilities([]string{"a", "b", "c"}, map[string]int64{"a": 8192}, models)
+	got := router.ParseResidentModelCapabilities(capabilities)
+	if len(got) != 2 || got[0].Model != "a" || !slices.Equal(got[0].Cards, models[0].Cards) || got[0].Bytes != 4096 ||
+		!got[0].LastUsed.Equal(at) || !got[0].UnloadAt.Equal(at.Add(time.Minute)) || got[1].Model != "c" || got[1].Bytes != 7 {
+		t.Fatalf("parsed %+v from %v", got, capabilities)
+	}
+	if contexts := router.ParseResidentContextCapabilities(capabilities); contexts["a"] != 8192 {
+		t.Fatalf("contexts %v", contexts)
+	}
+	many := make([]string, 16)
+	for i := range many {
+		many[i] = string(rune('a' + i))
+		models = append(models, router.ResidentModel{Model: many[i], Cards: []string{"card:0"}, Bytes: 1, LastUsed: at, UnloadAt: at})
+	}
+	if capabilities := router.ResidentModelCapabilities(many, nil, models); len(capabilities) > 32 {
 		t.Fatalf("%d capabilities exceed the description's 32", len(capabilities))
 	}
 }

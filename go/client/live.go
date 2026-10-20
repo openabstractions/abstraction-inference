@@ -8,9 +8,6 @@ import (
 
 type Live struct{ transport listen.FrameClient }
 
-func NewLive(endpoint string) *Live {
-	return NewLiveWithTransport(listen.FrameClient{Endpoint: endpoint})
-}
 func NewLiveWithTransport(t listen.FrameClient) *Live {
 	return &Live{transport: t.WithDefaults(callMargin, 1<<20)}
 }

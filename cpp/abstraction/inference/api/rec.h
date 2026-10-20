@@ -4,6 +4,8 @@
 #include <abstraction/job/acceptance/rec.h>
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -12,6 +14,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace abstraction { namespace ipc { namespace detail { struct GeneratedFrameCall; } } }
 
 namespace abstraction::inference::api {
 
@@ -412,10 +416,12 @@ inline constexpr bool operator!=(std::string_view name, CancelOutcome value) { r
 
 inline const std::vector<std::string> kCancelOutcomeNames = {"cancelled", "ended", "unknown", "invalid", "forbidden", "unavailable"};
 
-inline const std::vector<std::string> kChatProgressPhaseNames = {"queued", "loading", "warming"};
+inline const std::vector<std::string> kChatProgressPhaseNames = {"queued", "loading", "warming", "activating", "authorizing"};
 inline constexpr std::string_view kChatProgressPhaseQueued = "queued";
 inline constexpr std::string_view kChatProgressPhaseLoading = "loading";
 inline constexpr std::string_view kChatProgressPhaseWarming = "warming";
+inline constexpr std::string_view kChatProgressPhaseActivating = "activating";
+inline constexpr std::string_view kChatProgressPhaseAuthorizing = "authorizing";
 
 enum class ChatPartKind : std::int32_t {
     Text = 1,
@@ -1377,6 +1383,47 @@ inline constexpr bool operator!=(std::string_view name, ProgramBudgetEditOutcome
 
 inline const std::vector<std::string> kProgramBudgetEditOutcomeNames = {"applied", "conflict", "invalid", "forbidden", "unavailable", "unsupported"};
 
+enum class OperatorObservationOutcome : std::int32_t {
+    Changed = 1,
+    Unchanged = 2,
+    Gap = 3,
+    Forbidden = 4,
+    Unavailable = 5,
+    Invalid = 6,
+};
+
+// The member's name on the wire; empty for a value that names no member.
+inline constexpr std::string_view wire_name(OperatorObservationOutcome value) {
+    switch (value) {
+        case OperatorObservationOutcome::Changed: return "changed";
+        case OperatorObservationOutcome::Unchanged: return "unchanged";
+        case OperatorObservationOutcome::Gap: return "gap";
+        case OperatorObservationOutcome::Forbidden: return "forbidden";
+        case OperatorObservationOutcome::Unavailable: return "unavailable";
+        case OperatorObservationOutcome::Invalid: return "invalid";
+    }
+    return {};
+}
+
+// The member a wire name spells; empty for a name this vocabulary refuses.
+inline std::optional<OperatorObservationOutcome> parse_operator_observation_outcome(std::string_view name) {
+    if (name == "changed") return OperatorObservationOutcome::Changed;
+    if (name == "unchanged") return OperatorObservationOutcome::Unchanged;
+    if (name == "gap") return OperatorObservationOutcome::Gap;
+    if (name == "forbidden") return OperatorObservationOutcome::Forbidden;
+    if (name == "unavailable") return OperatorObservationOutcome::Unavailable;
+    if (name == "invalid") return OperatorObservationOutcome::Invalid;
+    return std::nullopt;
+}
+
+// A member equals its wire name, so code holding the contract's word compares directly.
+inline constexpr bool operator==(OperatorObservationOutcome value, std::string_view name) { return wire_name(value) == name; }
+inline constexpr bool operator!=(OperatorObservationOutcome value, std::string_view name) { return wire_name(value) != name; }
+inline constexpr bool operator==(std::string_view name, OperatorObservationOutcome value) { return wire_name(value) == name; }
+inline constexpr bool operator!=(std::string_view name, OperatorObservationOutcome value) { return wire_name(value) != name; }
+
+inline const std::vector<std::string> kOperatorObservationOutcomeNames = {"changed", "unchanged", "gap", "forbidden", "unavailable", "invalid"};
+
 enum class CandidatePlacement : std::int32_t {
     Local = 1,
     Hosted = 2,
@@ -1444,13 +1491,14 @@ inline constexpr bool operator!=(std::string_view name, SelectionReadOutcome val
 
 inline const std::vector<std::string> kSelectionReadOutcomeNames = {"found", "unknown", "invalid", "forbidden", "unavailable"};
 
-inline const std::vector<std::string> kServiceErrorCodeNames = {"handler_error", "invalid_result", "unknown_version", "unknown_service", "unknown_method", "wrong_mode"};
+inline const std::vector<std::string> kServiceErrorCodeNames = {"handler_error", "invalid_result", "unknown_version", "unknown_service", "unknown_method", "wrong_mode", "internal"};
 inline constexpr std::string_view kServiceErrorCodeHandlerError = "handler_error";
 inline constexpr std::string_view kServiceErrorCodeInvalidResult = "invalid_result";
 inline constexpr std::string_view kServiceErrorCodeUnknownVersion = "unknown_version";
 inline constexpr std::string_view kServiceErrorCodeUnknownService = "unknown_service";
 inline constexpr std::string_view kServiceErrorCodeUnknownMethod = "unknown_method";
 inline constexpr std::string_view kServiceErrorCodeWrongMode = "wrong_mode";
+inline constexpr std::string_view kServiceErrorCodeInternal = "internal";
 
 enum class EndpointServiceReadiness : std::int32_t {
     Ready = 1,
@@ -2000,14 +2048,19 @@ struct Cancellation {
 
 // Provider-reported progress for one accepted chat request. done and total are
 // absent when unreported; reported zero stays zero. unit is the provider's
-// display label and is present with numeric progress. Its byte ceiling derives
-// from IPC-F1's one control frame; the whole encoded record must fit that
-// frame. Numbers and heartbeats are never synthesized.
+// display label and is present with numeric progress. waiting is a word from
+// abstraction-job's waiting-word catalogue (JOB-A15) naming what holds this
+// request, such as card:held_by:another-app. It is present only while that wait
+// lasts; the provider sends the next progress record without it when the wait
+// ends. Its byte ceiling derives from IPC-F1's one control frame; the whole
+// encoded record must fit that frame. Numbers and heartbeats are never
+// synthesized.
 struct ChatProgress {
     std::string phase;
     std::optional<std::int64_t> done;
     std::optional<std::int64_t> total;
     std::string unit;
+    std::string waiting;
 };
 
 // Token counts reported by the provider. Absent means unreported and zero means
@@ -2647,8 +2700,10 @@ struct HostChange {
 };
 
 // A local key minted for one program. program is the normalized absolute
-// executable path the window requires of the bound peer presenting the key.
-// name is the abstraction.credentials record holding it as kind
+// executable path the window requires of the bound peer presenting the key, or
+// msix:<package family> for a program inside an installed package, which the
+// window compares with the family of the packaged peer presenting the key. name
+// is the abstraction.credentials record holding it as kind
 // openabstractions/local-key@1. credential, when present, is the hosted
 // credential name the window's requests may spend under; without it the
 // window's requests are local-only. issued_unix_ms is when it was minted, in
@@ -2674,10 +2729,12 @@ struct KeyList {
 // applied carries the key, once, and its record. The key is the only secret
 // operator@1 ever returns: the runtime minted it, it authorizes nothing by
 // itself, and no later call reads it back. The operator gives it to the
-// program, for example as that program's API key setting. conflict means the
-// program holds an active key; revoke it first. invalid carries the field in
-// reason. no_secure_store means the runtime has no platform store to hold it.
-// Other outcomes carry no key and no record.
+// program, for example as that program's API key setting. On applied, reason is
+// empty, or for a key minted for a script host it is the script-host warning
+// the person reads beside the key. conflict means the program holds an active
+// key; revoke it first. invalid carries the field in reason. no_secure_store
+// means the runtime has no platform store to hold it. Other outcomes carry no
+// key and no record.
 struct KeyIssued {
     EditOutcome outcome{};
     std::string reason;
@@ -2791,6 +2848,38 @@ struct GatewayChange {
     std::string reason;
 };
 
+// page carries the Ollama surface setting kept in the runtime state at
+// revision, and the port in this runtime now. standard_port is the person's
+// switch: the gateway also answers Ollama's API on 127.0.0.1:11434. port_free
+// is true when nothing else listens on 11434; listening is true when OA holds
+// it now. extension_origins are the browser extension origins the /api routes
+// answer, each exactly chrome-extension://<id> or moz-extension://<uuid>. why
+// names the failure when standard_port is set and the port is not held, as
+// listen:<detail>. Refusals carry an empty revision, origins and why, and every
+// flag false.
+struct OllamaState {
+    ListOutcome outcome{};
+    std::string revision;
+    bool standard_port = false;
+    bool port_free = false;
+    bool listening = false;
+    std::vector<std::string> extension_origins;
+    std::string why;
+};
+
+// applied carries the new setting revision; the runtime has opened or closed
+// the standard port before replying. conflict means expected_revision is not
+// current and carries the current revision. invalid carries the field in
+// reason: extension_origins when an entry is not exactly one
+// chrome-extension://<id> or moz-extension://<uuid>. unavailable carries
+// listen:<detail> in reason when the setting was written and the port could not
+// be held. Other outcomes carry an empty revision.
+struct OllamaChange {
+    EditOutcome outcome{};
+    std::string revision;
+    std::string reason;
+};
+
 // One program's budget for a credential per UTC day: observed input plus output
 // tokens, currency millionths rounded up per reported cost, requests, generated
 // images, whole audio seconds and characters. Every value is nonnegative; zero
@@ -2853,6 +2942,17 @@ struct ProgramBudgetChange {
     std::string credential;
     std::string program;
     std::optional<ProgramBudget> budget;
+};
+
+// Signal-only invalidation of operator@1 Hosts, Keys, Requests, Gateway and the
+// standard-port read (INF-P6). Changed and unchanged carry the next cursor; an
+// empty after answers changed at once with the current cursor. Gap carries the
+// supplied cursor; restart with an empty after. Forbidden, unavailable and
+// invalid carry an empty next. It carries no records: the caller reads again
+// through the reads it invalidates.
+struct OperatorObservation {
+    OperatorObservationOutcome outcome{};
+    std::string next;
 };
 
 // applied carries the new revision. conflict carries the current revision when
@@ -3200,6 +3300,11 @@ struct OATranscriptionStartArguments {
     TranscriptionRequest request;
 };
 
+struct OATranscriptionStartByPolicyArguments {
+    std::string selection_policy;
+    TranscriptionRequest request;
+};
+
 struct OATranscriptionObserveArguments {
     std::string operation;
     std::int64_t cursor = 0;
@@ -3213,6 +3318,11 @@ struct OATranscriptionCancelArguments {
 };
 
 struct OASpeechStartArguments {
+    SpeechRequest request;
+};
+
+struct OASpeechStartByPolicyArguments {
+    std::string selection_policy;
     SpeechRequest request;
 };
 
@@ -3347,6 +3457,20 @@ struct OAOperatorSetGatewayArguments {
     std::string address;
 };
 
+struct OAOperatorOllamaArguments {
+};
+
+struct OAOperatorObserveOperatorArguments {
+    std::string after;
+    std::int64_t wait_ms = 0;
+};
+
+struct OAOperatorSetOllamaArguments {
+    std::string expected_revision;
+    bool standard_port = false;
+    std::vector<std::string> extension_origins;
+};
+
 struct OAOperatorProgramBudgetsArguments {
     std::string credential;
 };
@@ -3395,6 +3519,7 @@ struct OAServiceFrame {
     std::string service;
     std::string method;
     Raw arguments;
+    std::optional<std::int64_t> timeout_ms;
 };
 
 struct OAServiceReply {
@@ -3466,6 +3591,10 @@ struct OATranscriptionStartResult {
     Admission value;
 };
 
+struct OATranscriptionStartByPolicyResult {
+    Admission value;
+};
+
 struct OATranscriptionObserveResult {
     DeltaPage value;
 };
@@ -3475,6 +3604,10 @@ struct OATranscriptionCancelResult {
 };
 
 struct OASpeechStartResult {
+    Admission value;
+};
+
+struct OASpeechStartByPolicyResult {
     Admission value;
 };
 
@@ -3584,6 +3717,18 @@ struct OAOperatorGatewayResult {
 
 struct OAOperatorSetGatewayResult {
     GatewayChange value;
+};
+
+struct OAOperatorOllamaResult {
+    OllamaState value;
+};
+
+struct OAOperatorObserveOperatorResult {
+    OperatorObservation value;
+};
+
+struct OAOperatorSetOllamaResult {
+    OllamaChange value;
 };
 
 struct OAOperatorProgramBudgetsResult {
@@ -3701,11 +3846,14 @@ inline void enc_request_entry(std::string&, const RequestEntry&, int);
 inline void enc_request_page(std::string&, const RequestPage&, int);
 inline void enc_gateway_state(std::string&, const GatewayState&, int);
 inline void enc_gateway_change(std::string&, const GatewayChange&, int);
+inline void enc_ollama_state(std::string&, const OllamaState&, int);
+inline void enc_ollama_change(std::string&, const OllamaChange&, int);
 inline void enc_program_budget(std::string&, const ProgramBudget&, int);
 inline void enc_program_budget_entry(std::string&, const ProgramBudgetEntry&, int);
 inline void enc_program_budget_page(std::string&, const ProgramBudgetPage&, int);
 inline void enc_program_budget_result(std::string&, const ProgramBudgetResult&, int);
 inline void enc_program_budget_change(std::string&, const ProgramBudgetChange&, int);
+inline void enc_operator_observation(std::string&, const OperatorObservation&, int);
 inline void enc_selection_change(std::string&, const SelectionChange&, int);
 inline void enc_selection_candidate_v2(std::string&, const SelectionCandidateV2&, int);
 inline void enc_selection_policy_v2(std::string&, const SelectionPolicyV2&, int);
@@ -3729,9 +3877,11 @@ inline void enc_oa_chat_v3_cancel_arguments(std::string&, const OAChatV3CancelAr
 inline void enc_oa_preloader_preload_arguments(std::string&, const OAPreloaderPreloadArguments&, int);
 inline void enc_oa_embedder_embed_arguments(std::string&, const OAEmbedderEmbedArguments&, int);
 inline void enc_oa_transcription_start_arguments(std::string&, const OATranscriptionStartArguments&, int);
+inline void enc_oa_transcription_start_by_policy_arguments(std::string&, const OATranscriptionStartByPolicyArguments&, int);
 inline void enc_oa_transcription_observe_arguments(std::string&, const OATranscriptionObserveArguments&, int);
 inline void enc_oa_transcription_cancel_arguments(std::string&, const OATranscriptionCancelArguments&, int);
 inline void enc_oa_speech_start_arguments(std::string&, const OASpeechStartArguments&, int);
+inline void enc_oa_speech_start_by_policy_arguments(std::string&, const OASpeechStartByPolicyArguments&, int);
 inline void enc_oa_speech_observe_arguments(std::string&, const OASpeechObserveArguments&, int);
 inline void enc_oa_speech_cancel_arguments(std::string&, const OASpeechCancelArguments&, int);
 inline void enc_oa_live_start_arguments(std::string&, const OALiveStartArguments&, int);
@@ -3759,6 +3909,9 @@ inline void enc_oa_operator_audit_arguments(std::string&, const OAOperatorAuditA
 inline void enc_oa_operator_requests_arguments(std::string&, const OAOperatorRequestsArguments&, int);
 inline void enc_oa_operator_gateway_arguments(std::string&, const OAOperatorGatewayArguments&, int);
 inline void enc_oa_operator_set_gateway_arguments(std::string&, const OAOperatorSetGatewayArguments&, int);
+inline void enc_oa_operator_ollama_arguments(std::string&, const OAOperatorOllamaArguments&, int);
+inline void enc_oa_operator_observe_operator_arguments(std::string&, const OAOperatorObserveOperatorArguments&, int);
+inline void enc_oa_operator_set_ollama_arguments(std::string&, const OAOperatorSetOllamaArguments&, int);
 inline void enc_oa_operator_program_budgets_arguments(std::string&, const OAOperatorProgramBudgetsArguments&, int);
 inline void enc_oa_operator_set_program_budget_arguments(std::string&, const OAOperatorSetProgramBudgetArguments&, int);
 inline void enc_oa_selection_operator_v2_read_effective_arguments(std::string&, const OASelectionOperatorV2ReadEffectiveArguments&, int);
@@ -3785,9 +3938,11 @@ inline void enc_oa_chat_v3_cancel_result(std::string&, const OAChatV3CancelResul
 inline void enc_oa_preloader_preload_result(std::string&, const OAPreloaderPreloadResult&, int);
 inline void enc_oa_embedder_embed_result(std::string&, const OAEmbedderEmbedResult&, int);
 inline void enc_oa_transcription_start_result(std::string&, const OATranscriptionStartResult&, int);
+inline void enc_oa_transcription_start_by_policy_result(std::string&, const OATranscriptionStartByPolicyResult&, int);
 inline void enc_oa_transcription_observe_result(std::string&, const OATranscriptionObserveResult&, int);
 inline void enc_oa_transcription_cancel_result(std::string&, const OATranscriptionCancelResult&, int);
 inline void enc_oa_speech_start_result(std::string&, const OASpeechStartResult&, int);
+inline void enc_oa_speech_start_by_policy_result(std::string&, const OASpeechStartByPolicyResult&, int);
 inline void enc_oa_speech_observe_result(std::string&, const OASpeechObserveResult&, int);
 inline void enc_oa_speech_cancel_result(std::string&, const OASpeechCancelResult&, int);
 inline void enc_oa_live_start_result(std::string&, const OALiveStartResult&, int);
@@ -3815,6 +3970,9 @@ inline void enc_oa_operator_audit_result(std::string&, const OAOperatorAuditResu
 inline void enc_oa_operator_requests_result(std::string&, const OAOperatorRequestsResult&, int);
 inline void enc_oa_operator_gateway_result(std::string&, const OAOperatorGatewayResult&, int);
 inline void enc_oa_operator_set_gateway_result(std::string&, const OAOperatorSetGatewayResult&, int);
+inline void enc_oa_operator_ollama_result(std::string&, const OAOperatorOllamaResult&, int);
+inline void enc_oa_operator_observe_operator_result(std::string&, const OAOperatorObserveOperatorResult&, int);
+inline void enc_oa_operator_set_ollama_result(std::string&, const OAOperatorSetOllamaResult&, int);
 inline void enc_oa_operator_program_budgets_result(std::string&, const OAOperatorProgramBudgetsResult&, int);
 inline void enc_oa_operator_set_program_budget_result(std::string&, const OAOperatorSetProgramBudgetResult&, int);
 inline void enc_oa_selection_operator_v2_read_effective_result(std::string&, const OASelectionOperatorV2ReadEffectiveResult&, int);
@@ -4560,6 +4718,8 @@ inline void enc_chat_progress(std::string& out, const ChatProgress& v, int depth
     }
     if (const auto n = static_cast<std::uint64_t>(v.unit.size()); n != 0 && (n < 1ULL || n > 1048576ULL)) throw Refusal("bad_value",0);
     for (std::size_t i = 0; i < v.unit.size(); ++i) { const auto c = static_cast<unsigned char>(v.unit[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.unit.size() && static_cast<unsigned char>(v.unit[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    if (const auto n = static_cast<std::uint64_t>(v.waiting.size()); n != 0 && (n < 1ULL || n > 128ULL)) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.waiting.size(); ++i) { const auto c = static_cast<unsigned char>(v.waiting[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.waiting.size() && static_cast<unsigned char>(v.waiting[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
     out += '{';
     out += '\n';
     pad(out, depth + 1);
@@ -4592,6 +4752,15 @@ inline void enc_chat_progress(std::string& out, const ChatProgress& v, int depth
         esc(out, "unit");
         out += ": ";
         esc(out, v.unit);
+    }
+    encoded_counter.check(out, 1048576);
+    if (!v.waiting.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "waiting");
+        out += ": ";
+        esc(out, v.waiting);
     }
     encoded_counter.check(out, 1048576);
     out += '\n';
@@ -7645,6 +7814,88 @@ inline void enc_gateway_change(std::string& out, const GatewayChange& v, int dep
     out += '}';
 }
 
+inline void enc_ollama_state(std::string& out, const OllamaState& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.revision.size()); n > 128ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.extension_origins.size()); n > 16ULL) throw Refusal("bad_value",0);
+    for (const auto& oaElement : v.extension_origins) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.why.size()); n > 1024ULL) throw Refusal("bad_value",0);
+    if (wire_name(v.outcome).empty()) throw Refusal("bad_enum", 0);
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "outcome");
+    out += ": ";
+    esc(out, std::string(wire_name(v.outcome)));
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "revision");
+    out += ": ";
+    esc(out, v.revision);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "standard_port");
+    out += ": ";
+    out += v.standard_port ? "true" : "false";
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "port_free");
+    out += ": ";
+    out += v.port_free ? "true" : "false";
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "listening");
+    out += ": ";
+    out += v.listening ? "true" : "false";
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "extension_origins");
+    out += ": ";
+    strs(out, v.extension_origins, depth + 1);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "why");
+    out += ": ";
+    esc(out, v.why);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_ollama_change(std::string& out, const OllamaChange& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.revision.size()); n > 128ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.reason.size()); n > 1024ULL) throw Refusal("bad_value",0);
+    if (wire_name(v.outcome).empty()) throw Refusal("bad_enum", 0);
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "outcome");
+    out += ": ";
+    esc(out, std::string(wire_name(v.outcome)));
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "revision");
+    out += ": ";
+    esc(out, v.revision);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "reason");
+    out += ": ";
+    esc(out, v.reason);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
 inline void enc_program_budget(std::string& out, const ProgramBudget& v, int depth) {
     if (v.tokens_per_day < 0LL || v.tokens_per_day > 9223372036854775807LL) throw Refusal("bad_value",0);
     if (v.micros_per_day < 0LL || v.micros_per_day > 9223372036854775807LL) throw Refusal("bad_value",0);
@@ -7849,6 +8100,27 @@ inline void enc_program_budget_change(std::string& out, const ProgramBudgetChang
         out += ": ";
         enc_program_budget(out, *v.budget, depth + 1);
     }
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_operator_observation(std::string& out, const OperatorObservation& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.next.size()); n > 256ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.next.size(); ++i) { const auto c = static_cast<unsigned char>(v.next[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.next.size() && static_cast<unsigned char>(v.next[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    if (wire_name(v.outcome).empty()) throw Refusal("bad_enum", 0);
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "outcome");
+    out += ": ";
+    esc(out, std::string(wire_name(v.outcome)));
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "next");
+    out += ": ";
+    esc(out, v.next);
     out += '\n';
     pad(out, depth);
     out += '}';
@@ -8464,6 +8736,26 @@ inline void enc_oa_transcription_start_arguments(std::string& out, const OATrans
     out += '}';
 }
 
+inline void enc_oa_transcription_start_by_policy_arguments(std::string& out, const OATranscriptionStartByPolicyArguments& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.selection_policy.size()); n < 1ULL || n > 64ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.selection_policy.size(); ++i) { const auto c = static_cast<unsigned char>(v.selection_policy[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.selection_policy.size() && static_cast<unsigned char>(v.selection_policy[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "selection_policy");
+    out += ": ";
+    esc(out, v.selection_policy);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "request");
+    out += ": ";
+    enc_transcription_request(out, v.request, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
 inline void enc_oa_transcription_observe_arguments(std::string& out, const OATranscriptionObserveArguments& v, int depth) {
     out += '{';
     out += '\n';
@@ -8514,6 +8806,26 @@ inline void enc_oa_transcription_cancel_arguments(std::string& out, const OATran
 
 inline void enc_oa_speech_start_arguments(std::string& out, const OASpeechStartArguments& v, int depth) {
     out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "request");
+    out += ": ";
+    enc_speech_request(out, v.request, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_speech_start_by_policy_arguments(std::string& out, const OASpeechStartByPolicyArguments& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.selection_policy.size()); n < 1ULL || n > 64ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.selection_policy.size(); ++i) { const auto c = static_cast<unsigned char>(v.selection_policy[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.selection_policy.size() && static_cast<unsigned char>(v.selection_policy[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "selection_policy");
+    out += ": ";
+    esc(out, v.selection_policy);
+    out += ',';
     out += '\n';
     pad(out, depth + 1);
     esc(out, "request");
@@ -8990,6 +9302,63 @@ inline void enc_oa_operator_set_gateway_arguments(std::string& out, const OAOper
     out += '}';
 }
 
+inline void enc_oa_operator_ollama_arguments(std::string& out, const OAOperatorOllamaArguments& v, int depth) {
+    (void)v;
+    (void)depth;
+    out += '{';
+    out += '}';
+}
+
+inline void enc_oa_operator_observe_operator_arguments(std::string& out, const OAOperatorObserveOperatorArguments& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.after.size()); n > 256ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.after.size(); ++i) { const auto c = static_cast<unsigned char>(v.after[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.after.size() && static_cast<unsigned char>(v.after[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    if (v.wait_ms < 0LL || v.wait_ms > 30000LL) throw Refusal("bad_value",0);
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "after");
+    out += ": ";
+    esc(out, v.after);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "wait_ms");
+    out += ": ";
+    num(out, v.wait_ms);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_operator_set_ollama_arguments(std::string& out, const OAOperatorSetOllamaArguments& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.expected_revision.size()); n > 128ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.extension_origins.size()); n > 16ULL) throw Refusal("bad_value",0);
+    for (const auto& oaElement : v.extension_origins) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
+    }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "expected_revision");
+    out += ": ";
+    esc(out, v.expected_revision);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "standard_port");
+    out += ": ";
+    out += v.standard_port ? "true" : "false";
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "extension_origins");
+    out += ": ";
+    strs(out, v.extension_origins, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
 inline void enc_oa_operator_program_budgets_arguments(std::string& out, const OAOperatorProgramBudgetsArguments& v, int depth) {
     if (const auto n = static_cast<std::uint64_t>(v.credential.size()); n > 64ULL) throw Refusal("bad_value",0);
     out += '{';
@@ -9171,6 +9540,14 @@ inline void enc_oa_service_frame(std::string& out, const OAServiceFrame& v, int 
     esc(out, "arguments");
     out += ": ";
     out += v.arguments;
+    if (v.timeout_ms.has_value()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "timeout_ms");
+        out += ": ";
+        num(out, *v.timeout_ms);
+    }
     out += '\n';
     pad(out, depth);
     out += '}';
@@ -9398,6 +9775,18 @@ inline void enc_oa_transcription_start_result(std::string& out, const OATranscri
     out += '}';
 }
 
+inline void enc_oa_transcription_start_by_policy_result(std::string& out, const OATranscriptionStartByPolicyResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_admission(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
 inline void enc_oa_transcription_observe_result(std::string& out, const OATranscriptionObserveResult& v, int depth) {
     out += '{';
     out += '\n';
@@ -9423,6 +9812,18 @@ inline void enc_oa_transcription_cancel_result(std::string& out, const OATranscr
 }
 
 inline void enc_oa_speech_start_result(std::string& out, const OASpeechStartResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_admission(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_speech_start_by_policy_result(std::string& out, const OASpeechStartByPolicyResult& v, int depth) {
     out += '{';
     out += '\n';
     pad(out, depth + 1);
@@ -9753,6 +10154,42 @@ inline void enc_oa_operator_set_gateway_result(std::string& out, const OAOperato
     esc(out, "value");
     out += ": ";
     enc_gateway_change(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_operator_ollama_result(std::string& out, const OAOperatorOllamaResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_ollama_state(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_operator_observe_operator_result(std::string& out, const OAOperatorObserveOperatorResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_operator_observation(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_operator_set_ollama_result(std::string& out, const OAOperatorSetOllamaResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_ollama_change(out, v.value, depth + 1);
     out += '\n';
     pad(out, depth);
     out += '}';
@@ -10395,11 +10832,14 @@ inline RequestEntry decode_request_entry(Reader& r);
 inline RequestPage decode_request_page(Reader& r);
 inline GatewayState decode_gateway_state(Reader& r);
 inline GatewayChange decode_gateway_change(Reader& r);
+inline OllamaState decode_ollama_state(Reader& r);
+inline OllamaChange decode_ollama_change(Reader& r);
 inline ProgramBudget decode_program_budget(Reader& r);
 inline ProgramBudgetEntry decode_program_budget_entry(Reader& r);
 inline ProgramBudgetPage decode_program_budget_page(Reader& r);
 inline ProgramBudgetResult decode_program_budget_result(Reader& r);
 inline ProgramBudgetChange decode_program_budget_change(Reader& r);
+inline OperatorObservation decode_operator_observation(Reader& r);
 inline SelectionChange decode_selection_change(Reader& r);
 inline SelectionCandidateV2 decode_selection_candidate_v2(Reader& r);
 inline SelectionPolicyV2 decode_selection_policy_v2(Reader& r);
@@ -10423,9 +10863,11 @@ inline OAChatV3CancelArguments decode_oa_chat_v3_cancel_arguments(Reader& r);
 inline OAPreloaderPreloadArguments decode_oa_preloader_preload_arguments(Reader& r);
 inline OAEmbedderEmbedArguments decode_oa_embedder_embed_arguments(Reader& r);
 inline OATranscriptionStartArguments decode_oa_transcription_start_arguments(Reader& r);
+inline OATranscriptionStartByPolicyArguments decode_oa_transcription_start_by_policy_arguments(Reader& r);
 inline OATranscriptionObserveArguments decode_oa_transcription_observe_arguments(Reader& r);
 inline OATranscriptionCancelArguments decode_oa_transcription_cancel_arguments(Reader& r);
 inline OASpeechStartArguments decode_oa_speech_start_arguments(Reader& r);
+inline OASpeechStartByPolicyArguments decode_oa_speech_start_by_policy_arguments(Reader& r);
 inline OASpeechObserveArguments decode_oa_speech_observe_arguments(Reader& r);
 inline OASpeechCancelArguments decode_oa_speech_cancel_arguments(Reader& r);
 inline OALiveStartArguments decode_oa_live_start_arguments(Reader& r);
@@ -10453,6 +10895,9 @@ inline OAOperatorAuditArguments decode_oa_operator_audit_arguments(Reader& r);
 inline OAOperatorRequestsArguments decode_oa_operator_requests_arguments(Reader& r);
 inline OAOperatorGatewayArguments decode_oa_operator_gateway_arguments(Reader& r);
 inline OAOperatorSetGatewayArguments decode_oa_operator_set_gateway_arguments(Reader& r);
+inline OAOperatorOllamaArguments decode_oa_operator_ollama_arguments(Reader& r);
+inline OAOperatorObserveOperatorArguments decode_oa_operator_observe_operator_arguments(Reader& r);
+inline OAOperatorSetOllamaArguments decode_oa_operator_set_ollama_arguments(Reader& r);
 inline OAOperatorProgramBudgetsArguments decode_oa_operator_program_budgets_arguments(Reader& r);
 inline OAOperatorSetProgramBudgetArguments decode_oa_operator_set_program_budget_arguments(Reader& r);
 inline OASelectionOperatorV2ReadEffectiveArguments decode_oa_selection_operator_v2_read_effective_arguments(Reader& r);
@@ -10479,9 +10924,11 @@ inline OAChatV3CancelResult decode_oa_chat_v3_cancel_result(Reader& r);
 inline OAPreloaderPreloadResult decode_oa_preloader_preload_result(Reader& r);
 inline OAEmbedderEmbedResult decode_oa_embedder_embed_result(Reader& r);
 inline OATranscriptionStartResult decode_oa_transcription_start_result(Reader& r);
+inline OATranscriptionStartByPolicyResult decode_oa_transcription_start_by_policy_result(Reader& r);
 inline OATranscriptionObserveResult decode_oa_transcription_observe_result(Reader& r);
 inline OATranscriptionCancelResult decode_oa_transcription_cancel_result(Reader& r);
 inline OASpeechStartResult decode_oa_speech_start_result(Reader& r);
+inline OASpeechStartByPolicyResult decode_oa_speech_start_by_policy_result(Reader& r);
 inline OASpeechObserveResult decode_oa_speech_observe_result(Reader& r);
 inline OASpeechCancelResult decode_oa_speech_cancel_result(Reader& r);
 inline OALiveStartResult decode_oa_live_start_result(Reader& r);
@@ -10509,6 +10956,9 @@ inline OAOperatorAuditResult decode_oa_operator_audit_result(Reader& r);
 inline OAOperatorRequestsResult decode_oa_operator_requests_result(Reader& r);
 inline OAOperatorGatewayResult decode_oa_operator_gateway_result(Reader& r);
 inline OAOperatorSetGatewayResult decode_oa_operator_set_gateway_result(Reader& r);
+inline OAOperatorOllamaResult decode_oa_operator_ollama_result(Reader& r);
+inline OAOperatorObserveOperatorResult decode_oa_operator_observe_operator_result(Reader& r);
+inline OAOperatorSetOllamaResult decode_oa_operator_set_ollama_result(Reader& r);
 inline OAOperatorProgramBudgetsResult decode_oa_operator_program_budgets_result(Reader& r);
 inline OAOperatorSetProgramBudgetResult decode_oa_operator_set_program_budget_result(Reader& r);
 inline OASelectionOperatorV2ReadEffectiveResult decode_oa_selection_operator_v2_read_effective_result(Reader& r);
@@ -11496,6 +11946,10 @@ inline ChatProgress decode_chat_progress(Reader& r) {
                 if (seen & 8u) r.refuse("duplicate_field");
                 seen |= 8u;
                 v.unit = r.str();
+            } else if (key == "waiting") {
+                if (seen & 16u) r.refuse("duplicate_field");
+                seen |= 16u;
+                v.waiting = r.str();
             } else {
                 if (!unknown_keys.emplace(key, true).second) r.refuse("duplicate_key");
                 r.skip_value();
@@ -11517,6 +11971,8 @@ inline ChatProgress decode_chat_progress(Reader& r) {
     }
     if (const auto n = static_cast<std::uint64_t>(v.unit.size()); n != 0 && (n < 1ULL || n > 1048576ULL)) r.refuse("bad_value");
     for (std::size_t i = 0; i < v.unit.size(); ++i) { const auto c = static_cast<unsigned char>(v.unit[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.unit.size() && static_cast<unsigned char>(v.unit[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    if (const auto n = static_cast<std::uint64_t>(v.waiting.size()); n != 0 && (n < 1ULL || n > 128ULL)) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.waiting.size(); ++i) { const auto c = static_cast<unsigned char>(v.waiting[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.waiting.size() && static_cast<unsigned char>(v.waiting[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
     return v;
 }
 
@@ -15230,6 +15686,130 @@ inline GatewayChange decode_gateway_change(Reader& r) {
     return v;
 }
 
+inline OllamaState decode_ollama_state(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OllamaState v;
+    std::map<std::string, bool> unknown_keys;
+    std::optional<std::string> wire_outcome;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "outcome") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                wire_outcome = r.str();
+            } else if (key == "revision") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.revision = r.str();
+            } else if (key == "standard_port") {
+                if (seen & 4u) r.refuse("duplicate_field");
+                seen |= 4u;
+                v.standard_port = r.boolean();
+            } else if (key == "port_free") {
+                if (seen & 8u) r.refuse("duplicate_field");
+                seen |= 8u;
+                v.port_free = r.boolean();
+            } else if (key == "listening") {
+                if (seen & 16u) r.refuse("duplicate_field");
+                seen |= 16u;
+                v.listening = r.boolean();
+            } else if (key == "extension_origins") {
+                if (seen & 32u) r.refuse("duplicate_field");
+                seen |= 32u;
+                v.extension_origins = r.str_list();
+            } else if (key == "why") {
+                if (seen & 64u) r.refuse("duplicate_field");
+                seen |= 64u;
+                v.why = r.str();
+            } else {
+                if (!unknown_keys.emplace(key, true).second) r.refuse("duplicate_key");
+                r.skip_value();
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 127u) != 127u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.revision.size()); n > 128ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.extension_origins.size()); n > 16ULL) r.refuse("bad_value");
+    for (const auto& oaElement : v.extension_origins) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.why.size()); n > 1024ULL) r.refuse("bad_value");
+    if (wire_outcome) {
+        const auto parsed = parse_list_outcome(*wire_outcome);
+        if (!parsed) r.refuse("bad_enum");
+        v.outcome = *parsed;
+    }
+    return v;
+}
+
+inline OllamaChange decode_ollama_change(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OllamaChange v;
+    std::optional<std::string> wire_outcome;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "outcome") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                wire_outcome = r.str();
+            } else if (key == "revision") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.revision = r.str();
+            } else if (key == "reason") {
+                if (seen & 4u) r.refuse("duplicate_field");
+                seen |= 4u;
+                v.reason = r.str();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 7u) != 7u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.revision.size()); n > 128ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.reason.size()); n > 1024ULL) r.refuse("bad_value");
+    if (wire_outcome) {
+        const auto parsed = parse_edit_outcome(*wire_outcome);
+        if (!parsed) r.refuse("bad_enum");
+        v.outcome = *parsed;
+    }
+    return v;
+}
+
 inline ProgramBudget decode_program_budget(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
     r.enter();
@@ -15499,6 +16079,53 @@ inline ProgramBudgetChange decode_program_budget_change(Reader& r) {
     if (const auto n = static_cast<std::uint64_t>(v.expected_revision.size()); n > 128ULL) r.refuse("bad_value");
     if (const auto n = static_cast<std::uint64_t>(v.credential.size()); n > 64ULL) r.refuse("bad_value");
     if (const auto n = static_cast<std::uint64_t>(v.program.size()); n > 4096ULL) r.refuse("bad_value");
+    return v;
+}
+
+inline OperatorObservation decode_operator_observation(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OperatorObservation v;
+    std::optional<std::string> wire_outcome;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "outcome") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                wire_outcome = r.str();
+            } else if (key == "next") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.next = r.str();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 3u) != 3u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.next.size()); n > 256ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.next.size(); ++i) { const auto c = static_cast<unsigned char>(v.next[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.next.size() && static_cast<unsigned char>(v.next[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    if (wire_outcome) {
+        const auto parsed = parse_operator_observation_outcome(*wire_outcome);
+        if (!parsed) r.refuse("bad_enum");
+        v.outcome = *parsed;
+    }
     return v;
 }
 
@@ -16577,6 +17204,47 @@ inline OATranscriptionStartArguments decode_oa_transcription_start_arguments(Rea
     return v;
 }
 
+inline OATranscriptionStartByPolicyArguments decode_oa_transcription_start_by_policy_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OATranscriptionStartByPolicyArguments v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "selection_policy") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.selection_policy = r.str();
+            } else if (key == "request") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.request = decode_transcription_request(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 3u) != 3u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.selection_policy.size()); n < 1ULL || n > 64ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.selection_policy.size(); ++i) { const auto c = static_cast<unsigned char>(v.selection_policy[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.selection_policy.size() && static_cast<unsigned char>(v.selection_policy[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    return v;
+}
+
 inline OATranscriptionObserveArguments decode_oa_transcription_observe_arguments(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
     r.enter();
@@ -16695,6 +17363,47 @@ inline OASpeechStartArguments decode_oa_speech_start_arguments(Reader& r) {
     ++r.pos;
     --r.depth;
     if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
+inline OASpeechStartByPolicyArguments decode_oa_speech_start_by_policy_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OASpeechStartByPolicyArguments v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "selection_policy") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.selection_policy = r.str();
+            } else if (key == "request") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.request = decode_speech_request(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 3u) != 3u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.selection_policy.size()); n < 1ULL || n > 64ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.selection_policy.size(); ++i) { const auto c = static_cast<unsigned char>(v.selection_policy[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.selection_policy.size() && static_cast<unsigned char>(v.selection_policy[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
     return v;
 }
 
@@ -17733,6 +18442,126 @@ inline OAOperatorSetGatewayArguments decode_oa_operator_set_gateway_arguments(Re
     return v;
 }
 
+inline OAOperatorOllamaArguments decode_oa_operator_ollama_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAOperatorOllamaArguments v;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (false) {
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    return v;
+}
+
+inline OAOperatorObserveOperatorArguments decode_oa_operator_observe_operator_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAOperatorObserveOperatorArguments v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "after") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.after = r.str();
+            } else if (key == "wait_ms") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.wait_ms = r.integer(INT64_MIN, INT64_MAX);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 3u) != 3u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.after.size()); n > 256ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.after.size(); ++i) { const auto c = static_cast<unsigned char>(v.after[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.after.size() && static_cast<unsigned char>(v.after[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    if (v.wait_ms < 0LL || v.wait_ms > 30000LL) r.refuse("bad_value");
+    return v;
+}
+
+inline OAOperatorSetOllamaArguments decode_oa_operator_set_ollama_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAOperatorSetOllamaArguments v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "expected_revision") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.expected_revision = r.str();
+            } else if (key == "standard_port") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.standard_port = r.boolean();
+            } else if (key == "extension_origins") {
+                if (seen & 4u) r.refuse("duplicate_field");
+                seen |= 4u;
+                v.extension_origins = r.str_list();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 7u) != 7u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.expected_revision.size()); n > 128ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.extension_origins.size()); n > 16ULL) r.refuse("bad_value");
+    for (const auto& oaElement : v.extension_origins) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
+    }
+    return v;
+}
+
 inline OAOperatorProgramBudgetsArguments decode_oa_operator_program_budgets_arguments(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
     r.enter();
@@ -18114,6 +18943,10 @@ inline OAServiceFrame decode_oa_service_frame(Reader& r) {
                 if (seen & 8u) r.refuse("duplicate_field");
                 seen |= 8u;
                 v.arguments = r.raw_value();
+            } else if (key == "timeout_ms") {
+                if (seen & 16u) r.refuse("duplicate_field");
+                seen |= 16u;
+                v.timeout_ms = r.integer(INT64_MIN, INT64_MAX);
             } else {
                 r.refuse("unknown_field");
             }
@@ -18709,6 +19542,41 @@ inline OATranscriptionStartResult decode_oa_transcription_start_result(Reader& r
     return v;
 }
 
+inline OATranscriptionStartByPolicyResult decode_oa_transcription_start_by_policy_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OATranscriptionStartByPolicyResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_admission(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
 inline OATranscriptionObserveResult decode_oa_transcription_observe_result(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
     r.enter();
@@ -18784,6 +19652,41 @@ inline OASpeechStartResult decode_oa_speech_start_result(Reader& r) {
     r.enter();
     ++r.pos;
     OASpeechStartResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_admission(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
+inline OASpeechStartByPolicyResult decode_oa_speech_start_by_policy_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OASpeechStartByPolicyResult v;
     std::uint32_t seen = 0;
     r.skip_ws();
     if (r.at() != '}') {
@@ -19759,6 +20662,111 @@ inline OAOperatorSetGatewayResult decode_oa_operator_set_gateway_result(Reader& 
     return v;
 }
 
+inline OAOperatorOllamaResult decode_oa_operator_ollama_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAOperatorOllamaResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_ollama_state(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
+inline OAOperatorObserveOperatorResult decode_oa_operator_observe_operator_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAOperatorObserveOperatorResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_operator_observation(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
+inline OAOperatorSetOllamaResult decode_oa_operator_set_ollama_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OAOperatorSetOllamaResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_ollama_change(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
 inline OAOperatorProgramBudgetsResult decode_oa_operator_program_budgets_result(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
     r.enter();
@@ -20093,7 +21101,8 @@ inline std::vector<std::uint8_t> decode_binary(const std::string& text){
   }
   out.push_back(static_cast<std::uint8_t>(v>>16));if(pad<2)out.push_back(static_cast<std::uint8_t>(v>>8));if(!pad)out.push_back(static_cast<std::uint8_t>(v));
  }
- if(encode_binary(out)!=text)refuse("bad_binary");return out;
+ if(encode_binary(out)!=text)refuse("bad_binary");
+ return out;
 }
 
 }  // namespace detail
@@ -21312,6 +22321,36 @@ template <> inline GatewayChange from_json<GatewayChange>(std::string_view data)
     return v;
 }
 
+inline std::string to_json(const OllamaState& v) {
+    std::string out;
+    detail::enc_ollama_state(out, v, 0);
+    return out;
+}
+
+template <> inline OllamaState from_json<OllamaState>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    OllamaState v = detail::decode_ollama_state(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
+inline std::string to_json(const OllamaChange& v) {
+    std::string out;
+    detail::enc_ollama_change(out, v, 0);
+    return out;
+}
+
+template <> inline OllamaChange from_json<OllamaChange>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    OllamaChange v = detail::decode_ollama_change(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
 inline std::string to_json(const ProgramBudget& v) {
     std::string out;
     detail::enc_program_budget(out, v, 0);
@@ -21382,6 +22421,21 @@ template <> inline ProgramBudgetChange from_json<ProgramBudgetChange>(std::strin
     detail::Reader r{data};
     r.skip_ws();
     ProgramBudgetChange v = detail::decode_program_budget_change(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
+inline std::string to_json(const OperatorObservation& v) {
+    std::string out;
+    detail::enc_operator_observation(out, v, 0);
+    return out;
+}
+
+template <> inline OperatorObservation from_json<OperatorObservation>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    OperatorObservation v = detail::decode_operator_observation(r);
     r.skip_ws();
     if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
     return v;
@@ -21544,16 +22598,54 @@ inline std::string service_name(std::string_view frame){return detail::service_p
 struct FrameExchanger{virtual ~FrameExchanger()=default;virtual std::string exchange_frame(std::string_view frame)=0;};
 struct ServiceError:std::runtime_error{std::string code,message;ServiceError(std::string c,std::string m):std::runtime_error(m.empty()?c:m),code(c),message(m){}};
 namespace detail {
+struct ServiceRetime {
+ OAServiceFrame& request;
+ void operator()(std::uint32_t remaining_ms,std::string& rebuilt) const {
+  request.timeout_ms=remaining_ms;
+  rebuilt.clear();
+  enc_oa_service_frame(rebuilt,request,0);
+  service_payload(rebuilt);
+ }
+};
+template<class Transport,class Access=::abstraction::ipc::detail::GeneratedFrameCall>
+auto exchange_service_frame(Transport& transport,std::string_view frame,OAServiceFrame& request,int)
+ -> decltype(Access::exchange(transport,frame,ServiceRetime{request})) {
+ return Access::exchange(transport,frame,ServiceRetime{request});
+}
+template<class Transport>
+decltype(auto) exchange_service_frame(Transport& transport,std::string_view frame,OAServiceFrame&,long) {
+ return transport.exchange_frame(frame);
+}
 inline Raw service_response(std::string_view frame,std::string_view service,std::string_view method){
  Reader r{frame};r.skip_ws();auto v=decode_oa_service_reply(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");if(v.version!=1)throw DispatchError("unknown_version");if(v.service!=service||v.method!=method)throw DispatchError("mismatched_response");
  if(!v.ok){Reader e{v.payload};e.depth=1;e.skip_ws();auto error=decode_oa_service_error(e);e.skip_ws();if(e.pos!=e.buf.size())e.refuse("trailing_bytes");if(error.code.empty())throw DispatchError("invalid_error");throw ServiceError(error.code,error.message);}return v.payload;
 }
 inline std::string service_reply(const OAServiceFrame& request,const Raw& payload,const ServiceError* error=nullptr){
  OAServiceReply reply;reply.version=1;reply.service=request.service;reply.method=request.method;reply.ok=error==nullptr;reply.payload=payload;
- if(error){OAServiceError e;e.code=error->code.empty()?"handler_error":error->code;e.message=error->message;reply.payload.clear();enc_oa_service_error(reply.payload,e,1);}
+ if(error){OAServiceError e;e.code=error->code.empty()?"internal":error->code;e.message=error->code.empty()?"handler failed":error->message;reply.payload.clear();enc_oa_service_error(reply.payload,e,1);}
  std::string frame;enc_oa_service_reply(frame,reply,0);Reader r{frame};r.skip_ws();decode_oa_service_reply(r);return frame;
 }
 }  // namespace detail
+// The context a handler call runs under (abstraction-ipc IPC-A1, IPC-D5):
+// the caller's remaining time the frame carried as timeout_ms, and a flag the
+// receiver sets when the caller's connection closes. A handler reads it
+// through call_context() and stops its work once done().
+struct CallContext{
+ std::optional<std::chrono::steady_clock::time_point> deadline;
+ const std::atomic<bool>* closed=nullptr;
+ // Time left before the deadline, never below zero; none without one.
+ std::optional<std::chrono::milliseconds> remaining()const{if(!deadline)return std::nullopt;auto left=std::chrono::duration_cast<std::chrono::milliseconds>(*deadline-std::chrono::steady_clock::now());return left.count()<0?std::chrono::milliseconds(0):left;}
+ // Whether the caller's deadline passed or its connection closed.
+ bool done()const{if(closed&&closed->load())return true;return deadline&&std::chrono::steady_clock::now()>=*deadline;}
+};
+namespace detail {
+inline thread_local const CallContext* current_call=nullptr;
+struct CallScope{const CallContext* prior;explicit CallScope(const CallContext* c):prior(current_call){current_call=c;}~CallScope(){current_call=prior;}CallScope(const CallScope&)=delete;CallScope& operator=(const CallScope&)=delete;};
+inline CallContext call_context_of(const OAServiceFrame& v,const std::atomic<bool>* closed){CallContext c;c.closed=closed;if(v.timeout_ms&&*v.timeout_ms<=std::int64_t(86400000)*36500){auto ms=*v.timeout_ms<0?0:*v.timeout_ms;c.deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(ms);}return c;}
+}  // namespace detail
+// The CallContext of the handler call running on this thread; outside one, a
+// context with no deadline that never closes.
+inline CallContext call_context(){return detail::current_call?*detail::current_call:CallContext{};}
 
 // The base-protocol service every dispatcher answers beside its own.
 inline constexpr std::string_view kEndpointContract="abstraction.facade/endpoint@1";
@@ -21614,7 +22706,7 @@ template<class Transport>struct ChatClient:Chat{Transport& transport_;explicit C
 Admission start(const Request& request)override{detail::OAChatStartArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@1";v.method="Start";detail::enc_oa_chat_start_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 DeltaPage observe(const std::string& operation,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)override{detail::OAChatObserveArguments args;
@@ -21624,13 +22716,13 @@ args.max_deltas=max_deltas;
 args.max_bytes=max_bytes;
 args.wait_ms=wait_ms;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@1";v.method="Observe";detail::enc_oa_chat_observe_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 Cancellation cancel(const std::string& operation)override{detail::OAChatCancelArguments args;
 args.operation=operation;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@1";v.method="Cancel";detail::enc_oa_chat_cancel_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -21650,7 +22742,12 @@ throw DispatchError("wrong_mode");}
 if(v.method=="Cancel"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/chat@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/chat@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="Start"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_chat_start_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start(args);return detail::service_reply(v,payload);}
@@ -21665,7 +22762,7 @@ Raw invoke_start(const detail::OAChatStartArguments&args){
 Admission result{};
 try{
 result=handler.start(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAChatStartResult value;
 value.value=result;
@@ -21676,7 +22773,7 @@ Raw invoke_observe(const detail::OAChatObserveArguments&args){
 DeltaPage result{};
 try{
 result=handler.observe(args.operation,args.cursor,args.max_deltas,args.max_bytes,args.wait_ms);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAChatObserveResult value;
 value.value=result;
@@ -21687,7 +22784,7 @@ Raw invoke_cancel(const detail::OAChatCancelArguments&args){
 Cancellation result{};
 try{
 result=handler.cancel(args.operation);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAChatCancelResult value;
 value.value=result;
@@ -21710,13 +22807,13 @@ AdmissionV2 start_with_guarantees(const RequestV2& request,const std::vector<std
 args.request=request;
 args.guarantees=guarantees;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@2";v.method="StartWithGuarantees";detail::enc_oa_chat_v2_start_with_guarantees_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v2_start_with_guarantees_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v2_start_with_guarantees_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 AdmissionV2 start(const RequestV2& request)override{detail::OAChatV2StartArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@2";v.method="Start";detail::enc_oa_chat_v2_start_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v2_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v2_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 DeltaPage observe(const std::string& operation,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)override{detail::OAChatV2ObserveArguments args;
@@ -21726,13 +22823,13 @@ args.max_deltas=max_deltas;
 args.max_bytes=max_bytes;
 args.wait_ms=wait_ms;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@2";v.method="Observe";detail::enc_oa_chat_v2_observe_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v2_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v2_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 Cancellation cancel(const std::string& operation)override{detail::OAChatV2CancelArguments args;
 args.operation=operation;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@2";v.method="Cancel";detail::enc_oa_chat_v2_cancel_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v2_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v2_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -21754,7 +22851,12 @@ throw DispatchError("wrong_mode");}
 if(v.method=="Cancel"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/chat@2"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/chat@2"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="StartWithGuarantees"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_chat_v2_start_with_guarantees_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start_with_guarantees(args);return detail::service_reply(v,payload);}
@@ -21771,7 +22873,7 @@ Raw invoke_start_with_guarantees(const detail::OAChatV2StartWithGuaranteesArgume
 AdmissionV2 result{};
 try{
 result=handler.start_with_guarantees(args.request,args.guarantees);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAChatV2StartWithGuaranteesResult value;
 value.value=result;
@@ -21782,7 +22884,7 @@ Raw invoke_start(const detail::OAChatV2StartArguments&args){
 AdmissionV2 result{};
 try{
 result=handler.start(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAChatV2StartResult value;
 value.value=result;
@@ -21793,7 +22895,7 @@ Raw invoke_observe(const detail::OAChatV2ObserveArguments&args){
 DeltaPage result{};
 try{
 result=handler.observe(args.operation,args.cursor,args.max_deltas,args.max_bytes,args.wait_ms);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAChatV2ObserveResult value;
 value.value=result;
@@ -21804,7 +22906,7 @@ Raw invoke_cancel(const detail::OAChatV2CancelArguments&args){
 Cancellation result{};
 try{
 result=handler.cancel(args.operation);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAChatV2CancelResult value;
 value.value=result;
@@ -21825,14 +22927,14 @@ virtual ChatCancellation cancel(const std::string& request)=0;
 template<class Transport>struct ChatV3Client:ChatV3{Transport& transport_;explicit ChatV3Client(Transport&t):transport_(t){}
 ChatHistoryRead get_history_window()override{detail::OAChatV3GetHistoryWindowArguments args;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@3";v.method="GetHistoryWindow";detail::enc_oa_chat_v3_get_history_window_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v3_get_history_window_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v3_get_history_window_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 if ((wire_name(result.value.outcome)=="available")!=result.value.window.has_value()) throw ServiceError("invalid_result","");
 return result.value;
 }
 ChatAdmission start(const RequestV3& request)override{detail::OAChatV3StartArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@3";v.method="Start";detail::enc_oa_chat_v3_start_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v3_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v3_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 ChatPage observe(const std::string& request,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)override{detail::OAChatV3ObserveArguments args;
@@ -21842,13 +22944,13 @@ args.max_deltas=max_deltas;
 args.max_bytes=max_bytes;
 args.wait_ms=wait_ms;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@3";v.method="Observe";detail::enc_oa_chat_v3_observe_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v3_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v3_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 ChatCancellation cancel(const std::string& request)override{detail::OAChatV3CancelArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/chat@3";v.method="Cancel";detail::enc_oa_chat_v3_cancel_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v3_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_chat_v3_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -21858,7 +22960,7 @@ struct ChatV3Dispatcher:FrameWriter,FrameExchanger{ChatV3&handler;explicit ChatV
 template<class H,class=decltype(static_cast<ChatV3&>(*static_cast<H*>(nullptr)))>explicit ChatV3Dispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
 // This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
 DescribedService describe_service()const{DescribedService s{"abstraction.inference/chat@3",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
-std::string describe_service_definition_hash()const{return "sha256:36ef97786a6fc8dc3921908ec3e905782cbf5a906445f2744c0ed863a23ec332";}
+std::string describe_service_definition_hash()const{return "sha256:429e94a3490eebdd0838af6a6c256e73236e788b6bc18cfe196c84caaed684f6";}
 std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
 void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.inference/chat@3")throw DispatchError("unknown_service");
 if(v.method=="GetHistoryWindow"){
@@ -21870,7 +22972,12 @@ throw DispatchError("wrong_mode");}
 if(v.method=="Cancel"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/chat@3"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/chat@3"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="GetHistoryWindow"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_chat_v3_get_history_window_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_get_history_window(args);return detail::service_reply(v,payload);}
@@ -21888,7 +22995,7 @@ Raw invoke_get_history_window(const detail::OAChatV3GetHistoryWindowArguments&ar
 ChatHistoryRead result{};
 try{
 result=handler.get_history_window();
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 if ((wire_name(result.outcome)=="available")!=result.window.has_value()) throw ServiceError("invalid_result","");
 detail::OAChatV3GetHistoryWindowResult value;
@@ -21900,7 +23007,7 @@ Raw invoke_start(const detail::OAChatV3StartArguments&args){
 ChatAdmission result{};
 try{
 result=handler.start(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAChatV3StartResult value;
 value.value=result;
@@ -21911,7 +23018,7 @@ Raw invoke_observe(const detail::OAChatV3ObserveArguments&args){
 ChatPage result{};
 try{
 result=handler.observe(args.request,args.cursor,args.max_deltas,args.max_bytes,args.wait_ms);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAChatV3ObserveResult value;
 value.value=result;
@@ -21922,7 +23029,7 @@ Raw invoke_cancel(const detail::OAChatV3CancelArguments&args){
 ChatCancellation result{};
 try{
 result=handler.cancel(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAChatV3CancelResult value;
 value.value=result;
@@ -21941,7 +23048,7 @@ template<class Transport>struct PreloaderClient:Preloader{Transport& transport_;
 PreloadReply preload(const Request& request)override{detail::OAPreloaderPreloadArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/preload@1";v.method="Preload";detail::enc_oa_preloader_preload_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_preloader_preload_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_preloader_preload_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -21957,7 +23064,12 @@ void write_frame(std::string_view frame)override{auto v=detail::service_payload(
 if(v.method=="Preload"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/preload@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/preload@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="Preload"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_preloader_preload_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_preload(args);return detail::service_reply(v,payload);}
@@ -21968,7 +23080,7 @@ Raw invoke_preload(const detail::OAPreloaderPreloadArguments&args){
 PreloadReply result{};
 try{
 result=handler.preload(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAPreloaderPreloadResult value;
 value.value=result;
@@ -21987,7 +23099,7 @@ template<class Transport>struct EmbedderClient:Embedder{Transport& transport_;ex
 Embeddings embed(const EmbedRequest& request)override{detail::OAEmbedderEmbedArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/embed@1";v.method="Embed";detail::enc_oa_embedder_embed_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_embedder_embed_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_embedder_embed_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -22003,7 +23115,12 @@ void write_frame(std::string_view frame)override{auto v=detail::service_payload(
 if(v.method=="Embed"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/embed@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/embed@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="Embed"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_embedder_embed_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_embed(args);return detail::service_reply(v,payload);}
@@ -22014,7 +23131,7 @@ Raw invoke_embed(const detail::OAEmbedderEmbedArguments&args){
 Embeddings result{};
 try{
 result=handler.embed(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAEmbedderEmbedResult value;
 value.value=result;
@@ -22028,6 +23145,7 @@ std::pair<std::vector<std::string>,std::map<std::string,std::string>>(*metadata_
 };
 struct Transcription{virtual ~Transcription()=default;
 virtual Admission start(const TranscriptionRequest& request)=0;
+virtual Admission start_by_policy(const std::string& selection_policy,const TranscriptionRequest& request)=0;
 virtual DeltaPage observe(const std::string& operation,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)=0;
 virtual Cancellation cancel(const std::string& operation)=0;
 };
@@ -22035,7 +23153,14 @@ template<class Transport>struct TranscriptionClient:Transcription{Transport& tra
 Admission start(const TranscriptionRequest& request)override{detail::OATranscriptionStartArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/transcription@1";v.method="Start";detail::enc_oa_transcription_start_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_transcription_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_transcription_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+return result.value;
+}
+Admission start_by_policy(const std::string& selection_policy,const TranscriptionRequest& request)override{detail::OATranscriptionStartByPolicyArguments args;
+args.selection_policy=selection_policy;
+args.request=request;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/transcription@1";v.method="StartByPolicy";detail::enc_oa_transcription_start_by_policy_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_transcription_start_by_policy_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 DeltaPage observe(const std::string& operation,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)override{detail::OATranscriptionObserveArguments args;
@@ -22045,13 +23170,13 @@ args.max_deltas=max_deltas;
 args.max_bytes=max_bytes;
 args.wait_ms=wait_ms;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/transcription@1";v.method="Observe";detail::enc_oa_transcription_observe_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_transcription_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_transcription_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 Cancellation cancel(const std::string& operation)override{detail::OATranscriptionCancelArguments args;
 args.operation=operation;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/transcription@1";v.method="Cancel";detail::enc_oa_transcription_cancel_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_transcription_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_transcription_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -22061,20 +23186,29 @@ struct TranscriptionDispatcher:FrameWriter,FrameExchanger{Transcription&handler;
 template<class H,class=decltype(static_cast<Transcription&>(*static_cast<H*>(nullptr)))>explicit TranscriptionDispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
 // This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
 DescribedService describe_service()const{DescribedService s{"abstraction.inference/transcription@1",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
-std::string describe_service_definition_hash()const{return "sha256:b5cd0314a73d0723505b90f0ed2509c26726d2a346a280dde93ffcbb4844b785";}
+std::string describe_service_definition_hash()const{return "sha256:ca1f07bef2ded7ed4c4dc0490f9aa2a10b4f54717a54e3f9e99c5cc224573d91";}
 std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
 void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.inference/transcription@1")throw DispatchError("unknown_service");
 if(v.method=="Start"){
+throw DispatchError("wrong_mode");}
+if(v.method=="StartByPolicy"){
 throw DispatchError("wrong_mode");}
 if(v.method=="Observe"){
 throw DispatchError("wrong_mode");}
 if(v.method=="Cancel"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/transcription@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/transcription@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="Start"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_transcription_start_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start(args);return detail::service_reply(v,payload);}
+if(v.method=="StartByPolicy"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_transcription_start_by_policy_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start_by_policy(args);return detail::service_reply(v,payload);}
 if(v.method=="Observe"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_transcription_observe_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_observe(args);return detail::service_reply(v,payload);}
 if(v.method=="Cancel"){
@@ -22086,18 +23220,29 @@ Raw invoke_start(const detail::OATranscriptionStartArguments&args){
 Admission result{};
 try{
 result=handler.start(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OATranscriptionStartResult value;
 value.value=result;
 Raw payload;detail::enc_oa_transcription_start_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_transcription_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
 }catch(...){throw ServiceError("invalid_result","");}
 }
+Raw invoke_start_by_policy(const detail::OATranscriptionStartByPolicyArguments&args){
+Admission result{};
+try{
+result=handler.start_by_policy(args.selection_policy,args.request);
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+detail::OATranscriptionStartByPolicyResult value;
+value.value=result;
+Raw payload;detail::enc_oa_transcription_start_by_policy_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_transcription_start_by_policy_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
 Raw invoke_observe(const detail::OATranscriptionObserveArguments&args){
 DeltaPage result{};
 try{
 result=handler.observe(args.operation,args.cursor,args.max_deltas,args.max_bytes,args.wait_ms);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OATranscriptionObserveResult value;
 value.value=result;
@@ -22108,7 +23253,7 @@ Raw invoke_cancel(const detail::OATranscriptionCancelArguments&args){
 Cancellation result{};
 try{
 result=handler.cancel(args.operation);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OATranscriptionCancelResult value;
 value.value=result;
@@ -22122,6 +23267,7 @@ std::pair<std::vector<std::string>,std::map<std::string,std::string>>(*metadata_
 };
 struct Speech{virtual ~Speech()=default;
 virtual Admission start(const SpeechRequest& request)=0;
+virtual Admission start_by_policy(const std::string& selection_policy,const SpeechRequest& request)=0;
 virtual DeltaPage observe(const std::string& operation,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)=0;
 virtual Cancellation cancel(const std::string& operation)=0;
 };
@@ -22129,7 +23275,14 @@ template<class Transport>struct SpeechClient:Speech{Transport& transport_;explic
 Admission start(const SpeechRequest& request)override{detail::OASpeechStartArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/speech@1";v.method="Start";detail::enc_oa_speech_start_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_speech_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_speech_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+return result.value;
+}
+Admission start_by_policy(const std::string& selection_policy,const SpeechRequest& request)override{detail::OASpeechStartByPolicyArguments args;
+args.selection_policy=selection_policy;
+args.request=request;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/speech@1";v.method="StartByPolicy";detail::enc_oa_speech_start_by_policy_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_speech_start_by_policy_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 DeltaPage observe(const std::string& operation,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)override{detail::OASpeechObserveArguments args;
@@ -22139,13 +23292,13 @@ args.max_deltas=max_deltas;
 args.max_bytes=max_bytes;
 args.wait_ms=wait_ms;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/speech@1";v.method="Observe";detail::enc_oa_speech_observe_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_speech_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_speech_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 Cancellation cancel(const std::string& operation)override{detail::OASpeechCancelArguments args;
 args.operation=operation;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/speech@1";v.method="Cancel";detail::enc_oa_speech_cancel_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_speech_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_speech_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -22155,20 +23308,29 @@ struct SpeechDispatcher:FrameWriter,FrameExchanger{Speech&handler;explicit Speec
 template<class H,class=decltype(static_cast<Speech&>(*static_cast<H*>(nullptr)))>explicit SpeechDispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
 // This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
 DescribedService describe_service()const{DescribedService s{"abstraction.inference/speech@1",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
-std::string describe_service_definition_hash()const{return "sha256:400199ca2d85a6ff6f765ebce0a6c6112e57647d16f7d5e2048654f105c72e12";}
+std::string describe_service_definition_hash()const{return "sha256:eec46fe0d6a57400ae11ffe990f4a06c9af19fe1fe660710b7934e59b754fd2c";}
 std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
 void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.inference/speech@1")throw DispatchError("unknown_service");
 if(v.method=="Start"){
+throw DispatchError("wrong_mode");}
+if(v.method=="StartByPolicy"){
 throw DispatchError("wrong_mode");}
 if(v.method=="Observe"){
 throw DispatchError("wrong_mode");}
 if(v.method=="Cancel"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/speech@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/speech@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="Start"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_speech_start_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start(args);return detail::service_reply(v,payload);}
+if(v.method=="StartByPolicy"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_speech_start_by_policy_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start_by_policy(args);return detail::service_reply(v,payload);}
 if(v.method=="Observe"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_speech_observe_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_observe(args);return detail::service_reply(v,payload);}
 if(v.method=="Cancel"){
@@ -22180,18 +23342,29 @@ Raw invoke_start(const detail::OASpeechStartArguments&args){
 Admission result{};
 try{
 result=handler.start(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OASpeechStartResult value;
 value.value=result;
 Raw payload;detail::enc_oa_speech_start_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_speech_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
 }catch(...){throw ServiceError("invalid_result","");}
 }
+Raw invoke_start_by_policy(const detail::OASpeechStartByPolicyArguments&args){
+Admission result{};
+try{
+result=handler.start_by_policy(args.selection_policy,args.request);
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+detail::OASpeechStartByPolicyResult value;
+value.value=result;
+Raw payload;detail::enc_oa_speech_start_by_policy_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_speech_start_by_policy_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
 Raw invoke_observe(const detail::OASpeechObserveArguments&args){
 DeltaPage result{};
 try{
 result=handler.observe(args.operation,args.cursor,args.max_deltas,args.max_bytes,args.wait_ms);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OASpeechObserveResult value;
 value.value=result;
@@ -22202,7 +23375,7 @@ Raw invoke_cancel(const detail::OASpeechCancelArguments&args){
 Cancellation result{};
 try{
 result=handler.cancel(args.operation);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OASpeechCancelResult value;
 value.value=result;
@@ -22225,7 +23398,7 @@ template<class Transport>struct LiveClient:Live{Transport& transport_;explicit L
 Admission start(const LiveRequest& request)override{detail::OALiveStartArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/live@1";v.method="Start";detail::enc_oa_live_start_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_live_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_live_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 LiveInputResult append(const std::string& operation,const std::int64_t& sequence,const std::vector<std::uint8_t>& audio)override{detail::OALiveAppendArguments args;
@@ -22233,7 +23406,7 @@ args.operation=operation;
 args.sequence=sequence;
 args.audio=audio;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/live@1";v.method="Append";detail::enc_oa_live_append_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_live_append_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_live_append_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 DeltaPage observe(const std::string& operation,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)override{detail::OALiveObserveArguments args;
@@ -22243,19 +23416,19 @@ args.max_deltas=max_deltas;
 args.max_bytes=max_bytes;
 args.wait_ms=wait_ms;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/live@1";v.method="Observe";detail::enc_oa_live_observe_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_live_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_live_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 LiveInputResult commit(const std::string& operation)override{detail::OALiveCommitArguments args;
 args.operation=operation;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/live@1";v.method="Commit";detail::enc_oa_live_commit_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_live_commit_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_live_commit_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 Cancellation cancel(const std::string& operation)override{detail::OALiveCancelArguments args;
 args.operation=operation;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/live@1";v.method="Cancel";detail::enc_oa_live_cancel_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_live_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_live_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -22279,7 +23452,12 @@ throw DispatchError("wrong_mode");}
 if(v.method=="Cancel"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/live@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/live@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="Start"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_live_start_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start(args);return detail::service_reply(v,payload);}
@@ -22298,7 +23476,7 @@ Raw invoke_start(const detail::OALiveStartArguments&args){
 Admission result{};
 try{
 result=handler.start(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OALiveStartResult value;
 value.value=result;
@@ -22309,7 +23487,7 @@ Raw invoke_append(const detail::OALiveAppendArguments&args){
 LiveInputResult result{};
 try{
 result=handler.append(args.operation,args.sequence,args.audio);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OALiveAppendResult value;
 value.value=result;
@@ -22320,7 +23498,7 @@ Raw invoke_observe(const detail::OALiveObserveArguments&args){
 DeltaPage result{};
 try{
 result=handler.observe(args.operation,args.cursor,args.max_deltas,args.max_bytes,args.wait_ms);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OALiveObserveResult value;
 value.value=result;
@@ -22331,7 +23509,7 @@ Raw invoke_commit(const detail::OALiveCommitArguments&args){
 LiveInputResult result{};
 try{
 result=handler.commit(args.operation);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OALiveCommitResult value;
 value.value=result;
@@ -22342,7 +23520,7 @@ Raw invoke_cancel(const detail::OALiveCancelArguments&args){
 Cancellation result{};
 try{
 result=handler.cancel(args.operation);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OALiveCancelResult value;
 value.value=result;
@@ -22363,7 +23541,7 @@ template<class Transport>struct ImageClient:Image{Transport& transport_;explicit
 Admission start(const ImageRequest& request)override{detail::OAImageStartArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/image@1";v.method="Start";detail::enc_oa_image_start_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 DeltaPage observe(const std::string& operation,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)override{detail::OAImageObserveArguments args;
@@ -22373,13 +23551,13 @@ args.max_deltas=max_deltas;
 args.max_bytes=max_bytes;
 args.wait_ms=wait_ms;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/image@1";v.method="Observe";detail::enc_oa_image_observe_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 Cancellation cancel(const std::string& operation)override{detail::OAImageCancelArguments args;
 args.operation=operation;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/image@1";v.method="Cancel";detail::enc_oa_image_cancel_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -22399,7 +23577,12 @@ throw DispatchError("wrong_mode");}
 if(v.method=="Cancel"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/image@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/image@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="Start"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_image_start_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start(args);return detail::service_reply(v,payload);}
@@ -22414,7 +23597,7 @@ Raw invoke_start(const detail::OAImageStartArguments&args){
 Admission result{};
 try{
 result=handler.start(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAImageStartResult value;
 value.value=result;
@@ -22425,7 +23608,7 @@ Raw invoke_observe(const detail::OAImageObserveArguments&args){
 DeltaPage result{};
 try{
 result=handler.observe(args.operation,args.cursor,args.max_deltas,args.max_bytes,args.wait_ms);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAImageObserveResult value;
 value.value=result;
@@ -22436,7 +23619,7 @@ Raw invoke_cancel(const detail::OAImageCancelArguments&args){
 Cancellation result{};
 try{
 result=handler.cancel(args.operation);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAImageCancelResult value;
 value.value=result;
@@ -22459,13 +23642,13 @@ AdmissionV2 start_with_guarantees(const ImageRequestV2& request,const std::vecto
 args.request=request;
 args.guarantees=guarantees;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/image@2";v.method="StartWithGuarantees";detail::enc_oa_image_v2_start_with_guarantees_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_v2_start_with_guarantees_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_v2_start_with_guarantees_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 AdmissionV2 start(const ImageRequestV2& request)override{detail::OAImageV2StartArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/image@2";v.method="Start";detail::enc_oa_image_v2_start_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_v2_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_v2_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 DeltaPage observe(const std::string& operation,const std::int64_t& cursor,const std::int64_t& max_deltas,const std::int64_t& max_bytes,const std::int64_t& wait_ms)override{detail::OAImageV2ObserveArguments args;
@@ -22475,13 +23658,13 @@ args.max_deltas=max_deltas;
 args.max_bytes=max_bytes;
 args.wait_ms=wait_ms;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/image@2";v.method="Observe";detail::enc_oa_image_v2_observe_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_v2_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_v2_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 Cancellation cancel(const std::string& operation)override{detail::OAImageV2CancelArguments args;
 args.operation=operation;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/image@2";v.method="Cancel";detail::enc_oa_image_v2_cancel_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_v2_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_image_v2_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -22503,7 +23686,12 @@ throw DispatchError("wrong_mode");}
 if(v.method=="Cancel"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/image@2"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/image@2"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="StartWithGuarantees"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_image_v2_start_with_guarantees_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start_with_guarantees(args);return detail::service_reply(v,payload);}
@@ -22520,7 +23708,7 @@ Raw invoke_start_with_guarantees(const detail::OAImageV2StartWithGuaranteesArgum
 AdmissionV2 result{};
 try{
 result=handler.start_with_guarantees(args.request,args.guarantees);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAImageV2StartWithGuaranteesResult value;
 value.value=result;
@@ -22531,7 +23719,7 @@ Raw invoke_start(const detail::OAImageV2StartArguments&args){
 AdmissionV2 result{};
 try{
 result=handler.start(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAImageV2StartResult value;
 value.value=result;
@@ -22542,7 +23730,7 @@ Raw invoke_observe(const detail::OAImageV2ObserveArguments&args){
 DeltaPage result{};
 try{
 result=handler.observe(args.operation,args.cursor,args.max_deltas,args.max_bytes,args.wait_ms);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAImageV2ObserveResult value;
 value.value=result;
@@ -22553,7 +23741,7 @@ Raw invoke_cancel(const detail::OAImageV2CancelArguments&args){
 Cancellation result{};
 try{
 result=handler.cancel(args.operation);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAImageV2CancelResult value;
 value.value=result;
@@ -22574,19 +23762,19 @@ template<class Transport>struct VideoClient:Video{Transport& transport_;explicit
 VideoAdmission start(const VideoRequest& request)override{detail::OAVideoStartArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/video@1";v.method="Start";detail::enc_oa_video_start_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_video_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_video_start_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 VideoObservation observe(const std::string& operation)override{detail::OAVideoObserveArguments args;
 args.operation=operation;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/video@1";v.method="Observe";detail::enc_oa_video_observe_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_video_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_video_observe_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 Cancellation cancel(const std::string& operation)override{detail::OAVideoCancelArguments args;
 args.operation=operation;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/video@1";v.method="Cancel";detail::enc_oa_video_cancel_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_video_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_video_cancel_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -22606,7 +23794,12 @@ throw DispatchError("wrong_mode");}
 if(v.method=="Cancel"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/video@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/video@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="Start"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_video_start_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_start(args);return detail::service_reply(v,payload);}
@@ -22621,7 +23814,7 @@ Raw invoke_start(const detail::OAVideoStartArguments&args){
 VideoAdmission result{};
 try{
 result=handler.start(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAVideoStartResult value;
 value.value=result;
@@ -22632,7 +23825,7 @@ Raw invoke_observe(const detail::OAVideoObserveArguments&args){
 VideoObservation result{};
 try{
 result=handler.observe(args.operation);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAVideoObserveResult value;
 value.value=result;
@@ -22643,7 +23836,7 @@ Raw invoke_cancel(const detail::OAVideoCancelArguments&args){
 Cancellation result{};
 try{
 result=handler.cancel(args.operation);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAVideoCancelResult value;
 value.value=result;
@@ -22666,64 +23859,67 @@ virtual AuditPage audit(const std::int64_t& cursor,const std::int64_t& max_entri
 virtual RequestPage requests(const std::int64_t& cursor,const std::int64_t& max_entries)=0;
 virtual GatewayState gateway()=0;
 virtual GatewayChange set_gateway(const std::string& expected_revision,const bool& open,const std::string& address)=0;
+virtual OllamaState ollama()=0;
+virtual OperatorObservation observe_operator(const std::string& after,const std::int64_t& wait_ms)=0;
+virtual OllamaChange set_ollama(const std::string& expected_revision,const bool& standard_port,const std::vector<std::string>& extension_origins)=0;
 virtual ProgramBudgetPage program_budgets(const std::string& credential)=0;
 virtual ProgramBudgetResult set_program_budget(const ProgramBudgetChange& request)=0;
 };
 template<class Transport>struct OperatorClient:Operator{Transport& transport_;explicit OperatorClient(Transport&t):transport_(t){}
 HostList hosts()override{detail::OAOperatorHostsArguments args;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="Hosts";detail::enc_oa_operator_hosts_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_hosts_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_hosts_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 HostChange add_host(const std::string& expected_revision,const HostEntry& host)override{detail::OAOperatorAddHostArguments args;
 args.expected_revision=expected_revision;
 args.host=host;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="AddHost";detail::enc_oa_operator_add_host_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_add_host_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_add_host_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 HostChange remove_host(const std::string& expected_revision,const std::string& name)override{detail::OAOperatorRemoveHostArguments args;
 args.expected_revision=expected_revision;
 args.name=name;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="RemoveHost";detail::enc_oa_operator_remove_host_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_remove_host_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_remove_host_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 KeyList keys()override{detail::OAOperatorKeysArguments args;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="Keys";detail::enc_oa_operator_keys_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_keys_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_keys_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 KeyIssued issue_key(const std::string& program,const std::string& credential)override{detail::OAOperatorIssueKeyArguments args;
 args.program=program;
 args.credential=credential;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="IssueKey";detail::enc_oa_operator_issue_key_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_issue_key_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_issue_key_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 KeyRevoked revoke_key(const std::string& program)override{detail::OAOperatorRevokeKeyArguments args;
 args.program=program;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="RevokeKey";detail::enc_oa_operator_revoke_key_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_revoke_key_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_revoke_key_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 AuditPage audit(const std::int64_t& cursor,const std::int64_t& max_entries)override{detail::OAOperatorAuditArguments args;
 args.cursor=cursor;
 args.max_entries=max_entries;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="Audit";detail::enc_oa_operator_audit_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_audit_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_audit_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 RequestPage requests(const std::int64_t& cursor,const std::int64_t& max_entries)override{detail::OAOperatorRequestsArguments args;
 args.cursor=cursor;
 args.max_entries=max_entries;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="Requests";detail::enc_oa_operator_requests_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_requests_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_requests_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 GatewayState gateway()override{detail::OAOperatorGatewayArguments args;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="Gateway";detail::enc_oa_operator_gateway_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_gateway_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_gateway_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 GatewayChange set_gateway(const std::string& expected_revision,const bool& open,const std::string& address)override{detail::OAOperatorSetGatewayArguments args;
@@ -22731,21 +23927,48 @@ args.expected_revision=expected_revision;
 args.open=open;
 args.address=address;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="SetGateway";detail::enc_oa_operator_set_gateway_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_set_gateway_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_set_gateway_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+return result.value;
+}
+OllamaState ollama()override{detail::OAOperatorOllamaArguments args;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="Ollama";detail::enc_oa_operator_ollama_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_ollama_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+return result.value;
+}
+OperatorObservation observe_operator(const std::string& after,const std::int64_t& wait_ms)override{detail::OAOperatorObserveOperatorArguments args;
+args.after=after;
+args.wait_ms=wait_ms;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="ObserveOperator";detail::enc_oa_operator_observe_operator_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_observe_operator_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+return result.value;
+}
+OllamaChange set_ollama(const std::string& expected_revision,const bool& standard_port,const std::vector<std::string>& extension_origins)override{detail::OAOperatorSetOllamaArguments args;
+args.expected_revision=expected_revision;
+args.standard_port=standard_port;
+args.extension_origins=extension_origins;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="SetOllama";detail::enc_oa_operator_set_ollama_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_set_ollama_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 ProgramBudgetPage program_budgets(const std::string& credential)override{detail::OAOperatorProgramBudgetsArguments args;
 args.credential=credential;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="ProgramBudgets";detail::enc_oa_operator_program_budgets_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_program_budgets_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_program_budgets_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 ProgramBudgetResult set_program_budget(const ProgramBudgetChange& request)override{detail::OAOperatorSetProgramBudgetArguments args;
 args.request=request;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/operator@1";v.method="SetProgramBudget";detail::enc_oa_operator_set_program_budget_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_set_program_budget_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_operator_set_program_budget_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
+auto observe_operator_pages(const std::string& after,const std::int64_t& wait_ms){if(wait_ms<0||wait_ms>30000)throw std::invalid_argument("observe wait_ms is 0..30000");detail::OAOperatorObserveOperatorArguments _observe_args;
+_observe_args.after=after;
+_observe_args.wait_ms=wait_ms;
+using PageType=OperatorObservation;struct Range {struct End{};struct Iterator {OperatorClient* client;detail::OAOperatorObserveOperatorArguments* args;PageType* value;bool* closed;
+Iterator& operator++(){if(!*closed){auto page=client->observe_operator(args->after,args->wait_ms);args->after=page.next;*value=page;}return *this;}
+const PageType& operator*()const{return *value;}bool operator!=(End)const{return !*closed;}void close(){*closed=true;}
+};OperatorClient* client;detail::OAOperatorObserveOperatorArguments args;PageType value{};bool closed=false;Iterator begin(){Iterator it{client,&args,&value,&closed};++it;return it;}End end(){return {};}};return Range{this,_observe_args};}
 };
 struct OperatorService{inline static constexpr std::string_view kWireName="abstraction.inference/operator@1";inline static constexpr std::string_view kCapability="abstraction.inference";template<class Transport>using Client=OperatorClient<Transport>;};
 struct OperatorDispatcher:FrameWriter,FrameExchanger{Operator&handler;explicit OperatorDispatcher(Operator&h):handler(h){}
@@ -22753,7 +23976,7 @@ struct OperatorDispatcher:FrameWriter,FrameExchanger{Operator&handler;explicit O
 template<class H,class=decltype(static_cast<Operator&>(*static_cast<H*>(nullptr)))>explicit OperatorDispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
 // This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
 DescribedService describe_service()const{DescribedService s{"abstraction.inference/operator@1",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
-std::string describe_service_definition_hash()const{return "sha256:fab646cf34c9480cbe43ac14dff27bcfa4a3e7da59d03a71674ea8d9331ca9e1";}
+std::string describe_service_definition_hash()const{return "sha256:eeae046dcb45245fa770f74ca80ad51d2762825b4ce913911b79e620aa74efb7";}
 std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
 void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.inference/operator@1")throw DispatchError("unknown_service");
 if(v.method=="Hosts"){
@@ -22776,12 +23999,23 @@ if(v.method=="Gateway"){
 throw DispatchError("wrong_mode");}
 if(v.method=="SetGateway"){
 throw DispatchError("wrong_mode");}
+if(v.method=="Ollama"){
+throw DispatchError("wrong_mode");}
+if(v.method=="ObserveOperator"){
+throw DispatchError("wrong_mode");}
+if(v.method=="SetOllama"){
+throw DispatchError("wrong_mode");}
 if(v.method=="ProgramBudgets"){
 throw DispatchError("wrong_mode");}
 if(v.method=="SetProgramBudget"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/operator@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/operator@1"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="Hosts"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_operator_hosts_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_hosts(args);return detail::service_reply(v,payload);}
@@ -22803,6 +24037,12 @@ if(v.method=="Gateway"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_operator_gateway_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_gateway(args);return detail::service_reply(v,payload);}
 if(v.method=="SetGateway"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_operator_set_gateway_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_set_gateway(args);return detail::service_reply(v,payload);}
+if(v.method=="Ollama"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_operator_ollama_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_ollama(args);return detail::service_reply(v,payload);}
+if(v.method=="ObserveOperator"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_operator_observe_operator_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_observe_operator(args);return detail::service_reply(v,payload);}
+if(v.method=="SetOllama"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_operator_set_ollama_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_set_ollama(args);return detail::service_reply(v,payload);}
 if(v.method=="ProgramBudgets"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_operator_program_budgets_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_program_budgets(args);return detail::service_reply(v,payload);}
 if(v.method=="SetProgramBudget"){
@@ -22815,7 +24055,7 @@ Raw invoke_hosts(const detail::OAOperatorHostsArguments&args){
 HostList result{};
 try{
 result=handler.hosts();
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorHostsResult value;
 value.value=result;
@@ -22826,7 +24066,7 @@ Raw invoke_add_host(const detail::OAOperatorAddHostArguments&args){
 HostChange result{};
 try{
 result=handler.add_host(args.expected_revision,args.host);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorAddHostResult value;
 value.value=result;
@@ -22837,7 +24077,7 @@ Raw invoke_remove_host(const detail::OAOperatorRemoveHostArguments&args){
 HostChange result{};
 try{
 result=handler.remove_host(args.expected_revision,args.name);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorRemoveHostResult value;
 value.value=result;
@@ -22849,7 +24089,7 @@ Raw invoke_keys(const detail::OAOperatorKeysArguments&args){
 KeyList result{};
 try{
 result=handler.keys();
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorKeysResult value;
 value.value=result;
@@ -22860,7 +24100,7 @@ Raw invoke_issue_key(const detail::OAOperatorIssueKeyArguments&args){
 KeyIssued result{};
 try{
 result=handler.issue_key(args.program,args.credential);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorIssueKeyResult value;
 value.value=result;
@@ -22871,7 +24111,7 @@ Raw invoke_revoke_key(const detail::OAOperatorRevokeKeyArguments&args){
 KeyRevoked result{};
 try{
 result=handler.revoke_key(args.program);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorRevokeKeyResult value;
 value.value=result;
@@ -22882,7 +24122,7 @@ Raw invoke_audit(const detail::OAOperatorAuditArguments&args){
 AuditPage result{};
 try{
 result=handler.audit(args.cursor,args.max_entries);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorAuditResult value;
 value.value=result;
@@ -22893,7 +24133,7 @@ Raw invoke_requests(const detail::OAOperatorRequestsArguments&args){
 RequestPage result{};
 try{
 result=handler.requests(args.cursor,args.max_entries);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorRequestsResult value;
 value.value=result;
@@ -22905,7 +24145,7 @@ Raw invoke_gateway(const detail::OAOperatorGatewayArguments&args){
 GatewayState result{};
 try{
 result=handler.gateway();
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorGatewayResult value;
 value.value=result;
@@ -22916,18 +24156,52 @@ Raw invoke_set_gateway(const detail::OAOperatorSetGatewayArguments&args){
 GatewayChange result{};
 try{
 result=handler.set_gateway(args.expected_revision,args.open,args.address);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorSetGatewayResult value;
 value.value=result;
 Raw payload;detail::enc_oa_operator_set_gateway_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_operator_set_gateway_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
 }catch(...){throw ServiceError("invalid_result","");}
 }
+Raw invoke_ollama(const detail::OAOperatorOllamaArguments&args){
+(void)args;
+OllamaState result{};
+try{
+result=handler.ollama();
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+detail::OAOperatorOllamaResult value;
+value.value=result;
+Raw payload;detail::enc_oa_operator_ollama_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_operator_ollama_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
+Raw invoke_observe_operator(const detail::OAOperatorObserveOperatorArguments&args){
+OperatorObservation result{};
+try{
+result=handler.observe_operator(args.after,args.wait_ms);
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+detail::OAOperatorObserveOperatorResult value;
+value.value=result;
+Raw payload;detail::enc_oa_operator_observe_operator_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_operator_observe_operator_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
+Raw invoke_set_ollama(const detail::OAOperatorSetOllamaArguments&args){
+OllamaChange result{};
+try{
+result=handler.set_ollama(args.expected_revision,args.standard_port,args.extension_origins);
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+detail::OAOperatorSetOllamaResult value;
+value.value=result;
+Raw payload;detail::enc_oa_operator_set_ollama_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_operator_set_ollama_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
 Raw invoke_program_budgets(const detail::OAOperatorProgramBudgetsArguments&args){
 ProgramBudgetPage result{};
 try{
 result=handler.program_budgets(args.credential);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorProgramBudgetsResult value;
 value.value=result;
@@ -22938,7 +24212,7 @@ Raw invoke_set_program_budget(const detail::OAOperatorSetProgramBudgetArguments&
 ProgramBudgetResult result{};
 try{
 result=handler.set_program_budget(args.request);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OAOperatorSetProgramBudgetResult value;
 value.value=result;
@@ -22963,14 +24237,14 @@ template<class Transport>struct SelectionOperatorV2Client:SelectionOperatorV2{Tr
 SelectionReadV2 read_effective(const std::string& name)override{detail::OASelectionOperatorV2ReadEffectiveArguments args;
 args.name=name;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/selection-operator@2";v.method="ReadEffective";detail::enc_oa_selection_operator_v2_read_effective_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_read_effective_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_read_effective_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 SelectionReadV2 read(const std::string& target_program,const std::string& name)override{detail::OASelectionOperatorV2ReadArguments args;
 args.target_program=target_program;
 args.name=name;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/selection-operator@2";v.method="Read";detail::enc_oa_selection_operator_v2_read_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_read_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_read_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 SelectionChange put(const std::string& target_program,const std::string& expected_revision,const SelectionPolicyV2& policy)override{detail::OASelectionOperatorV2PutArguments args;
@@ -22978,7 +24252,7 @@ args.target_program=target_program;
 args.expected_revision=expected_revision;
 args.policy=policy;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/selection-operator@2";v.method="Put";detail::enc_oa_selection_operator_v2_put_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_put_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_put_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 SelectionChange delete_policy(const std::string& target_program,const std::string& expected_revision,const std::string& name)override{detail::OASelectionOperatorV2DeletePolicyArguments args;
@@ -22986,27 +24260,27 @@ args.target_program=target_program;
 args.expected_revision=expected_revision;
 args.name=name;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/selection-operator@2";v.method="DeletePolicy";detail::enc_oa_selection_operator_v2_delete_policy_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_delete_policy_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_delete_policy_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 SelectionReadV2 read_account_default(const std::string& name)override{detail::OASelectionOperatorV2ReadAccountDefaultArguments args;
 args.name=name;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/selection-operator@2";v.method="ReadAccountDefault";detail::enc_oa_selection_operator_v2_read_account_default_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_read_account_default_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_read_account_default_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 SelectionChange put_account_default(const std::string& expected_revision,const SelectionPolicyV2& policy)override{detail::OASelectionOperatorV2PutAccountDefaultArguments args;
 args.expected_revision=expected_revision;
 args.policy=policy;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/selection-operator@2";v.method="PutAccountDefault";detail::enc_oa_selection_operator_v2_put_account_default_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_put_account_default_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_put_account_default_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 SelectionChange delete_account_default(const std::string& expected_revision,const std::string& name)override{detail::OASelectionOperatorV2DeleteAccountDefaultArguments args;
 args.expected_revision=expected_revision;
 args.name=name;
 detail::OAServiceFrame v;v.version=1;v.service="abstraction.inference/selection-operator@2";v.method="DeleteAccountDefault";detail::enc_oa_selection_operator_v2_delete_account_default_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
-auto response=transport_.exchange_frame(frame);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_delete_account_default_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_selection_operator_v2_delete_account_default_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
 };
@@ -23034,7 +24308,12 @@ throw DispatchError("wrong_mode");}
 if(v.method=="DeleteAccountDefault"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
-std::string exchange_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/selection-operator@2"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
+// Answers frame. closed, a flag the receiver sets when the caller's connection
+// closes, and the frame's timeout_ms make the CallContext the handler reads
+// through call_context().
+std::string exchange_frame(std::string_view frame,const std::atomic<bool>* closed){auto v=detail::service_payload(frame);if(v.service==kEndpointContract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service==kEndpointV2Contract)return describe_endpoint(frame,std::string(),std::string(),*this);if(v.service!="abstraction.inference/selection-operator@2"){ServiceError e("unknown_service","");return detail::service_reply(v,"",&e);}
+const CallContext call=detail::call_context_of(v,closed);detail::CallScope scope(&call);
 try{
 if(v.method=="ReadEffective"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_selection_operator_v2_read_effective_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_read_effective(args);return detail::service_reply(v,payload);}
@@ -23057,7 +24336,7 @@ Raw invoke_read_effective(const detail::OASelectionOperatorV2ReadEffectiveArgume
 SelectionReadV2 result{};
 try{
 result=handler.read_effective(args.name);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OASelectionOperatorV2ReadEffectiveResult value;
 value.value=result;
@@ -23068,7 +24347,7 @@ Raw invoke_read(const detail::OASelectionOperatorV2ReadArguments&args){
 SelectionReadV2 result{};
 try{
 result=handler.read(args.target_program,args.name);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OASelectionOperatorV2ReadResult value;
 value.value=result;
@@ -23079,7 +24358,7 @@ Raw invoke_put(const detail::OASelectionOperatorV2PutArguments&args){
 SelectionChange result{};
 try{
 result=handler.put(args.target_program,args.expected_revision,args.policy);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OASelectionOperatorV2PutResult value;
 value.value=result;
@@ -23090,7 +24369,7 @@ Raw invoke_delete_policy(const detail::OASelectionOperatorV2DeletePolicyArgument
 SelectionChange result{};
 try{
 result=handler.delete_policy(args.target_program,args.expected_revision,args.name);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OASelectionOperatorV2DeletePolicyResult value;
 value.value=result;
@@ -23101,7 +24380,7 @@ Raw invoke_read_account_default(const detail::OASelectionOperatorV2ReadAccountDe
 SelectionReadV2 result{};
 try{
 result=handler.read_account_default(args.name);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OASelectionOperatorV2ReadAccountDefaultResult value;
 value.value=result;
@@ -23112,7 +24391,7 @@ Raw invoke_put_account_default(const detail::OASelectionOperatorV2PutAccountDefa
 SelectionChange result{};
 try{
 result=handler.put_account_default(args.expected_revision,args.policy);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OASelectionOperatorV2PutAccountDefaultResult value;
 value.value=result;
@@ -23123,7 +24402,7 @@ Raw invoke_delete_account_default(const detail::OASelectionOperatorV2DeleteAccou
 SelectionChange result{};
 try{
 result=handler.delete_account_default(args.expected_revision,args.name);
-}catch(const ServiceError&){throw;}catch(...){throw ServiceError("handler_error","handler failed");}
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
 try{
 detail::OASelectionOperatorV2DeleteAccountDefaultResult value;
 value.value=result;
@@ -23712,6 +24991,20 @@ inline std::string encode_gateway_change(const GatewayChange& v){return detail::
 inline GatewayChange decode_gateway_change(std::string_view in){std::size_t n=0;auto v=detail::decode_gateway_change_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
 
 namespace detail {
+inline OllamaState decode_ollama_state_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_ollama_state(r);consumed=r.pos;return v;}
+inline std::string encode_ollama_state_at(const OllamaState& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_ollama_state(out,v,depth);std::size_t n=0;decode_ollama_state_at(out,depth,64,n);return out;}
+}  // namespace detail
+inline std::string encode_ollama_state(const OllamaState& v){return detail::encode_ollama_state_at(v,0)+"\n";}
+inline OllamaState decode_ollama_state(std::string_view in){std::size_t n=0;auto v=detail::decode_ollama_state_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
+
+namespace detail {
+inline OllamaChange decode_ollama_change_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_ollama_change(r);consumed=r.pos;return v;}
+inline std::string encode_ollama_change_at(const OllamaChange& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_ollama_change(out,v,depth);std::size_t n=0;decode_ollama_change_at(out,depth,64,n);return out;}
+}  // namespace detail
+inline std::string encode_ollama_change(const OllamaChange& v){return detail::encode_ollama_change_at(v,0)+"\n";}
+inline OllamaChange decode_ollama_change(std::string_view in){std::size_t n=0;auto v=detail::decode_ollama_change_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
+
+namespace detail {
 inline ProgramBudget decode_program_budget_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_program_budget(r);consumed=r.pos;return v;}
 inline std::string encode_program_budget_at(const ProgramBudget& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_program_budget(out,v,depth);std::size_t n=0;decode_program_budget_at(out,depth,64,n);return out;}
 }  // namespace detail
@@ -23745,6 +25038,13 @@ inline std::string encode_program_budget_change_at(const ProgramBudgetChange& v,
 }  // namespace detail
 inline std::string encode_program_budget_change(const ProgramBudgetChange& v){return detail::encode_program_budget_change_at(v,0)+"\n";}
 inline ProgramBudgetChange decode_program_budget_change(std::string_view in){std::size_t n=0;auto v=detail::decode_program_budget_change_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
+
+namespace detail {
+inline OperatorObservation decode_operator_observation_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_operator_observation(r);consumed=r.pos;return v;}
+inline std::string encode_operator_observation_at(const OperatorObservation& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_operator_observation(out,v,depth);std::size_t n=0;decode_operator_observation_at(out,depth,64,n);return out;}
+}  // namespace detail
+inline std::string encode_operator_observation(const OperatorObservation& v){return detail::encode_operator_observation_at(v,0)+"\n";}
+inline OperatorObservation decode_operator_observation(std::string_view in){std::size_t n=0;auto v=detail::decode_operator_observation_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
 
 namespace detail {
 inline SelectionChange decode_selection_change_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_selection_change(r);consumed=r.pos;return v;}

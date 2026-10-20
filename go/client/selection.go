@@ -54,10 +54,6 @@ func SelectionReadOutcomeValues() []SelectionReadOutcome { return wire.Selection
 // use the same Observe and Cancel registry as chat@1.
 type ChatV2 struct{ transport listen.FrameClient }
 
-func NewChatV2(endpoint string) *ChatV2 {
-	return NewChatV2WithTransport(listen.FrameClient{Endpoint: endpoint})
-}
-
 func NewChatV2WithTransport(transport listen.FrameClient) *ChatV2 {
 	return &ChatV2{transport: transport.WithDefaults(callMargin, 1<<20)}
 }
@@ -106,10 +102,6 @@ func (c *ChatV2) Stream(ctx context.Context, request RequestV2) iter.Seq2[Delta,
 // SelectionOperatorV2 manages the same scoped policy store with optional
 // logical provider pins. Pinned and unpinned records share the same store.
 type SelectionOperatorV2 struct{ transport listen.FrameClient }
-
-func NewSelectionOperatorV2(endpoint string) *SelectionOperatorV2 {
-	return NewSelectionOperatorV2WithTransport(listen.FrameClient{Endpoint: endpoint})
-}
 
 func NewSelectionOperatorV2WithTransport(transport listen.FrameClient) *SelectionOperatorV2 {
 	return &SelectionOperatorV2{transport: transport.WithDefaults(callMargin, 1<<20)}

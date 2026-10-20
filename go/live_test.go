@@ -361,7 +361,7 @@ func TestLiveCompletionWinsLateCancellation(t *testing.T) {
 		t.Fatal("commit did not start")
 	}
 	result := make(chan wire.Cancellation, 1)
-	go func() { result <- f.p.CancelLive(caller, a.Operation) }()
+	go func() { result <- f.p.CancelLive(context.Background(), caller, a.Operation) }()
 	select {
 	case r := <-result:
 		close(release)

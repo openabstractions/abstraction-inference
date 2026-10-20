@@ -41,7 +41,7 @@ func TestChatAdmissionExecutionWaitOwnsAcceptedLifetime(t *testing.T) {
 				t.Fatal("loading operation lost activity")
 			}
 			if explicit {
-				f.provider.Cancel(caller, a.Operation)
+				f.provider.Cancel(context.Background(), caller, a.Operation)
 				select {
 				case <-stopped:
 				case <-time.After(time.Second):

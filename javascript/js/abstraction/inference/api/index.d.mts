@@ -7,6 +7,7 @@ import type * as dependencyRights from "@openabstractions/rights";
 /** The frame transport a generated client calls: a facade binding or a connector's transport. */
 interface FrameTransport {
   exchangeFrame(frame: Uint8Array): Promise<Uint8Array>;
+  exchangeFrameTimed?(frame: Uint8Array, timedHead: Uint8Array, timedTail: Uint8Array): Promise<Uint8Array>;
   writeFrame(frame: Uint8Array): Promise<void>;
 }
 
@@ -336,18 +337,23 @@ export declare const ChatPartKind: Readonly<{ Text: "text"; Reasoning: "reasonin
 
 // Provider-reported progress for one accepted chat request. done and total are
 // absent when unreported; reported zero stays zero. unit is the provider's
-// display label and is present with numeric progress. Its byte ceiling derives
-// from IPC-F1's one control frame; the whole encoded record must fit that
-// frame. Numbers and heartbeats are never synthesized.
+// display label and is present with numeric progress. waiting is a word from
+// abstraction-job's waiting-word catalogue (JOB-A15) naming what holds this
+// request, such as card:held_by:another-app. It is present only while that wait
+// lasts; the provider sends the next progress record without it when the wait
+// ends. Its byte ceiling derives from IPC-F1's one control frame; the whole
+// encoded record must fit that frame. Numbers and heartbeats are never
+// synthesized.
 export interface ChatProgress {
   phase: ChatProgressPhase | (string & {});
   done: bigint | undefined;
   total: bigint | undefined;
   unit: string;
+  waiting: string;
 }
 
 export type ChatProgressPhase = (typeof ChatProgressPhase)[keyof typeof ChatProgressPhase];
-export declare const ChatProgressPhase: Readonly<{ Queued: "queued"; Loading: "loading"; Warming: "warming" }>;
+export declare const ChatProgressPhase: Readonly<{ Queued: "queued"; Loading: "loading"; Warming: "warming"; Activating: "activating"; Authorizing: "authorizing" }>;
 
 // The caller's reasoning choice. budget is a token cap on reasoning: where the
 // model takes a budget it wins over effort, and elsewhere it is ignored and
@@ -503,7 +509,7 @@ export declare class ChatV3Client {
   constructor(transport: FrameTransport);
   /** Read the existing Job-owned epoch/retention record before first send; creates no work. Every runtime start issues a never-reused 128-bit epoch. Rotation of the bounded key table closes its old epoch before dropping evidence. An old or foreign epoch never admits unseen work. No durable Job or downstream recovery guarantee is added. */
   getHistoryWindow(): Promise<ChatHistoryRead>;
-  /** Admit one request after shape, required support, router selection, rights, content, credentials, budget and capacity checks. Same current epoch/key/equal canonical body replays admission; another body is conflict. Closed/restarted/foreign epochs are unknown and never resubmitted automatically. An explicit attempt is eligible only after its predecessor failed terminally. The relay derives a T3 key from local subject, caller key and caller epoch, retains the remote epoch and never resubmits on remote unknown. */
+  /** Admit one request after shape, required support, router selection, rights, content, credentials, budget and capacity checks. Same current epoch/key/equal canonical body replays admission; another body is conflict. Closed/restarted/foreign epochs are unknown and never resubmitted automatically. An explicit attempt is eligible only after its predecessor failed terminally. The relay derives a T3 key from local subject, caller key and caller epoch, retains the remote epoch and never resubmits on remote unknown. `accepted` names an operation and grants nothing. A valid request whose provider is activating, or whose Rights decision is unavailable, is accepted. The request waits inside the operation (`activating`, `authorizing`), and nothing runs before the final decision. */
   start(request: RequestV3): Promise<ChatAdmission>;
   /** Observe the attested caller's accepted chat@3 request without selection or resubmission. A wait deadline or disconnect ends only this wait. Cursor/gap/retention and 10-second unobserved cancellation retain their existing operation owner. The remote relay passes progress, reasoning, seals, usage and terminal events through unchanged. */
   observe(request: string, cursor: bigint, maxDeltas: bigint, maxBytes: bigint, waitMs: bigint): Promise<ChatPage>;
@@ -918,11 +924,14 @@ export interface JsonRecords {
   RequestPage: RequestPage;
   GatewayState: GatewayState;
   GatewayChange: GatewayChange;
+  OllamaState: OllamaState;
+  OllamaChange: OllamaChange;
   ProgramBudget: ProgramBudget;
   ProgramBudgetEntry: ProgramBudgetEntry;
   ProgramBudgetPage: ProgramBudgetPage;
   ProgramBudgetResult: ProgramBudgetResult;
   ProgramBudgetChange: ProgramBudgetChange;
+  OperatorObservation: OperatorObservation;
   SelectionChange: SelectionChange;
   SelectionCandidateV2: SelectionCandidateV2;
   SelectionPolicyV2: SelectionPolicyV2;
@@ -932,10 +941,12 @@ export interface JsonRecords {
 // applied carries the key, once, and its record. The key is the only secret
 // operator@1 ever returns: the runtime minted it, it authorizes nothing by
 // itself, and no later call reads it back. The operator gives it to the
-// program, for example as that program's API key setting. conflict means the
-// program holds an active key; revoke it first. invalid carries the field in
-// reason. no_secure_store means the runtime has no platform store to hold it.
-// Other outcomes carry no key and no record.
+// program, for example as that program's API key setting. On applied, reason is
+// empty, or for a key minted for a script host it is the script-host warning
+// the person reads beside the key. conflict means the program holds an active
+// key; revoke it first. invalid carries the field in reason. no_secure_store
+// means the runtime has no platform store to hold it. Other outcomes carry no
+// key and no record.
 export interface KeyIssued {
   outcome: EditOutcome;
   reason: string;
@@ -1033,8 +1044,10 @@ export interface LiveTranscript {
 }
 
 // A local key minted for one program. program is the normalized absolute
-// executable path the window requires of the bound peer presenting the key.
-// name is the abstraction.credentials record holding it as kind
+// executable path the window requires of the bound peer presenting the key, or
+// msix:<package family> for a program inside an installed package, which the
+// window compares with the family of the packaged peer presenting the key. name
+// is the abstraction.credentials record holding it as kind
 // openabstractions/local-key@1. credential, when present, is the hosted
 // credential name the window's requests may spend under; without it the
 // window's requests are local-only. issued_unix_ms is when it was minted, in
@@ -1054,6 +1067,38 @@ export interface LocalKey {
 export interface Message {
   role: Role;
   parts: Part[];
+}
+
+// applied carries the new setting revision; the runtime has opened or closed
+// the standard port before replying. conflict means expected_revision is not
+// current and carries the current revision. invalid carries the field in
+// reason: extension_origins when an entry is not exactly one
+// chrome-extension://<id> or moz-extension://<uuid>. unavailable carries
+// listen:<detail> in reason when the setting was written and the port could not
+// be held. Other outcomes carry an empty revision.
+export interface OllamaChange {
+  outcome: EditOutcome;
+  revision: string;
+  reason: string;
+}
+
+// page carries the Ollama surface setting kept in the runtime state at
+// revision, and the port in this runtime now. standard_port is the person's
+// switch: the gateway also answers Ollama's API on 127.0.0.1:11434. port_free
+// is true when nothing else listens on 11434; listening is true when OA holds
+// it now. extension_origins are the browser extension origins the /api routes
+// answer, each exactly chrome-extension://<id> or moz-extension://<uuid>. why
+// names the failure when standard_port is set and the port is not held, as
+// listen:<detail>. Refusals carry an empty revision, origins and why, and every
+// flag false.
+export interface OllamaState {
+  outcome: ListOutcome;
+  revision: string;
+  standardPort: boolean;
+  portFree: boolean;
+  listening: boolean;
+  extensionOrigins: string[];
+  why: string;
 }
 
 /** Administer the runtime's inference hosts, the gateway window and its local keys, and read the inference audit. Each call is a rights decision for the bound operator subject; same-account identity alone grants nothing. A decision point that cannot answer reads unavailable. */
@@ -1079,11 +1124,32 @@ export declare class OperatorClient {
   gateway(): Promise<GatewayState>;
   /** Conditionally write the gateway window setting to the runtime state and apply it to the running runtime: open listens on address, and closed stops the listener and every window connection. address is 127.0.0.1:<port>; empty keeps the recorded address when opening, and 127.0.0.1:8793 when none is recorded. The setting survives a restart. Gated by host.manage. */
   setGateway(expectedRevision: string, open: boolean, address: string): Promise<GatewayChange>;
+  /** Read the Ollama surface setting, whether port 11434 is free and whether OA holds it now. Gated by abstraction.inference/host.manage on resource account. */
+  ollama(): Promise<OllamaState>;
+  /** Wait up to wait_ms milliseconds for anything the Hosts, Keys, Requests, Gateway or standard-port read would answer differently: a key change, a gateway or standard-port setting, a host reading or a new request record (INF-P6). Each read counts only when the caller holds that read's rule, rechecked after every read and wake; a caller holding none of them is forbidden. Runtime restart or a foreign caller cursor gives gap. An earlier operator@1 answers unknown_method. */
+  observeOperator(after: string, waitMs: bigint): Promise<OperatorObservation>;
+  observeOperatorPages(after: string, waitMs: bigint): AsyncIterableIterator<OperatorObservation>;
+  /** Conditionally write the Ollama surface setting to the runtime state and apply it to the running runtime: standard_port listens on 127.0.0.1:11434 for Ollama's API, and off stops that listener and its connections. extension_origins replaces the list of browser extension origins the /api routes answer; a web origin is never accepted. The setting survives a restart. Gated by host.manage. */
+  setOllama(expectedRevision: string, standardPort: boolean, extensionOrigins: string[]): Promise<OllamaChange>;
   /** Read one credential's durable per-program budgets and observed usage in the existing ceiling owner. Gated by abstraction.inference/host.manage on resource account for the native bound operator. */
   programBudgets(credential: string): Promise<ProgramBudgetPage>;
   /** Conditionally set one receiving-account native program's budget for credential in the existing ceiling state. Absent budget removes its configured limit while retaining usage; a present all-zero budget records explicit No limit. Gated by host.manage. The native presenter supplies the question's bound program; this operation grants no credential use or inference authority. */
   setProgramBudget(request: ProgramBudgetChange): Promise<ProgramBudgetResult>;
 }
+
+// Signal-only invalidation of operator@1 Hosts, Keys, Requests, Gateway and the
+// standard-port read (INF-P6). Changed and unchanged carry the next cursor; an
+// empty after answers changed at once with the current cursor. Gap carries the
+// supplied cursor; restart with an empty after. Forbidden, unavailable and
+// invalid carry an empty next. It carries no records: the caller reads again
+// through the reads it invalidates.
+export interface OperatorObservation {
+  outcome: OperatorObservationOutcome;
+  next: string;
+}
+
+export type OperatorObservationOutcome = (typeof OperatorObservationOutcome)[keyof typeof OperatorObservationOutcome];
+export declare const OperatorObservationOutcome: Readonly<{ Changed: "changed"; Unchanged: "unchanged"; Gap: "gap"; Forbidden: "forbidden"; Unavailable: "unavailable"; Invalid: "invalid" }>;
 
 export declare const OperatorService: Readonly<{ wireName: "abstraction.inference/operator@1"; Client: typeof OperatorClient }>;
 
@@ -1452,13 +1518,15 @@ export declare class ServiceError extends Error {
 }
 
 export type ServiceErrorCode = (typeof ServiceErrorCode)[keyof typeof ServiceErrorCode];
-export declare const ServiceErrorCode: Readonly<{ HandlerError: "handler_error"; InvalidResult: "invalid_result"; UnknownVersion: "unknown_version"; UnknownService: "unknown_service"; UnknownMethod: "unknown_method"; WrongMode: "wrong_mode" }>;
+export declare const ServiceErrorCode: Readonly<{ HandlerError: "handler_error"; InvalidResult: "invalid_result"; UnknownVersion: "unknown_version"; UnknownService: "unknown_service"; UnknownMethod: "unknown_method"; WrongMode: "wrong_mode"; Internal: "internal" }>;
 
 /** Streaming text-to-speech with bounded audio deltas and a final storage reference. Operations are visible only through this profile to the account and program that started them. */
 export declare class SpeechClient {
   constructor(transport: FrameTransport);
   /** Admit text-to-speech for the bound caller. Admission follows chat order for profile speech: arguments, host and wire/format support, complete rights, authorized output-write preflight, ceiling, capacity, then the profile-scoped hosted credential. Nothing leaves the service before every check passes. */
   start(request: SpeechRequest): Promise<Admission>;
+  /** Admit text-to-speech on the model the caller's stored selection policy chooses. selection_policy names a Chooser of modality speech in the caller's kept declaration; any other name refuses invalid with reason selection:undeclared. request.model is empty, and a nonempty one refuses invalid with reason model. The policy resolves as chat@2's Target selection_policy does, then admission follows Start's order. An empty voice takes the chosen alias's first listed voice, or the host's default when the alias lists none. A voice missing from the alias's listed voices refuses invalid with reason voice. The reply's host and model name what served. An earlier speech@1 service answers unknown_method. */
+  startByPolicy(selectionPolicy: string, request: SpeechRequest): Promise<Admission>;
   /** Read retained audio and terminal deltas with the shared operation cursor, page, reconnect, wait and idle semantics. */
   observe(operation: string, cursor: bigint, maxDeltas: bigint, maxBytes: bigint, waitMs: bigint): Promise<DeltaPage>;
   /** Stop a speech operation and close its upstream request, using the shared operation cancellation outcomes. */
@@ -1565,6 +1633,8 @@ export declare class TranscriptionClient {
   constructor(transport: FrameTransport);
   /** Admit one prerecorded transcription for the bound caller. Admission follows chat order for profile transcription: arguments, host and wire/format support, complete rights, authorized bounded content resolution and verification, ceiling, capacity, then the profile-scoped hosted credential. Nothing leaves the service before all checks pass. */
   start(request: TranscriptionRequest): Promise<Admission>;
+  /** Admit one prerecorded transcription on the model the caller's stored selection policy chooses. selection_policy names a Chooser of modality transcription in the caller's kept declaration; any other name refuses invalid with reason selection:undeclared. request.model is empty, and a nonempty one refuses invalid with reason model. The policy resolves as chat@2's Target selection_policy does, then admission follows Start's order. The reply's host and model name what served. An earlier transcription@1 service answers unknown_method. */
+  startByPolicy(selectionPolicy: string, request: TranscriptionRequest): Promise<Admission>;
   /** Read retained segment and terminal deltas with the shared operation cursor, page, reconnect, wait and idle semantics. */
   observe(operation: string, cursor: bigint, maxDeltas: bigint, maxBytes: bigint, waitMs: bigint): Promise<DeltaPage>;
   /** Stop a transcription operation and close its upstream request, using the shared operation cancellation outcomes. */
@@ -1814,6 +1884,12 @@ export declare function decodeLocalKey(data: Uint8Array): LocalKey;
 
 export declare function decodeMessage(data: Uint8Array): Message;
 
+export declare function decodeOllamaChange(data: Uint8Array): OllamaChange;
+
+export declare function decodeOllamaState(data: Uint8Array): OllamaState;
+
+export declare function decodeOperatorObservation(data: Uint8Array): OperatorObservation;
+
 export declare function decodeOptions(data: Uint8Array): Options;
 
 export declare function decodePart(data: Uint8Array): Part;
@@ -1994,6 +2070,12 @@ export declare function encodeLocalKey(v: LocalKey): Uint8Array;
 
 export declare function encodeMessage(v: Message): Uint8Array;
 
+export declare function encodeOllamaChange(v: OllamaChange): Uint8Array;
+
+export declare function encodeOllamaState(v: OllamaState): Uint8Array;
+
+export declare function encodeOperatorObservation(v: OperatorObservation): Uint8Array;
+
 export declare function encodeOptions(v: Options): Uint8Array;
 
 export declare function encodePart(v: Part): Uint8Array;
@@ -2069,6 +2151,32 @@ export declare const fromJson: <K extends keyof JsonRecords>(kind: K, data: Uint
 export declare const hostDeclarers: readonly ["operator", "ollama", "lmstudio", "docker-model-runner", "foundry-local", "installation", "default"];
 
 export declare const hostProfiles: readonly ["chat", "embed", "transcription", "speech", "image", "live", "video"];
+
+export declare const inferenceChatContract: "abstraction.inference/chat@1";
+
+export declare const inferenceChatV2Contract: "abstraction.inference/chat@2";
+
+export declare const inferenceChatV3Contract: "abstraction.inference/chat@3";
+
+export declare const inferenceEmbedContract: "abstraction.inference/embed@1";
+
+export declare const inferenceImageContract: "abstraction.inference/image@1";
+
+export declare const inferenceImageV2Contract: "abstraction.inference/image@2";
+
+export declare const inferenceLiveContract: "abstraction.inference/live@1";
+
+export declare const inferenceOperatorContract: "abstraction.inference/operator@1";
+
+export declare const inferencePreloadContract: "abstraction.inference/preload@1";
+
+export declare const inferenceSelectionOperatorV2Contract: "abstraction.inference/selection-operator@2";
+
+export declare const inferenceSpeechContract: "abstraction.inference/speech@1";
+
+export declare const inferenceTranscriptionContract: "abstraction.inference/transcription@1";
+
+export declare const inferenceVideoContract: "abstraction.inference/video@1";
 
 export declare const localHostKinds: readonly ["ollama", "lmstudio", "lemonade", "whispercpp", "piper", "comfyui", "swarmui", "docker-model-runner", "foundry-local"];
 
@@ -2154,6 +2262,8 @@ export declare function newHostList(): HostList;
 
 export declare function newHostState(): HostState;
 
+export declare function newIdempotencyKey(): string;
+
 export declare function newImageProgress(): ImageProgress;
 
 export declare function newImageReply(): ImageReply;
@@ -2183,6 +2293,12 @@ export declare function newLiveTranscript(): LiveTranscript;
 export declare function newLocalKey(): LocalKey;
 
 export declare function newMessage(): Message;
+
+export declare function newOllamaChange(): OllamaChange;
+
+export declare function newOllamaState(): OllamaState;
+
+export declare function newOperatorObservation(): OperatorObservation;
 
 export declare function newOptions(): Options;
 
@@ -2251,6 +2367,32 @@ export declare function newVideoAdmission(): VideoAdmission;
 export declare function newVideoObservation(): VideoObservation;
 
 export declare function newVideoRequest(): VideoRequest;
+
+export declare function resolveInferenceChat(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<unknown>;
+
+export declare function resolveInferenceChatV2(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<unknown>;
+
+export declare function resolveInferenceChatV3(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<unknown>;
+
+export declare function resolveInferenceEmbed(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<EmbedderClient>;
+
+export declare function resolveInferenceImage(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<ImageClient>;
+
+export declare function resolveInferenceImageV2(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<ImageV2Client>;
+
+export declare function resolveInferenceLive(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<LiveClient>;
+
+export declare function resolveInferenceOperator(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<OperatorClient>;
+
+export declare function resolveInferencePreload(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<PreloaderClient>;
+
+export declare function resolveInferenceSelectionOperatorV2(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<SelectionOperatorV2Client>;
+
+export declare function resolveInferenceSpeech(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<SpeechClient>;
+
+export declare function resolveInferenceTranscription(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<TranscriptionClient>;
+
+export declare function resolveInferenceVideo(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<VideoClient>;
 
 export declare const resourceActions: readonly ["abstraction.inference/complete", "abstraction.inference/host.manage", "abstraction.inference/key.issue", "abstraction.inference/audit.read", "abstraction.inference/selection.manage", "abstraction.inference/selection.manage_for"];
 

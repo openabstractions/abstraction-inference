@@ -47,7 +47,7 @@ func TestHostAliasUnsupportedKindNeverProbesRecipeEndpoint(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls++ }))
 	defer server.Close()
-	p := &Provider{cfg: Config{HTTP: server.Client()}}
+	p := &Provider{cfg: Config{LocalHTTP: fixtureEngineHTTP(server.Client())}}
 	for _, kind := range []string{"unknown", "ollama", "swarmui", ""} {
 		aliases, err := p.ReadyHostAliases(context.Background(), "binding", kind, server.URL)
 		if err != nil || len(aliases) != 0 {
@@ -177,7 +177,7 @@ func TestComfyRecipeNonSquareControlsAndReadySubset(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	p := &Provider{cfg: Config{HTTP: server.Client(), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
+	p := &Provider{cfg: Config{LocalHTTP: fixtureEngineHTTP(server.Client()), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
 	if err := p.ReplaceComfyRecipes([]ComfyRecipeBinding{{"binding", server.URL, "/first", recipe, false}, {"binding", server.URL, "/second", other, false}}); err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func TestComfyRecipeCurrentBindingManifestAndSelectedOutput(t *testing.T) {
 	current := true
 	manifest := recipeManifest(r)
 	var submitted map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+	server := httptest.NewServer(withComfyEvents(newComfyStream(), func(w http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/manifest":
 			_ = json.NewEncoder(w).Encode(manifest)
@@ -272,7 +272,7 @@ func TestComfyRecipeCurrentBindingManifestAndSelectedOutput(t *testing.T) {
 	defer server.Close()
 	host := router.ComfyUI(server.URL)
 	host.BindingID = "binding"
-	p := &Provider{cfg: Config{HTTP: server.Client(), ComfyRecipes: []ComfyRecipeBinding{{"binding", server.URL, "/manifest", r, false}}, ValidateComfyBinding: func(context.Context, string, string) bool { checks++; return current }}}
+	p := &Provider{cfg: Config{LocalHTTP: fixtureEngineHTTP(server.Client()), ComfyRecipes: []ComfyRecipeBinding{{"binding", server.URL, "/manifest", r, false}}, ValidateComfyBinding: func(context.Context, string, string) bool { checks++; return current }}}
 	req := wire.ImageRequest{Mode: wire.ImageModeGenerate, Prompt: "requested", Size: "512x512", Count: 1}
 	result := p.runBoundComfyImage(context.Background(), host, r.Alias(), req, imageTestBounds(), func(int64, string) {})
 	if result.outcome != wire.ReplyOutcomeCompleted || len(result.images) != 1 || posts != 1 || checks != 2 {
@@ -333,8 +333,12 @@ func TestComfyManifestRedirectHasNoForeignEffect(t *testing.T) {
 	defer other.Close()
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, other.URL, http.StatusFound) }))
 	defer source.Close()
-	p := &Provider{cfg: Config{HTTP: source.Client(), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
-	if p.verifyComfyRecipe(context.Background(), &ComfyRecipeBinding{"binding", source.URL, "/manifest", recipeFixture(t), false}) == "" || foreign != 0 {
+	p := &Provider{cfg: Config{LocalHTTP: fixtureEngineHTTP(source.Client()), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
+	client, reason := p.admittedHTTP(t.Context(), &router.Host{Name: "comfyui", BindingID: "binding", Base: source.URL}, false)
+	if reason != "" {
+		t.Fatal(reason)
+	}
+	if p.verifyComfyRecipe(t.Context(), client, &ComfyRecipeBinding{"binding", source.URL, "/manifest", recipeFixture(t), false}) == "" || foreign != 0 {
 		t.Fatal("redirect crossed manifest authority")
 	}
 }
@@ -419,7 +423,7 @@ func TestComfyRecipeReplacementIsAtomicAndRetiresAliases(t *testing.T) {
 
 func TestComfyCheckpointEligibilityRefusesRemovedRecipesAndParts(t *testing.T) {
 	posts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withComfyEvents(newComfyStream(), func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/models/checkpoints":
 			fmt.Fprint(w, `["sub/checkpoint.bin"]`)
@@ -442,7 +446,7 @@ func TestComfyCheckpointEligibilityRefusesRemovedRecipesAndParts(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	p := &Provider{cfg: Config{HTTP: server.Client(), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
+	p := &Provider{cfg: Config{LocalHTTP: fixtureEngineHTTP(server.Client()), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
 	host := router.ComfyUI(server.URL)
 	host.BindingID = "binding"
 	recipe := recipeFixture(t)
@@ -475,7 +479,7 @@ func TestComfyRecipeThroughStartImageAndConstructorAliases(t *testing.T) {
 	recipe := recipeFixture(t)
 	posts := 0
 	manifest := recipeManifest(recipe)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withComfyEvents(newComfyStream(), func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/abstraction/recipes":
 			_ = json.NewEncoder(w).Encode(map[string]any{"schema": "oa.comfy.recipes@1", "recipes": []any{map[string]any{"recipe": recipe.data, "manifest_path": "/manifest"}}})
@@ -520,7 +524,7 @@ func TestComfyRecipeThroughStartImageAndConstructorAliases(t *testing.T) {
 	routes := router.New(host)
 	store := &imageStore{}
 	var err error
-	provider, err = New(Config{Router: routes, HTTP: server.Client(), Decide: func(context.Context, Subject, string, string) (string, error) { return "permitted", nil }, Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
+	provider, err = New(Config{Router: routes, LocalHTTP: fixtureEngineHTTP(server.Client()), Decide: func(context.Context, Subject, string, string) (string, error) { return "permitted", nil }, Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
 		return nil, "applied"
 	}, PrepareContentWrite: store.prepare, ValidateComfyBinding: func(context.Context, string, string) bool { return true }})
 	if err != nil {
@@ -557,7 +561,7 @@ func TestComfyDiscoveryClosedInventoryAndAtomicRefresh(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(inventory)
 	}))
 	defer server.Close()
-	p := &Provider{cfg: Config{HTTP: server.Client(), ValidateComfyBinding: func(context.Context, string, string) bool { return current }}}
+	p := &Provider{cfg: Config{LocalHTTP: fixtureEngineHTTP(server.Client()), ValidateComfyBinding: func(context.Context, string, string) bool { return current }}}
 	if err := p.DiscoverComfyRecipes(context.Background(), "binding", server.URL); err != nil {
 		t.Fatal(err)
 	}
@@ -598,7 +602,7 @@ func TestComfyDiscoveryAbsentExtensionRetiresOnlyDiscoveredBinding(t *testing.T)
 		}
 	}))
 	defer server.Close()
-	p := &Provider{cfg: Config{HTTP: server.Client(), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
+	p := &Provider{cfg: Config{LocalHTTP: fixtureEngineHTTP(server.Client()), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
 	explicit := ComfyRecipeBinding{"explicit", server.URL, "/manifest", recipe, false}
 	if err := p.ReplaceComfyRecipes([]ComfyRecipeBinding{explicit}); err != nil {
 		t.Fatal(err)
@@ -630,7 +634,7 @@ func TestComfyDiscoveryRedirectCannotFetchOtherHost(t *testing.T) {
 	defer other.Close()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, other.URL, http.StatusFound) }))
 	defer server.Close()
-	p := &Provider{cfg: Config{HTTP: server.Client(), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
+	p := &Provider{cfg: Config{LocalHTTP: fixtureEngineHTTP(server.Client()), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
 	if err := p.DiscoverComfyRecipes(context.Background(), "binding", server.URL); err == nil || foreign != 0 {
 		t.Fatal("inventory redirected authority")
 	}
@@ -663,7 +667,7 @@ func TestComfyGeneratedDiscoveryAndUnverifiedReadiness(t *testing.T) {
 		_, _ = w.Write(readiness)
 	}))
 	defer server.Close()
-	p := &Provider{cfg: Config{HTTP: server.Client(), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
+	p := &Provider{cfg: Config{LocalHTTP: fixtureEngineHTTP(server.Client()), ValidateComfyBinding: func(context.Context, string, string) bool { return true }}}
 	if err := p.DiscoverComfyRecipes(context.Background(), "binding", server.URL); err != nil {
 		t.Fatal(err)
 	}

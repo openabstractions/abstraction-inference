@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
@@ -11,11 +13,6 @@ import (
 // hosts, the gateway window's local keys and the inference audit. Each call is
 // a rights decision the runtime makes for this program.
 type Operator struct{ transport listen.FrameClient }
-
-// NewOperator binds an explicit endpoint.
-func NewOperator(endpoint string) *Operator {
-	return NewOperatorWithTransport(listen.FrameClient{Endpoint: endpoint})
-}
 
 // NewOperatorWithTransport retains the caller's endpoint, server trust and limits.
 func NewOperatorWithTransport(transport listen.FrameClient) *Operator {
@@ -134,4 +131,55 @@ func (o *Operator) SetGateway(ctx context.Context, expectedRevision string, open
 		return GatewayChange{}, err
 	}
 	return c.SetGateway(expectedRevision, open, address)
+}
+
+// Ollama reads the Ollama surface setting, whether port 11434 is free and
+// whether OA holds it now.
+func (o *Operator) Ollama(ctx context.Context) (OllamaState, error) {
+	c, err := o.client(ctx)
+	if err != nil {
+		return OllamaState{}, err
+	}
+	return c.Ollama()
+}
+
+// SetOllama writes the Ollama surface setting at the listed revision: the
+// standard port switch and the browser extension origins the /api routes
+// answer. The runtime applies it before replying and keeps it across
+// restarts.
+func (o *Operator) SetOllama(ctx context.Context, expectedRevision string, standardPort bool, extensionOrigins []string) (OllamaChange, error) {
+	c, err := o.client(ctx)
+	if err != nil {
+		return OllamaChange{}, err
+	}
+	return c.SetOllama(expectedRevision, standardPort, extensionOrigins)
+}
+
+// ObserveOperator waits up to waitMS for anything the Hosts, Keys, Requests,
+// Gateway or standard-port read would answer differently (INF-P6). An empty
+// after answers changed at once with the current cursor; gap asks for a restart from an
+// empty after. The answer carries no records: read again on changed.
+func (o *Operator) ObserveOperator(ctx context.Context, after string, waitMS int64) (OperatorObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return OperatorObservation{}, err
+	}
+	if waitMS < 0 || waitMS > 30000 {
+		return OperatorObservation{}, errors.New("inference client: invalid wait")
+	}
+	transport := o.transport.WithWait(time.Duration(waitMS) * time.Millisecond)
+	observation, err := wire.NewOperatorClient(transport.WithContext(ctx)).ObserveOperator(after, waitMS)
+	if err != nil {
+		return observation, err
+	}
+	switch observation.Outcome {
+	case wire.OperatorObservationOutcomeChanged:
+		err = check(observation.Next != "")
+	case wire.OperatorObservationOutcomeUnchanged:
+		err = check(observation.Next == after && after != "")
+	case wire.OperatorObservationOutcomeGap:
+		err = check(observation.Next == after)
+	default:
+		err = check(observation.Next == "")
+	}
+	return observation, err
 }

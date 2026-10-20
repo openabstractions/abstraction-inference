@@ -21,9 +21,30 @@ func chat3HistoryFixture(t *testing.T) (*chat3History, time.Time, Subject) {
 	return h, time.Unix(0, 0), Subject{Account: "account", Program: "program"}
 }
 
+// reserveHistory tests history bookkeeping in isolation. Production ties the
+// same rotation to the pending Start's disposition in finishChat3Rotation.
+func (h *chat3History) reserveHistory(subject Subject, identity acceptance.RequestIdentity, body []byte, now time.Time) (*chat3HistoryEntry, bool, wire.ChatStartOutcome, int64, error) {
+	entry, owner, outcome, retry, plan := h.reserve(subject, identity, body, now)
+	if plan == nil {
+		return entry, owner, outcome, retry, nil
+	}
+	id, err := freshChat3Epoch()
+	if err != nil {
+		return nil, false, wire.ChatStartOutcomeUnavailable, 0, err
+	}
+	next := &chat3Epoch{id: id, entries: map[chat3HistoryKey]*chat3HistoryEntry{}}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.canRotateLocked(plan) {
+		return nil, false, wire.ChatStartOutcomeUnavailable, 0, nil
+	}
+	h.rotateLocked(next)
+	return nil, false, outcome, retry, nil
+}
+
 func chat3AdmitHistory(t *testing.T, h *chat3History, now time.Time, subject Subject, epoch, key, request string) *chat3HistoryEntry {
 	t.Helper()
-	e, owner, outcome, _, err := h.reserve(subject, acceptance.RequestIdentity{Key: key, HistoryEpoch: epoch}, []byte("body"), now)
+	e, owner, outcome, _, err := h.reserveHistory(subject, acceptance.RequestIdentity{Key: key, HistoryEpoch: epoch}, []byte("body"), now)
 	if err != nil || !owner || outcome != wire.ChatStartOutcomeAccepted {
 		t.Fatalf("reserve: owner %v outcome %s error %v", owner, outcome, err)
 	}
@@ -35,11 +56,11 @@ func TestChat3HistoryReplaysAdmissionAndSeparatesSubjects(t *testing.T) {
 	h, now, subject := chat3HistoryFixture(t)
 	epoch := h.window().HistoryEpoch
 	first := chat3AdmitHistory(t, h, now, subject, epoch, "key", "first")
-	e, owner, outcome, _, err := h.reserve(subject, acceptance.RequestIdentity{Key: "key", HistoryEpoch: epoch}, []byte("body"), now)
+	e, owner, outcome, _, err := h.reserveHistory(subject, acceptance.RequestIdentity{Key: "key", HistoryEpoch: epoch}, []byte("body"), now)
 	if err != nil || owner || outcome != wire.ChatStartOutcomeAccepted || e != first || e.admission.Request != "first" {
 		t.Fatal("equal identity did not replay its original admission")
 	}
-	_, _, outcome, _, _ = h.reserve(subject, acceptance.RequestIdentity{Key: "key", HistoryEpoch: epoch}, []byte("different"), now)
+	_, _, outcome, _, _ = h.reserveHistory(subject, acceptance.RequestIdentity{Key: "key", HistoryEpoch: epoch}, []byte("different"), now)
 	if outcome != wire.ChatStartOutcomeConflict {
 		t.Fatal("changed body did not conflict")
 	}
@@ -55,19 +76,19 @@ func TestChat3HistoryClosingEpochPreservesPromisedReplayAndFencesNewWork(t *test
 	epoch := h.window().HistoryEpoch
 	chat3AdmitHistory(t, h, now, subject, epoch, "a", "a")
 	chat3AdmitHistory(t, h, now, subject, epoch, "b", "b")
-	_, owner, outcome, _, _ := h.reserve(subject, acceptance.RequestIdentity{Key: "rotate", HistoryEpoch: epoch}, []byte("body"), now.Add(time.Second))
+	_, owner, outcome, _, _ := h.reserveHistory(subject, acceptance.RequestIdentity{Key: "rotate", HistoryEpoch: epoch}, []byte("body"), now.Add(time.Second))
 	if owner || outcome != wire.ChatStartOutcomeUnknown || h.window().HistoryEpoch == epoch {
 		t.Fatal("rotation did not fence the supplied old epoch")
 	}
-	e, owner, outcome, _, _ := h.reserve(subject, acceptance.RequestIdentity{Key: "a", HistoryEpoch: epoch}, []byte("body"), now.Add(2*time.Second))
+	e, owner, outcome, _, _ := h.reserveHistory(subject, acceptance.RequestIdentity{Key: "a", HistoryEpoch: epoch}, []byte("body"), now.Add(2*time.Second))
 	if owner || outcome != wire.ChatStartOutcomeAccepted || e.admission.Request != "a" {
 		t.Fatal("closing epoch lost evidence inside its promised horizon")
 	}
-	_, owner, outcome, _, _ = h.reserve(subject, acceptance.RequestIdentity{Key: "unseen", HistoryEpoch: epoch}, []byte("body"), now.Add(2*time.Second))
+	_, owner, outcome, _, _ = h.reserveHistory(subject, acceptance.RequestIdentity{Key: "unseen", HistoryEpoch: epoch}, []byte("body"), now.Add(2*time.Second))
 	if owner || outcome != wire.ChatStartOutcomeUnknown {
 		t.Fatal("closing epoch admitted delayed unseen work")
 	}
-	_, owner, outcome, _, _ = h.reserve(subject, acceptance.RequestIdentity{Key: "a", HistoryEpoch: epoch}, []byte("body"), now.Add(time.Minute))
+	_, owner, outcome, _, _ = h.reserveHistory(subject, acceptance.RequestIdentity{Key: "a", HistoryEpoch: epoch}, []byte("body"), now.Add(time.Minute))
 	if owner || outcome != wire.ChatStartOutcomeUnknown {
 		t.Fatal("expired identity was silently readmitted")
 	}
@@ -78,11 +99,11 @@ func TestChat3HistoryTwoFullTablesRefuseWithRemainingDuration(t *testing.T) {
 	old := h.window().HistoryEpoch
 	chat3AdmitHistory(t, h, now, subject, old, "a", "a")
 	chat3AdmitHistory(t, h, now, subject, old, "b", "b")
-	h.reserve(subject, acceptance.RequestIdentity{Key: "rotate", HistoryEpoch: old}, []byte("body"), now.Add(time.Second))
+	h.reserveHistory(subject, acceptance.RequestIdentity{Key: "rotate", HistoryEpoch: old}, []byte("body"), now.Add(time.Second))
 	current := h.window().HistoryEpoch
 	chat3AdmitHistory(t, h, now.Add(2*time.Second), subject, current, "c", "c")
 	chat3AdmitHistory(t, h, now.Add(2*time.Second), subject, current, "d", "d")
-	_, owner, outcome, retry, err := h.reserve(subject, acceptance.RequestIdentity{Key: "e", HistoryEpoch: current}, []byte("body"), now.Add(3*time.Second))
+	_, owner, outcome, retry, err := h.reserveHistory(subject, acceptance.RequestIdentity{Key: "e", HistoryEpoch: current}, []byte("body"), now.Add(3*time.Second))
 	if err != nil || owner || outcome != wire.ChatStartOutcomeUnavailable || retry != 57000 {
 		t.Fatalf("both full: owner %v outcome %s retry %d error %v", owner, outcome, retry, err)
 	}
@@ -134,11 +155,11 @@ func TestChat3HistoryRestartAndExpiredKeysNeverCreateFreshWork(t *testing.T) {
 	if fresh.window().LogicalOwner != h.window().LogicalOwner {
 		t.Fatal("restart replaced persistent logical owner")
 	}
-	_, owner, outcome, _, _ := fresh.reserve(subject, acceptance.RequestIdentity{Key: "key", HistoryEpoch: old}, []byte("body"), now)
+	_, owner, outcome, _, _ := fresh.reserveHistory(subject, acceptance.RequestIdentity{Key: "key", HistoryEpoch: old}, []byte("body"), now)
 	if owner || outcome != wire.ChatStartOutcomeUnknown || fresh.window().HistoryEpoch == old {
 		t.Fatal("restart reused an epoch or resubmitted old work")
 	}
-	_, owner, outcome, _, _ = h.reserve(subject, acceptance.RequestIdentity{Key: "key", HistoryEpoch: old}, []byte("body"), now.Add(time.Minute))
+	_, owner, outcome, _, _ = h.reserveHistory(subject, acceptance.RequestIdentity{Key: "key", HistoryEpoch: old}, []byte("body"), now.Add(time.Minute))
 	if owner || outcome != wire.ChatStartOutcomeUnknown || len(h.open.entries) != 1 {
 		t.Fatal("expired open-epoch tombstone was discarded or readmitted")
 	}
@@ -149,12 +170,12 @@ func TestChat3HistoryExplicitAttemptRequiresFailedPredecessor(t *testing.T) {
 	epoch := h.window().HistoryEpoch
 	e := chat3AdmitHistory(t, h, now, subject, epoch, "key", "first")
 	id := acceptance.RequestIdentity{Key: "key", HistoryEpoch: epoch, Attempt: 1}
-	_, owner, outcome, _, _ := h.reserve(subject, id, []byte("body"), now)
+	_, owner, outcome, _, _ := h.reserveHistory(subject, id, []byte("body"), now)
 	if owner || outcome != wire.ChatStartOutcomeConflict {
 		t.Fatal("retry bypassed its live/successful predecessor")
 	}
 	h.failed(e)
-	_, owner, outcome, _, _ = h.reserve(subject, id, []byte("body"), now)
+	_, owner, outcome, _, _ = h.reserveHistory(subject, id, []byte("body"), now)
 	if !owner || outcome != wire.ChatStartOutcomeAccepted {
 		t.Fatal("explicit retry of a failed predecessor was not eligible")
 	}
@@ -168,7 +189,7 @@ func TestChat3HistoryMalformedIdentityCannotConsumeAdmissionCapacity(t *testing.
 		{Key: string([]byte{255}), HistoryEpoch: h.window().HistoryEpoch},
 		{Key: "key", HistoryEpoch: h.window().HistoryEpoch, Attempt: -1},
 	} {
-		_, owner, outcome, _, err := h.reserve(subject, identity, []byte("body"), now)
+		_, owner, outcome, _, err := h.reserveHistory(subject, identity, []byte("body"), now)
 		if err != nil || owner || outcome != wire.ChatStartOutcomeInvalid || len(h.open.entries) != 0 {
 			t.Fatalf("malformed identity consumed history: owner %v outcome %s error %v", owner, outcome, err)
 		}

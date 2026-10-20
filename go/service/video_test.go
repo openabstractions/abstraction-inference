@@ -135,8 +135,8 @@ func TestVideoReclaimedByAnotherRuntimeExecutableIsAdmittedOnce(t *testing.T) {
 // designated, in order; none serves the endpoint with Listen.
 func serveVideoDesignating(t *testing.T, designated []string, video VideoServer) wire.VideoTransport {
 	t.Helper()
-	if err := identity.CanEver(listen.Program); err != nil {
-		t.Skip(err)
+	if programProofUnavailable() {
+		t.Skip("Program proof unavailable")
 	}
 	leaf, err := inference.New(inference.Config{Router: router.New(),
 		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
@@ -151,7 +151,7 @@ func serveVideoDesignating(t *testing.T, designated []string, video VideoServer)
 	if len(designated) == 0 {
 		h, err = Listen(endpoint, leaf)
 	} else {
-		h, err = ListenDesignatedLeaf(endpoint, leaf, inference.ExecutionLocal, designated...)
+		h, err = listenDesignatedAt(endpoint, leaf, inference.ExecutionLocal, designated...)
 	}
 	if err != nil {
 		leaf.Close()

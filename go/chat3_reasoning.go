@@ -48,9 +48,14 @@ func (p *Provider) modelCapabilities(host *router.Host, model string) *router.Mo
 // wireExtensions are the extension keys a wire maps for every model.
 func wireExtensions(host *router.Host) map[string]bool {
 	known := map[string]bool{}
-	// Anthropic Messages maps no extension key.
+	if host != nil && host.Wire == router.WireAnthropicMessages {
+		known[anthropicCacheExtension] = true
+	}
 	if host != nil && (host.Wire == router.WireOpenAICompatible || host.Wire == "") {
 		for key := range openAIExtensions {
+			known[key] = true
+		}
+		for key := range samplingExtensions {
 			known[key] = true
 		}
 	}

@@ -55,7 +55,7 @@ func (f embedderFunc) Embed(req wire.EmbedRequest) (wire.Embeddings, error) { re
 // declaration (router.NewNative), reaching this fixture.
 func nativeEmbedFixture(t *testing.T, name string, embed func(wire.EmbedRequest) (wire.Embeddings, error)) *router.Host {
 	t.Helper()
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	exe, err := os.Executable()
@@ -63,7 +63,7 @@ func nativeEmbedFixture(t *testing.T, name string, embed func(wire.EmbedRequest)
 		t.Fatal(err)
 	}
 	principal := principalOfThisProcess(t)
-	endpoint := listen.Endpoint("inf-embed-" + name + "-" + fixtureSuffix())
+	endpoint := nativeFixtureEndpoint(t, "inf-embed-"+name+"-"+fixtureSuffix())
 	l, err := listen.ListenFramed(endpoint, listen.Program)
 	if err != nil {
 		t.Fatal(err)

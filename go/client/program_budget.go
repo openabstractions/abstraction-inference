@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"errors"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 )
 
@@ -40,22 +39,12 @@ func (o *Operator) ProgramBudgets(ctx context.Context, credential string) (Progr
 	if err != nil {
 		return ProgramBudgetPage{}, err
 	}
-	page, err := c.ProgramBudgets(credential)
-	var failure *wire.ServiceError
-	if errors.As(err, &failure) && failure.Code == wire.ServiceErrorCodeUnknownMethod {
-		return ProgramBudgetPage{Outcome: wire.ProgramBudgetReadOutcomeUnsupported, Entries: []wire.ProgramBudgetEntry{}, Profiles: []string{}}, nil
-	}
-	return page, err
+	return c.ProgramBudgets(credential)
 }
 func (o *Operator) SetProgramBudget(ctx context.Context, request ProgramBudgetChange) (ProgramBudgetResult, error) {
 	c, err := o.client(ctx)
 	if err != nil {
 		return ProgramBudgetResult{}, err
 	}
-	result, err := c.SetProgramBudget(request)
-	var failure *wire.ServiceError
-	if errors.As(err, &failure) && failure.Code == wire.ServiceErrorCodeUnknownMethod {
-		return ProgramBudgetResult{Outcome: wire.ProgramBudgetEditOutcomeUnsupported}, nil
-	}
-	return result, err
+	return c.SetProgramBudget(request)
 }

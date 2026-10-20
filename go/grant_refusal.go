@@ -2,11 +2,12 @@ package inference
 
 import (
 	"context"
-	rightsclient "github.com/openabstractions/abstraction-rights/go/client"
 	"slices"
 	"strings"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	rightsclient "github.com/openabstractions/abstraction-rights/go/client"
+	"github.com/openabstractions/abstraction-rights/go/service/enforce"
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
@@ -57,7 +58,7 @@ func (g *grantRefusal) startOutcome() wire.StartOutcome {
 // obtained, which every word other than permitted, denied, not_granted and
 // unknown_action is.
 func (p *Provider) decideComplete(ctx context.Context, subject Subject, host *router.Host, input string, g *grantRefusal) bool {
-	word, err := p.cfg.Decide(ctx, subject, ActionComplete, ResourceHost(host.Name))
+	word, err := p.decideSelectedHost(ctx, subject, host)
 	if err != nil || ctx.Err() != nil {
 		p.report(err)
 		return false
@@ -71,13 +72,52 @@ func (p *Provider) decideComplete(ctx context.Context, subject Subject, host *ro
 		}
 		g.complete = true
 		g.add("rights:" + word)
-	case rightsclient.Evaluated(outcome):
+	case enforce.Evaluated(outcome):
 		g.complete, g.final = true, true
 		g.add("rights:" + word)
 	default:
 		return false
 	}
 	return true
+}
+
+// decideSelectedHost keeps a name-keyed decision with its exact selected
+// destination. Republishing the same binding is safe; a different binding
+// cannot lend the old destination its permission.
+func (p *Provider) decideSelectedHost(ctx context.Context, subject Subject, selected *router.Host) (string, error) {
+	return p.decideSelectedHostForStart(ctx, subject, selected, false, nil, nil)
+}
+
+func (p *Provider) decideSelectedHostForStart(ctx context.Context, subject Subject, selected *router.Host, authorizing bool, activation *chatActivation, caller *chatRightsCallerContext) (string, error) {
+	if ctx.Err() != nil || !p.stillSelectedHost(selected) {
+		return "unavailable", nil
+	}
+	ctx = enforce.WithExpectedHostBinding(ctx, selected.Name, selected.BindingID)
+	if activation != nil {
+		ctx = chatActivationOfferContext{chatRightsDecisionContext{ctx}, selected, activation}
+	} else if caller != nil {
+		ctx = chatRightsCallerContext{chatRightsDecisionContext{ctx}, caller.callerCurrent, caller.capture}
+	} else if authorizing {
+		ctx = chatRightsDecisionContext{ctx}
+	}
+	word, err := p.cfg.Decide(ctx, subject, ActionComplete, ResourceHost(selected.Name))
+	if err != nil && !authorizing && !activation.available() {
+		return "", err
+	}
+	if ctx.Err() != nil || !p.stillSelectedHost(selected) {
+		return "unavailable", nil
+	}
+	return word, err
+}
+
+func (p *Provider) stillSelectedHost(selected *router.Host) bool {
+	name, binding := selected.Name, selected.BindingID
+	for _, host := range p.cfg.Router.Hosts() {
+		if host.Name == name && host.BindingID == binding && (binding != "" || host == selected) {
+			return host.Servable()
+		}
+	}
+	return false
 }
 
 // prepareOutputs authorizes count generated outputs of profile before paid

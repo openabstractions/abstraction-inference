@@ -2,14 +2,16 @@ package gateway
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 
 	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
-	"github.com/openabstractions/abstraction-inference/go/client"
 )
 
 // Embedder is the provider the window sends embeddings requests to.
@@ -143,7 +145,7 @@ func (w *Window) openAIEmbeddings(rw http.ResponseWriter, r *http.Request, b Bou
 			data[i] = map[string]any{"object": "embedding", "index": i, "embedding": v}
 		}
 	} else {
-		vectors, err := client.Vectors(reply)
+		vectors, err := decodeVectors(reply)
 		if err != nil {
 			writeError(rw, http.StatusBadGateway, "unavailable", "the provider returned a malformed vector")
 			return
@@ -156,4 +158,26 @@ func (w *Window) openAIEmbeddings(rw http.ResponseWriter, r *http.Request, b Bou
 	//unchecked: terminal write of the response; headers and status are already committed and this package has no logger to report a write failure to (matches writeError and the other Encode calls in this package)
 	json.NewEncoder(rw).Encode(map[string]any{"object": "list", "data": data, "model": reply.Model,
 		"usage": map[string]any{"prompt_tokens": reply.Usage.Input, "total_tokens": reply.Usage.Input}})
+}
+
+// errMalformedVector is a completed reply whose vector does not decode to its
+// stated dimensions.
+var errMalformedVector = errors.New("gateway: malformed embedding vector")
+
+// decodeVectors decodes a completed embed@1 reply's base64 little-endian
+// float32 vectors.
+func decodeVectors(r wire.Embeddings) ([][]float32, error) {
+	out := make([][]float32, len(r.Vectors))
+	for i, v := range r.Vectors {
+		packed, err := base64.StdEncoding.DecodeString(v)
+		if err != nil || int64(len(packed)) != 4*r.Dimensions {
+			return nil, errMalformedVector
+		}
+		values := make([]float32, r.Dimensions)
+		for k := range values {
+			values[k] = math.Float32frombits(binary.LittleEndian.Uint32(packed[4*k:]))
+		}
+		out[i] = values
+	}
+	return out, nil
 }

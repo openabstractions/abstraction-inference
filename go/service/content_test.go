@@ -17,8 +17,8 @@ import (
 )
 
 func TestInferenceAndContentShareAuthenticatedEndpoint(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil {
-		t.Skip(err)
+	if programProofUnavailable() {
+		t.Skip("Program proof unavailable")
 	}
 	store, err := storage.NewContentStore("fixture", t.TempDir())
 	if err != nil {
@@ -54,7 +54,7 @@ func TestInferenceAndContentShareAuthenticatedEndpoint(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	transport := listen.FrameClient{Endpoint: endpoint}.WithDefaults(5*time.Second, MaxFrameBytes)
+	transport := listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)}.WithDefaults(5*time.Second, MaxFrameBytes)
 	digest := "sha256:" + strings.Repeat("0", 64)
 	opened, err := content.NewContentReaderClient(transport).Open(digest)
 	if err != nil || opened.Outcome != content.OpenOutcomeNotFound {
@@ -69,8 +69,8 @@ func TestInferenceAndContentShareAuthenticatedEndpoint(t *testing.T) {
 func TestContentStartFailureClosesInferenceEndpoint(t *testing.T) {
 	// A macOS socket endpoint cannot carry Program proof; the installed
 	// runtime serves inference-v1 over XPC there.
-	if err := identity.CanEver(listen.Program); err != nil {
-		t.Skip(err)
+	if programProofUnavailable() {
+		t.Skip("Program proof unavailable")
 	}
 	store, err := storage.NewContentStore("fixture", t.TempDir())
 	if err != nil {

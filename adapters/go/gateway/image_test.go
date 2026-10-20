@@ -17,17 +17,11 @@ import (
 )
 
 type fakeImage struct {
+	nopChat
 	request  wire.ImageRequest
 	delivery wire.Delivery
 }
 
-func (*fakeImage) Start(context.Context, inference.Subject, wire.Request) wire.Admission {
-	return wire.Admission{}
-}
-func (*fakeImage) Observe(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.DeltaPage {
-	return wire.DeltaPage{}
-}
-func (*fakeImage) Cancel(inference.Subject, string) wire.Cancellation { return wire.Cancellation{} }
 func (f *fakeImage) StartImage(_ context.Context, _ inference.Subject, request wire.ImageRequest) wire.Admission {
 	f.request = request
 	return wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: "image-op"}
@@ -38,7 +32,7 @@ func (f *fakeImage) ObserveImage(_ context.Context, _ inference.Subject, _ strin
 	}
 	return wire.DeltaPage{Outcome: wire.PageOutcomePage, Deltas: []wire.Delta{{Sequence: 1, Kind: wire.DeltaKindEnd, ImageEnd: &wire.ImageReply{Outcome: wire.ReplyOutcomeCompleted, Deliveries: []wire.Delivery{f.delivery}, Images: 1}}}, Next: 2, AtEnd: true}
 }
-func (*fakeImage) CancelImage(inference.Subject, string) wire.Cancellation {
+func (*fakeImage) CancelImage(context.Context, inference.Subject, string) wire.Cancellation {
 	return wire.Cancellation{Outcome: wire.CancelOutcomeCancelled}
 }
 

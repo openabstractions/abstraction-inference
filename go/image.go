@@ -205,14 +205,11 @@ func unsupportedImageFor(kind string, host *router.Host, req wire.ImageRequest, 
 	}
 	switch kind {
 	case "openai":
-		if host.Name != "lemonade" && req.Size != "auto" {
-			supported := map[string]bool{"256x256": true, "512x512": true, "1024x1024": true, "1536x1024": true, "1024x1536": true, "1792x1024": true, "1024x1792": true}
-			if !supported[req.Size] {
-				return "size:" + req.Size
-			}
+		if !host.AcceptsImageSize(req.Size) {
+			return "size:" + req.Size
 		}
-		// INF-SD2: Lemonade and sd-server decode request images against
-		// this size; the bound keeps their allocation from wrapping.
+		// INF-SD2: a server that sizes freely decodes request images against
+		// this size; the bound keeps its allocation from wrapping.
 		if req.Size != "auto" && mediationcontent.CheckOpenAISize(req.Size) != nil {
 			return "size:" + req.Size
 		}
@@ -404,10 +401,14 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 	if host == nil {
 		return refuse(wire.StartOutcomeNoHost, reason, nil, "")
 	}
+	kind := imageAdapterFor(host)
+	upstream, reason := p.admittedHTTP(ctx, host, kind == "engine")
+	if reason != "" {
+		return refuse(wire.StartOutcomeNoHost, reason, host, model)
+	}
 	if host.Wire == router.WireRemote && localImageDeliveryRequired(ctx) {
 		return refuse(wire.StartOutcomeUnsupportedFeature, "delivery:remote", host, model)
 	}
-	kind := imageAdapterFor(host)
 	if kind == "" || host.ImageURL() == "" {
 		return refuse(wire.StartOutcomeUnsupportedFeature, "wire:"+host.Wire, host, model)
 	}
@@ -503,10 +504,10 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 			if why = binding.Recipe.requestReason(req); why != "" {
 				return refuse(wire.StartOutcomeUnsupportedFeature, why, host, model)
 			}
-			if why = p.verifyComfyRecipe(ctx, binding); why != "" {
+			if why = p.verifyComfyRecipe(ctx, upstream, binding); why != "" {
 				return refuse(wire.StartOutcomeUnavailable, why, host, model)
 			}
-		} else if why = p.verifyComfyCheckpoint(ctx, host, model); why != "" {
+		} else if why = p.verifyComfyCheckpoint(ctx, upstream, host, model); why != "" {
 			return refuse(wire.StartOutcomeUnavailable, why, host, model)
 		}
 	}
@@ -522,10 +523,11 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 	if p.active(subject) >= p.cfg.MaxOperations {
 		return refuse(wire.StartOutcomeExhausted, "capacity", host, model)
 	}
-	var headers map[string]string
+	var start startAdmission
+	defer p.releaseStart(&start)
 	var word string
 	if credential != "" && !remote {
-		headers, word = p.cfg.Apply(ctx, subject, ImageContract, credential, router.Target(host.Base))
+		start.headers, word = p.cfg.Apply(ctx, subject, ImageContract, credential, router.Target(host.Base))
 		switch word {
 		case "applied":
 		case "unavailable", "":
@@ -536,30 +538,24 @@ func (p *Provider) startImage(ctx context.Context, subject Subject, req wire.Ima
 	}
 	id, err := operationID()
 	if err != nil {
-		clear(headers)
 		return refuse(wire.StartOutcomeUnavailable, "capacity", host, model)
 	}
-	activity, admissionOutcome, admitReason := p.admitModel(ctx, host, router.ProfileImage, model, &subject, subject, credential)
-	if admissionOutcome != wire.StartOutcomeAccepted {
-		clear(headers)
-		return refuse(admissionOutcome, admitReason, host, model)
-	}
-	defer p.releaseModelActivity(activity)
 	op := newOperation(id, subject, host, model, credential, p.cfg.RetainedDeltas, started)
+	op.http = upstream
 	op.profile, op.route, op.remote, op.selection = router.ProfileImage, via, remote, noteOf(selected)
 	if req.Mode == wire.ImageModeEdit {
 		op.inputs = namedInputs(req.ImageDigest, req.MaskDigest)
 	}
 	op.job = extensions.job
-	p.bindOperation(ctx, op)
-	runCtx, cancel := context.WithCancel(p.ctx)
-	op.cancel = cancel
-	if outcome, admitReason := p.admitOperationWithActivity(ctx, op, activity); outcome != wire.StartOutcomeAccepted {
-		cancel()
-		clear(headers)
+	runCtx := p.prepareStart(ctx, &start, op)
+	if outcome, reason := p.admitStart(ctx, &start); outcome != wire.StartOutcomeAccepted {
+		return refuse(outcome, reason, host, model)
+	}
+	if outcome, admitReason := p.admitOperationWithActivity(ctx, op, start.activity); outcome != wire.StartOutcomeAccepted {
 		return refuse(outcome, admitReason, host, model)
 	}
-	go p.runImage(runCtx, op, kind, req, inputs, fields, commits, headers, comfyBinding)
+	start.accepted = true
+	go p.runImage(runCtx, op, kind, req, inputs, fields, commits, start.headers, comfyBinding)
 	admission := wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: id, Host: host.Name, Model: model}
 	p.bounds(&admission)
 	idle, retention := p.limits(op)
@@ -571,8 +567,8 @@ func (p *Provider) ObserveImage(ctx context.Context, subject Subject, id string,
 	return p.observeProfile(ctx, subject, id, router.ProfileImage, cursor, maxDeltas, maxBytes, waitMS)
 }
 
-func (p *Provider) CancelImage(subject Subject, id string) wire.Cancellation {
-	return p.cancelProfile(subject, id, router.ProfileImage)
+func (p *Provider) CancelImage(ctx context.Context, subject Subject, id string) wire.Cancellation {
+	return p.cancelProfile(ctx, subject, id, router.ProfileImage)
 }
 
 // reservedImageFields are the OpenAI-compatible image request fields
@@ -643,9 +639,9 @@ func (p *Provider) runImage(ctx context.Context, op *operation, kind string, req
 		if kind == "engine" {
 			backend = p.runImageEngine(ctx, op.host, op.model, req, inputs, emitProgress)
 		} else if kind == "comfyui" {
-			backend = p.runAdmittedComfyImage(ctx, op.host, op.model, req, comfyBinding, bounds, emitProgress)
+			backend = p.runAdmittedComfyImage(ctx, op.http, op.host, op.model, req, comfyBinding, bounds, emitProgress)
 		} else {
-			backend = runImageBackend(ctx, p.cfg.HTTP, op.host, op.model, kind, req, inputs, fields, headers, bounds, emitProgress)
+			backend = runImageBackend(ctx, op.http, op.host, op.model, kind, req, inputs, fields, headers, bounds, emitProgress)
 		}
 		if backend.outcome == wire.ReplyOutcomeCompleted {
 			emitProgress(100, "completed")
@@ -653,7 +649,7 @@ func (p *Provider) runImage(ctx context.Context, op *operation, kind string, req
 		end = p.publishImages(ctx, op, req, backend, commits)
 	}
 	clear(headers)
-	uncertain := remoteExecutionUncertain(op, end.Outcome, end.Reason)
+	uncertain := executionUncertain(op, end.Outcome, end.Reason)
 	if reason := op.stopped(); reason != "" && !uncertain {
 		end.Outcome, end.Reason = wire.ReplyOutcomeCancelled, reason
 	} else if !uncertain && (p.ctx.Err() != nil || ctx.Err() != nil && end.Outcome == wire.ReplyOutcomeUnavailable) {

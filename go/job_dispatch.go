@@ -2,9 +2,9 @@ package inference
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
-	"time"
 
 	job "github.com/openabstractions/abstraction-job/go"
 	acceptance "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
@@ -200,50 +200,103 @@ func (e *JobExecution) planOnHost(ctx context.Context, store job.Store, held *jo
 
 // awaitHost waits until ticket holds a slot. It returns "stop" when ctx ends
 // (shutdown or a lost lease) and "cancel" when the job's caller asked to
-// cancel it, which it checks every poll interval.
+// cancel it. The cancel arrives from the store change Serve receives
+// (noteChanges); one read after the wait is registered covers a cancel
+// written before it.
 func (e *JobExecution) awaitHost(ctx context.Context, store job.Store, id string, ticket *hostTicket) string {
-	every := e.pollInterval
-	if every <= 0 {
-		every = defaultInferenceJobPollInterval
+	cancelled, forget := e.awaitCancel(id)
+	defer forget()
+	if current, err := store.Load(id); err == nil && current.Wants() == job.WantCancel {
+		return "cancel"
 	}
-	check := time.NewTicker(every)
-	defer check.Stop()
-	for {
-		select {
-		case <-ticket.ready:
-			return ""
-		case <-ctx.Done():
-			return "stop"
-		case <-check.C:
-			if current, err := store.Load(id); err == nil && current.Wants() == job.WantCancel {
-				return "cancel"
-			}
+	select {
+	case <-ticket.ready:
+		return ""
+	case <-ctx.Done():
+		return "stop"
+	case <-cancelled:
+		return "cancel"
+	}
+}
+
+// awaitCancel registers a queued job for its cancel request. The returned
+// channel closes when noteChanges sees the request; forget withdraws it.
+func (e *JobExecution) awaitCancel(id string) (<-chan struct{}, func()) {
+	e.slotsMu.Lock()
+	defer e.slotsMu.Unlock()
+	if e.queued == nil {
+		e.queued = map[string]chan struct{}{}
+	}
+	cancelled := make(chan struct{})
+	e.queued[id] = cancelled
+	return cancelled, func() {
+		e.slotsMu.Lock()
+		defer e.slotsMu.Unlock()
+		if e.queued[id] == cancelled {
+			delete(e.queued, id)
 		}
 	}
 }
 
-// dispatch claims each stranded inference job and executes it in its own
+// anyQueued reports whether a job waits for its cancel request.
+func (e *JobExecution) anyQueued() bool {
+	e.slotsMu.Lock()
+	defer e.slotsMu.Unlock()
+	return len(e.queued) != 0
+}
+
+// noteChanges delivers each cancel request in records to the queued job it
+// names.
+func (e *JobExecution) noteChanges(records []*job.Record) {
+	e.slotsMu.Lock()
+	defer e.slotsMu.Unlock()
+	for _, record := range records {
+		if cancelled, ok := e.queued[record.ID]; ok && record.Wants() == job.WantCancel {
+			close(cancelled)
+			delete(e.queued, record.ID)
+		}
+	}
+}
+
+// dispatch claims a stranded inference job and executes it in its own
 // goroutine under the claim's lease. A job this runtime already executes is
 // skipped even after its lease is let go, so no job runs twice here; the
 // store's lease keeps other runtimes off it. running counts the goroutines
-// Serve waits for at shutdown.
-func (e *JobExecution) dispatch(ctx context.Context, store job.Store, record *job.Record, running *sync.WaitGroup) {
+// Serve waits for at shutdown, and ended, when set, is signalled once the
+// execution has stopped. refused reports a claim the store failed for a
+// reason other than another holder; the job waits waitingRetryDelay.
+func (e *JobExecution) dispatch(ctx context.Context, store job.Store, record *job.Record, running *sync.WaitGroup, ended chan<- struct{}) (refused bool) {
 	if !e.startExecuting(record.ID) {
-		return
+		return false
 	}
 	held, err := store.Claim(record.ID, "inference-service-"+job.NewID(), e.leaseDuration())
 	if err != nil {
 		e.stopExecuting(record.ID)
-		return
+		if errors.Is(err, job.ErrLeaseHeld) {
+			// The holder's lease is the next sweep's deadline.
+			return false
+		}
+		if e.onError != nil {
+			e.onError(fmt.Errorf("inference job %s: claim: %w", record.ID, err))
+		}
+		e.noteWaiting(record.ID)
+		return true
 	}
 	running.Add(1)
 	go func() {
 		defer running.Done()
+		defer func() {
+			select {
+			case ended <- struct{}{}:
+			default:
+			}
+		}()
 		defer e.stopExecuting(record.ID)
 		if err := e.execute(ctx, store, held); err != nil && e.onError != nil {
 			e.onError(fmt.Errorf("inference job %s: %w", record.ID, err))
 		}
 	}()
+	return false
 }
 
 func (e *JobExecution) startExecuting(id string) bool {
@@ -257,6 +310,12 @@ func (e *JobExecution) startExecuting(id string) bool {
 	}
 	e.executing[id] = true
 	return true
+}
+
+func (e *JobExecution) isExecuting(id string) bool {
+	e.slotsMu.Lock()
+	defer e.slotsMu.Unlock()
+	return e.executing[id]
 }
 
 func (e *JobExecution) stopExecuting(id string) {

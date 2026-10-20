@@ -1,7 +1,6 @@
 package inference
 
 import (
-	"context"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	"math"
 	"strings"
@@ -46,10 +45,5 @@ func TestRelayChatPagePreservesContinuityAndBounds(t *testing.T) {
 	huge.Sequence = 1
 	if validateRelayChatPage(wire.DeltaPage{Outcome: wire.PageOutcomePage, Deltas: []wire.Delta{{Sequence: 0, Kind: wire.DeltaKindPart, Part: &wire.Part{Kind: wire.PartKindText}}, huge}, Next: 2}, 0) {
 		t.Fatal("page byte bound ignored")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if idleRelay(ctx) {
-		t.Fatal("cancelled idle relay continued")
 	}
 }

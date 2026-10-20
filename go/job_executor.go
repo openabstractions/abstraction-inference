@@ -80,6 +80,12 @@ type inferenceJobCheckpoint struct {
 	Result    *jobwire.JobResult `json:"result,omitempty"`
 }
 
+const hostUnboundWaiting = "host:unbound"
+
+func (p inferenceJobCheckpoint) unbound() bool {
+	return p.Phase != "" && p.Binding == ""
+}
+
 type durableJobState string
 
 const (
@@ -107,21 +113,26 @@ type durableJobStatus struct {
 
 // durableJobProgress is a running upstream's report: step done of total
 // while it generates, or its place in the engine's queue, 1 for next, when
-// Queued. The executor carries it into the job snapshot (INF-G6).
+// Queued. Loading indicates unmeasured model preparation. The executor
+// carries these facts into the job snapshot (INF-G6).
 type durableJobProgress struct {
 	Done, Total int64
 	Queued      bool
 	Position    int64
+	Loading     bool
 }
 
-// waiting reports queue:<n> for a known position, queued for an unknown
-// position, and an empty word for work outside the queue.
+const modelLoadingWaiting = "model:loading"
+
+// waiting reports the upstream phase during queueing or model loading.
 func (p durableJobProgress) waiting() string {
 	switch {
 	case p.Queued && p.Position > 0:
 		return "queue:" + strconv.FormatInt(p.Position, 10)
 	case p.Queued:
 		return "queued"
+	case p.Loading:
+		return modelLoadingWaiting
 	}
 	return ""
 }
@@ -175,24 +186,27 @@ type JobExecution struct {
 	onError      func(error)
 	peersMu      sync.Mutex
 	peers        map[string]submitterPeer
-	// resends paces the reconciliation of work left uncertain (INF-G7).
+	// resends paces the reconciliation of work left uncertain (INF-G7) and
+	// the next plan of work released waiting.
 	resendsMu sync.Mutex
 	resends   map[string]resendBackoff
 	clock     func() time.Time
 	// store is the job store Serve runs over, read by NamesContent.
 	storeMu sync.Mutex
 	store   job.Store
-	// slotsMu guards the per-server limits and queues (job_dispatch.go)
-	// and the jobs this runtime is executing.
+	// slotsMu guards the per-server limits and queues (job_dispatch.go),
+	// the jobs this runtime is executing and the queued jobs awaiting a
+	// cancel request.
 	slotsMu    sync.Mutex
 	localJobs  int
 	hostedJobs int
 	hosts      map[string]*hostQueue
 	executing  map[string]bool
+	queued     map[string]chan struct{}
 }
 
-// resendBackoff is when an uncertain operation may next be reconciled, and
-// the wait that led there.
+// resendBackoff is when a job may next be claimed, and the uncertain wait
+// that led there; delay is zero for a job released waiting.
 type resendBackoff struct {
 	next  time.Time
 	delay time.Duration
@@ -201,6 +215,9 @@ type resendBackoff struct {
 const (
 	firstResendDelay = time.Second
 	maxResendDelay   = time.Minute
+	// waitingRetryDelay is how long a job released waiting, or one whose
+	// claim the store refused, stays unclaimed before it is planned again.
+	waitingRetryDelay = time.Second
 	// requestIDWindow is how long a video provider holds a request_id after
 	// its operation ends (INF-G5).
 	requestIDWindow = 24 * time.Hour
@@ -222,10 +239,36 @@ func (e *JobExecution) noteUncertain(id string) {
 		e.resends = map[string]resendBackoff{}
 	}
 	delay := firstResendDelay
-	if last, ok := e.resends[id]; ok {
+	if last, ok := e.resends[id]; ok && last.delay > 0 {
 		delay = min(last.delay*2, maxResendDelay)
 	}
 	e.resends[id] = resendBackoff{next: e.now().Add(delay), delay: delay}
+}
+
+// noteWaiting holds id unclaimed for waitingRetryDelay, or until a later
+// resend backoff ends.
+func (e *JobExecution) noteWaiting(id string) {
+	e.resendsMu.Lock()
+	defer e.resendsMu.Unlock()
+	if e.resends == nil {
+		e.resends = map[string]resendBackoff{}
+	}
+	backoff := e.resends[id]
+	if next := e.now().Add(waitingRetryDelay); next.After(backoff.next) {
+		backoff.next = next
+	}
+	e.resends[id] = backoff
+}
+
+// forgetResends drops the backoff of every job no longer active.
+func (e *JobExecution) forgetResends(active map[string]bool) {
+	e.resendsMu.Lock()
+	defer e.resendsMu.Unlock()
+	for id := range e.resends {
+		if !active[id] {
+			delete(e.resends, id)
+		}
+	}
 }
 
 // noteAnswered resets id's backoff: the upstream answered.
@@ -236,11 +279,17 @@ func (e *JobExecution) noteAnswered(id string) {
 }
 
 // resendDue reports whether id may be reconciled now.
-func (e *JobExecution) resendDue(id string) bool {
+func (e *JobExecution) resendDue(id string) bool { return e.resendWait(id) <= 0 }
+
+// resendWait is how long id waits before it may be claimed again.
+func (e *JobExecution) resendWait(id string) time.Duration {
 	e.resendsMu.Lock()
 	defer e.resendsMu.Unlock()
 	backoff, waiting := e.resends[id]
-	return !waiting || !e.now().Before(backoff.next)
+	if !waiting {
+		return 0
+	}
+	return backoff.next.Sub(e.now())
 }
 
 // submitterPeer is the native peer a submission was bound from, kept in
@@ -272,7 +321,8 @@ func (e *JobExecution) SetPendingQuestions(pending JobPendingQuestions) {
 func NewJobExecution(provider *Provider, resolve JobSubjectResolver, onError func(error)) *JobExecution {
 	var client = (*http.Client)(nil)
 	if provider != nil {
-		client = provider.cfg.HTTP
+		copy := *provider.hostedHTTP
+		client = &copy
 	}
 	maxBytes := int64(0)
 	if provider != nil {
@@ -454,6 +504,16 @@ func (e *JobExecution) plan(ctx context.Context, work inferenceJobWork, pin infe
 	return e.planForSubject(ctx, work, pin, operationID, nil)
 }
 
+func (e *JobExecution) resolveJobSubject(ctx context.Context, work inferenceJobWork, operationID string) (Subject, ContentOutcome) {
+	if operationID != "" && e.resolveOperationSubject != nil {
+		return e.resolveOperationSubject(ctx, operationID, work.Scope, work.Request.Image.Credential)
+	}
+	if e.resolveSubject == nil {
+		return Subject{}, ContentUnavailable
+	}
+	return e.resolveSubject(ctx, work.Scope, work.Request.Image.Credential)
+}
+
 func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork, pin inferenceJobCheckpoint, operationID string, admitted *Subject) (inferenceJobPlan, acceptance.AcceptanceOutcome, string) {
 	if e.provider == nil || e.resolveSubject == nil || len(e.backends) == 0 {
 		return inferenceJobPlan{}, acceptance.AcceptanceOutcomeUnavailable, "provider:unavailable"
@@ -462,10 +522,8 @@ func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork
 	outcome := ContentResolved
 	if admitted != nil {
 		subject = *admitted
-	} else if operationID != "" && e.resolveOperationSubject != nil {
-		subject, outcome = e.resolveOperationSubject(ctx, operationID, work.Scope, work.Request.Image.Credential)
 	} else {
-		subject, outcome = e.resolveSubject(ctx, work.Scope, work.Request.Image.Credential)
+		subject, outcome = e.resolveJobSubject(ctx, work, operationID)
 	}
 	switch outcome {
 	case ContentResolved:
@@ -480,44 +538,56 @@ func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork
 	profile := ""
 	model := pin.Model
 	if pin.Phase == "" {
-		reason := "router:" + router.NoHost
+		guarantees := requestGuaranteeWords(request.Guarantees)
+		resend := pin.Replanned || pin.Restarted
+		if resend {
+			guarantees = slices.DeleteFunc(guarantees, func(word string) bool { return word == GuaranteeHosted })
+		}
+		reason := "host:router:" + router.NoHost
 		for _, candidate := range e.backends {
 			wanted := candidate.Profile(work.Request)
 			if wanted == "" {
 				continue
 			}
-			picked, pickedModel, why := e.provider.pick(ctx, request.Model, requestGuaranteeWords(request.Guarantees), request.Credential, wanted)
+			// Several backends can route the same profile. Use the one that
+			// serves this host under the profile the router picked.
+			matchingBackend := func(host *router.Host) durableJobBackend {
+				for _, other := range e.backends {
+					if other.Profile(work.Request) == wanted && other.Supports(host, work.Request) {
+						return other
+					}
+				}
+				return nil
+			}
+			var eligible func(*router.Host) bool
+			if resend {
+				eligible = func(host *router.Host) bool {
+					return !host.Hosted && imageAdapterFor(host) == "native" && matchingBackend(host) != nil
+				}
+			}
+			picked, pickedModel, why := e.provider.pickAmong(ctx, request.Model, guarantees, request.Credential, wanted, eligible)
 			if picked == nil {
-				reason = why
+				reason = "host:" + why
+				continue
+			}
+			if eligible != nil && !eligible(picked) {
+				reason = "host:unsupported"
 				continue
 			}
 			host, model, backend, profile = picked, pickedModel, candidate, wanted
-			// Several backends select hosts under one profile (a native image
-			// provider and Replicate both serve image): the one that supports
-			// the picked host serves the job.
-			for _, other := range e.backends {
-				if other.Profile(work.Request) == wanted && other.Supports(picked, work.Request) {
-					backend = other
-					break
-				}
+			if matched := matchingBackend(picked); matched != nil {
+				backend = matched
 			}
 			break
 		}
 		if host == nil {
-			return inferenceJobPlan{}, acceptance.AcceptanceOutcomeInvalid, "host:" + reason
+			return inferenceJobPlan{}, acceptance.AcceptanceOutcomeInvalid, reason
 		}
 	} else {
-		host = e.pinnedHost(pin.Host)
-		if host == nil || !host.Servable() || model == "" || host.Credential != request.Credential {
-			return inferenceJobPlan{}, acceptance.AcceptanceOutcomeUnavailable, "host:unavailable"
-		}
-		// A legacy marker has no evidence of the original binding. Preserve its
-		// uncertainty instead of adopting today's same-name configuration.
-		if pin.Binding == "" {
-			return inferenceJobPlan{}, acceptance.AcceptanceOutcomeUnavailable, "host:unbound"
-		}
-		if pin.Binding != inferenceHostBinding(host) || pin.Adapter != imageAdapterFor(host) {
-			return inferenceJobPlan{}, acceptance.AcceptanceOutcomeUnavailable, "host:replaced"
+		var reason string
+		host, reason = e.recordedJobHost(pin, request.Credential)
+		if host == nil {
+			return inferenceJobPlan{}, acceptance.AcceptanceOutcomeUnavailable, reason
 		}
 		backend, profile = e.backendFor(host, work.Request)
 	}
@@ -627,16 +697,19 @@ func (e *JobExecution) planForSubject(ctx context.Context, work inferenceJobWork
 	return inferenceJobPlan{subject: subject, host: host, placement: servedPlace(host), backend: backend, profile: profile, model: model, adapter: adapter, headers: headers, commits: commits, inputs: inputs}, acceptance.AcceptanceOutcomeAccepted, ""
 }
 
-func (e *JobExecution) CheckAdmission(scope, kind string, raw []byte, required []string) (acceptance.AcceptanceOutcome, string) {
-	return admissionOutcome(e.checkAdmissionForSubject(scope, kind, raw, required, nil, nil))
+// CheckAdmission plans new work for scope within ctx, the Submit call's
+// context, which ends at the submitter's deadline.
+func (e *JobExecution) CheckAdmission(ctx context.Context, scope, kind string, raw []byte, required []string) (acceptance.AcceptanceOutcome, string) {
+	return admissionOutcome(e.checkAdmissionForSubject(ctx, scope, kind, raw, required, nil, nil))
 }
 
 // CheckAdmissionForSubject checks new work with the receiving boundary's
 // account/program, before a journal or operation ID exists. peer is the
 // native peer the boundary bound subject from, which the rights decision
-// carries (WithPeer), or nil for a remote submitter.
-func (e *JobExecution) CheckAdmissionForSubject(scope, kind string, raw []byte, required []string, subject Subject, peer *identity.Peer) (acceptance.AcceptanceOutcome, string) {
-	return admissionOutcome(e.checkAdmissionForSubject(scope, kind, raw, required, &subject, peer))
+// carries (WithPeer), or nil for a remote submitter. ctx is the Submit
+// call's context.
+func (e *JobExecution) CheckAdmissionForSubject(ctx context.Context, scope, kind string, raw []byte, required []string, subject Subject, peer *identity.Peer) (acceptance.AcceptanceOutcome, string) {
+	return admissionOutcome(e.checkAdmissionForSubject(ctx, scope, kind, raw, required, &subject, peer))
 }
 
 // admissionOutcome is a plan's refusal as JOB-A16 admission answers it: a
@@ -652,7 +725,7 @@ func admissionOutcome(outcome acceptance.AcceptanceOutcome, reason string) (acce
 	return outcome, reason
 }
 
-func (e *JobExecution) checkAdmissionForSubject(scope, kind string, raw []byte, required []string, subject *Subject, peer *identity.Peer) (acceptance.AcceptanceOutcome, string) {
+func (e *JobExecution) checkAdmissionForSubject(ctx context.Context, scope, kind string, raw []byte, required []string, subject *Subject, peer *identity.Peer) (acceptance.AcceptanceOutcome, string) {
 	if kind != InferenceJobKind || !slices.Contains(required, RecoverableUpstreamGuarantee) {
 		return acceptance.AcceptanceOutcomeInvalid, "recoverable-upstream guarantee required"
 	}
@@ -660,8 +733,7 @@ func (e *JobExecution) checkAdmissionForSubject(scope, kind string, raw []byte, 
 	if err != nil {
 		return acceptance.AcceptanceOutcomeInvalid, "invalid request"
 	}
-	ctx, cancel := context.WithTimeout(WithPeer(context.Background(), peer), 10*time.Second)
-	defer cancel()
+	ctx = WithPeer(ctx, peer)
 	// The decision point adds each first-use question it raises or finds to
 	// this admission's own collector. It holds nothing: the submitter's
 	// client waits for the person.
@@ -693,7 +765,8 @@ func questionsOnly(ctx context.Context) bool {
 // first-use questions, and answers only the ids of those still pending about
 // subject's own program, in order. Every outcome and reason is dropped. It
 // stops before the budget and credential checks, applying no credential.
-func (e *JobExecution) AdmissionQuestionsForSubject(scope, kind string, raw []byte, required []string, subject Subject, peer *identity.Peer) []string {
+// ctx is the Submit call's context.
+func (e *JobExecution) AdmissionQuestionsForSubject(ctx context.Context, scope, kind string, raw []byte, required []string, subject Subject, peer *identity.Peer) []string {
 	if e.pendingQuestions == nil || kind != InferenceJobKind || !slices.Contains(required, RecoverableUpstreamGuarantee) {
 		return nil
 	}
@@ -701,8 +774,7 @@ func (e *JobExecution) AdmissionQuestionsForSubject(scope, kind string, raw []by
 	if err != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(WithPeer(context.Background(), peer), 10*time.Second)
-	defer cancel()
+	ctx = WithPeer(ctx, peer)
 	asked := &Asked{}
 	ctx = context.WithValue(WithAsked(ctx, asked), questionsOnlyKey{}, true)
 	//unchecked: questions-only mode answers the questions asked, never the plan's outcome.
@@ -751,47 +823,103 @@ func (e *JobExecution) namePendingQuestions(ctx context.Context, subject Subject
 	return reason
 }
 
+// Serve executes the store's inference jobs until ctx ends. It sweeps when
+// job.Watch reports a change and when the next job becomes due on its own:
+// a backoff ending or another holder's lease running out.
 func (e *JobExecution) Serve(ctx context.Context, store job.Store) error {
 	e.storeMu.Lock()
 	e.store = store
 	e.storeMu.Unlock()
 	watch := job.Watch(store, InferenceJobKind)
 	defer watch.Close()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	// A change reaches the queued jobs it cancels at once, whatever the
+	// sweep is doing, and then asks for a sweep. An execution ending here
+	// asks for one too: its last writes may net to no change a watcher sees,
+	// and the job it let go may be due again.
+	changed := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case records := <-watch.Changes():
+				e.noteChanges(records)
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+	// A cancel request changes only a record's intent, which job.Watch
+	// does not report (JOB-N1). The store's own write events carry it to
+	// the jobs queued behind a busy server.
+	writes := job.WatchChanges(store)
+	defer writes.Close()
+	go func() {
+		for range writes.Changes() {
+			if !e.anyQueued() {
+				continue
+			}
+			if records, err := store.List(); err == nil {
+				e.noteChanges(records)
+			}
+		}
+	}()
+	due := time.NewTimer(time.Hour)
+	due.Stop()
+	defer due.Stop()
 	// Shutdown cancels ctx; each executing job then lets its lease go with
 	// service:stopped, and Serve returns once all of them have.
 	var running sync.WaitGroup
 	defer running.Wait()
 	for ctx.Err() == nil {
-		e.sweep(ctx, store, &running)
+		if wait, ok := e.sweep(ctx, store, &running, changed); ok {
+			due.Reset(max(wait, 0))
+		} else {
+			due.Stop()
+		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-watch.Changes():
-		case <-ticker.C:
+		case <-changed:
+		case <-due.C:
 		}
 	}
 	return nil
 }
 
-func (e *JobExecution) sweep(ctx context.Context, store job.Store, running *sync.WaitGroup) {
-	e.peersMu.Lock()
-	keeping := len(e.peers) > 0
-	e.peersMu.Unlock()
-	if e.provider.cfg.Ceilings != nil || keeping {
-		if all, listErr := store.List(); listErr == nil {
-			active := map[string]bool{}
-			for _, record := range all {
-				if record.Kind == InferenceJobKind && !record.State.Terminal() {
-					active[record.ID] = true
-				}
+// sweep dispatches every claimable inference job that is due; each
+// execution signals ended when it stops. It answers how long until the next
+// job becomes due without a store change: a backoff ending, or a lease held
+// elsewhere running out. ok is false when none is.
+func (e *JobExecution) sweep(ctx context.Context, store job.Store, running *sync.WaitGroup, ended chan<- struct{}) (wait time.Duration, ok bool) {
+	soonest := func(d time.Duration) {
+		if !ok || d < wait {
+			wait, ok = d, true
+		}
+	}
+	if all, listErr := store.List(); listErr != nil {
+		if e.onError != nil {
+			e.onError(fmt.Errorf("inference job sweep: %w", listErr))
+		}
+	} else {
+		active := map[string]bool{}
+		now := time.Now()
+		for _, record := range all {
+			if record.Kind != InferenceJobKind || record.State.Terminal() {
+				continue
 			}
-			e.forgetSubmitters(active)
-			if e.provider.cfg.Ceilings != nil {
-				if err := e.provider.cfg.Ceilings.PruneDurable(active); err != nil && e.onError != nil {
-					e.onError(fmt.Errorf("inference job accounting prune: %w", err))
-				}
+			active[record.ID] = true
+			if record.Lease.Held(now) && !e.isExecuting(record.ID) {
+				soonest(record.Lease.ExpiresAt.Sub(now))
+			}
+		}
+		e.forgetSubmitters(active)
+		e.forgetResends(active)
+		if e.provider.cfg.Ceilings != nil {
+			if err := e.provider.cfg.Ceilings.PruneDurable(active); err != nil && e.onError != nil {
+				e.onError(fmt.Errorf("inference job accounting prune: %w", err))
 			}
 		}
 	}
@@ -806,11 +934,15 @@ func (e *JobExecution) sweep(ctx context.Context, store job.Store, running *sync
 		// Uncertain work, a cancelled one included, waits out its backoff
 		// unclaimed, holding no server slot: a cancel needs the operation the
 		// next answer names.
-		if !e.resendDue(record.ID) {
+		if left := e.resendWait(record.ID); left > 0 {
+			soonest(left)
 			continue
 		}
-		e.dispatch(ctx, store, record, running)
+		if e.dispatch(ctx, store, record, running, ended) {
+			soonest(waitingRetryDelay)
+		}
 	}
+	return wait, ok
 }
 
 func decodeInferenceWork(record *job.Record) (inferenceJobWork, error) {
@@ -848,13 +980,17 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 		lease.stop()
 		return e.finish(store, held, job.StateFailed, inferenceJobCheckpoint{Failure: "checkpoint"})
 	}
+	if checkpoint.unbound() {
+		// A legacy marker supplies no host identity, even after an outage or
+		// a cancellation request. Preserve its saved work and uncertainty.
+		return e.releaseWaiting(store, held, nil, hostUnboundWaiting)
+	}
 	cancelUnsent := func() error {
 		lease.stop()
 		if err := e.finish(store, held, job.StateCancelled, checkpoint); err != nil {
 			return err
 		}
-		e.recordJobAttempt(ctx, held, work, inferenceJobPlan{}, "cancelled", "", 0)
-		return nil
+		return e.recordJobAttempt(ctx, held, work, inferenceJobPlan{}, "cancelled", "", 0)
 	}
 	if held.Wants() == job.WantCancel && checkpoint.Phase == "" {
 		return cancelUnsent()
@@ -869,8 +1005,12 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 		if err := e.finish(store, held, job.StateCancelled, checkpoint); err != nil {
 			return err
 		}
-		e.recordJobAttempt(ctx, held, work, inferenceJobPlan{}, "cancelled", checkpoint.Failure, 0)
-		return nil
+		return e.recordJobAttempt(ctx, held, work, inferenceJobPlan{}, "cancelled", checkpoint.Failure, 0)
+	}
+	nativeImageCancel := work.Request.Profile == jobwire.ProfileImageBatch && checkpoint.Adapter == "native" &&
+		checkpoint.Handle != "" && (held.Wants() == job.WantCancel || checkpoint.Waiting == nativeImageCancelWaiting)
+	if nativeImageCancel && checkpoint.Waiting == nativeImageCancelWaiting {
+		return e.readNativeImageCancel(ctx, store, held, work, checkpoint, lease)
 	}
 	plan, outcome, reason, leaveHost, cancelled := e.planOnHost(ctx, store, held, work, checkpoint)
 	defer leaveHost()
@@ -887,6 +1027,11 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 		return cancelUnsent()
 	}
 	if outcome != acceptance.AcceptanceOutcomeAccepted {
+		if nativeImageCancel {
+			// Cancellation uses the accepted handle only. Wait for its
+			// exact route without replanning the operation.
+			return e.releaseWaitingRecorded(ctx, store, held, checkpoint, reason, work, plan)
+		}
 		if outcome == acceptance.AcceptanceOutcomeUnavailable && (reason == "host:replaced" || reason == "host:unavailable") {
 			return e.recordedHostChanged(ctx, store, held, work, plan, checkpoint, reason, lease)
 		}
@@ -896,12 +1041,19 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 			if err := e.finish(store, held, job.StateFailed, checkpoint); err != nil {
 				return err
 			}
-			e.recordJobAttempt(ctx, held, work, plan, "failed", reason, 0)
-			return nil
+			return e.recordJobAttempt(ctx, held, work, plan, "failed", reason, 0)
 		}
 		return e.releaseWaitingRecorded(ctx, store, held, checkpoint, reason, work, plan)
 	}
 	defer clear(plan.headers)
+	if nativeImageCancel {
+		// The operation already exists. The exact planned native route can
+		// cancel or read it without activating another engine occurrence.
+		if backend, ok := plan.backend.(nativeImageJobBackend); ok {
+			return e.finishNativeImageCancel(ctx, store, held, work, plan, checkpoint, lease, backend)
+		}
+		return e.releaseWaitingRecorded(ctx, store, held, checkpoint, "host:unsupported", work, plan)
+	}
 	// The recorded server is back: an earlier outage is over, and the next
 	// one counts its wait from its own start (INF-G10).
 	checkpoint.HostLostMs = 0
@@ -919,8 +1071,7 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 			if err := e.finish(store, held, job.StateFailed, checkpoint); err != nil {
 				return err
 			}
-			e.recordJobAttempt(ctx, held, work, plan, "failed", checkpoint.Failure, 0)
-			return nil
+			return e.recordJobAttempt(ctx, held, work, plan, "failed", checkpoint.Failure, 0)
 		}
 		if reason == "not_permitted" {
 			checkpoint.Failure = "admission:" + reason
@@ -928,8 +1079,7 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 			if err := e.finish(store, held, job.StateFailed, checkpoint); err != nil {
 				return err
 			}
-			e.recordJobAttempt(ctx, held, work, plan, "failed", checkpoint.Failure, 0)
-			return nil
+			return e.recordJobAttempt(ctx, held, work, plan, "failed", checkpoint.Failure, 0)
 		}
 		if reason == "" {
 			reason = "admission:unavailable"
@@ -937,6 +1087,7 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 		return e.releaseWaitingRecorded(ctx, store, held, checkpoint, reason, work, plan)
 	}
 	freshSubmission := checkpoint.Phase == ""
+	beforeSend := checkpoint
 	host := plan.host
 	if e.provider.cfg.Ceilings != nil && host.Credential != "" {
 		if err := e.provider.cfg.Ceilings.addDurableForSubject("attempt", held.ID, host.Credential, &plan.subject, 1, 0); err != nil {
@@ -961,6 +1112,33 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 	if checkpoint.Handle == "" {
 		submission := durableJobSubmission{host: host, operation: held.ID, model: checkpoint.Model, request: work.Request,
 			headers: plan.headers, program: plan.subject.Program, inputs: plan.inputs}
+		// A permitted resend may reach a different server. Its recovery can
+		// send the same Start again; that checkpoint holds the active binding.
+		// Recheck at either send boundary whenever a differing prior binding
+		// is known or the prior binding is unavailable.
+		if (beforeSend.Replanned || beforeSend.Restarted) && (!freshSubmission || beforeSend.Binding != checkpoint.Binding) {
+			atDestination := func() bool {
+				current := e.pinnedHost(host.Name)
+				return current != nil && inferenceHostBinding(current) == checkpoint.Binding
+			}
+			if !atDestination() {
+				return e.releaseWaitingRecorded(ctx, store, held, beforeSend, "host:unavailable", work, plan)
+			}
+			refusal, decisionErr := e.provider.standing(WithPeer(ctx, e.submitter(held.ID)), plan.subject, host, "")
+			if decisionErr != nil {
+				return e.releaseWaitingRecorded(ctx, store, held, beforeSend, stoppedOr(serving, "rights:unavailable"), work, plan)
+			}
+			if !atDestination() {
+				return e.releaseWaitingRecorded(ctx, store, held, beforeSend, "host:unavailable", work, plan)
+			}
+			if refusal != "" {
+				if !freshSubmission {
+					return e.releaseWaitingRecorded(ctx, store, held, beforeSend, refusal, work, plan)
+				}
+				beforeSend.Failure = refusal
+				return e.finishRecorded(store, held, job.StateFailed, beforeSend, work, plan, 0, lease)
+			}
+		}
 		if freshSubmission {
 			status, err = plan.backend.Submit(ctx, submission)
 		} else {
@@ -993,7 +1171,17 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 			return loadErr
 		}
 		if current.Wants() == job.WantCancel {
-			if cancelErr := plan.backend.Cancel(ctx, host, checkpoint.Handle, plan.headers); cancelErr != nil {
+			if status.State == durableJobFailed && status.Reason == engineStopUnconfirmed {
+				checkpoint.Failure = status.Reason
+				return e.finishRecorded(store, held, job.StateFailed, checkpoint, work, plan, 0, lease)
+			}
+			if backend, ok := plan.backend.(nativeImageJobBackend); ok {
+				return e.finishNativeImageCancel(ctx, store, held, work, plan, checkpoint, lease, backend)
+			}
+			if cancelErr := plan.backend.Cancel(ctx, host, checkpoint.Handle, plan.headers); errors.Is(cancelErr, errNativeImageStopUnconfirmed) {
+				checkpoint.Failure = engineStopUnconfirmed
+				return e.finishRecorded(store, held, job.StateFailed, checkpoint, work, plan, 0, lease)
+			} else if cancelErr != nil {
 				return e.releaseWaitingRecorded(ctx, store, held, checkpoint, "cancel:unavailable", work, plan)
 			}
 			return e.finishRecorded(store, held, job.StateCancelled, checkpoint, work, plan, 0, lease)
@@ -1003,16 +1191,19 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 			// headers are sent (INF-A6). A refusal cancels the upstream work
 			// and fails the job with the refusal; a decision that cannot be
 			// obtained sends nothing, and the job waits to be planned again.
-			refusal, standingErr := e.provider.standing(WithPeer(ctx, e.submitter(held.ID)), plan.subject, host.Name, host.Credential)
+			refusal, standingErr := e.provider.standing(WithPeer(ctx, e.submitter(held.ID)), plan.subject, host, host.Credential)
 			if standingErr != nil {
 				return e.releaseWaitingRecorded(ctx, store, held, checkpoint, stoppedOr(serving, "rights:unavailable"), work, plan)
 			}
 			if refusal != "" {
-				if strings.HasPrefix(refusal, "credential:") && len(plan.headers) > 0 && e.provider.cfg.CancelledWith != nil {
-					e.provider.cfg.CancelledWith(ctx, plan.subject, ImageContract, host.Credential, router.Target(host.Base))
-				}
-				if cancelErr := plan.backend.Cancel(ctx, host, checkpoint.Handle, plan.headers); cancelErr != nil && e.onError != nil {
-					e.onError(fmt.Errorf("inference job %s: cancelling revoked work: %w", held.ID, cancelErr))
+				credentialRefused := strings.HasPrefix(refusal, "credential:") && len(plan.headers) > 0
+				if !credentialRefused || (e.provider.hostedSingleSend && e.provider.cfg.CancelledWith != nil) {
+					if credentialRefused {
+						e.provider.cfg.CancelledWith(ctx, plan.subject, ImageContract, host.Credential, router.Target(host.Base))
+					}
+					if cancelErr := plan.backend.Cancel(ctx, host, checkpoint.Handle, plan.headers); cancelErr != nil && e.onError != nil {
+						e.onError(fmt.Errorf("inference job %s: cancelling revoked work: %w", held.ID, cancelErr))
+					}
 				}
 				checkpoint.Failure = refusal
 				return e.finishRecorded(store, held, job.StateFailed, checkpoint, work, plan, 0, lease)
@@ -1026,12 +1217,12 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 		case durableJobSucceeded:
 			return e.publish(ctx, store, held, work, plan, checkpoint, status.Outputs, lease)
 		case durableJobFailed:
-			if status.Reason == providerLost && !checkpoint.Restarted && work.Request.Image.Credential == "" {
+			if status.Reason == providerLost && !checkpoint.Restarted && mayResend(checkpoint, work.Request.Image.Credential) {
 				// The provider or its engine restarted and forgot the
 				// operation: the work is sent again from the start, once,
 				// with the same request_id (INF-G7).
 				// The lost run's progress goes with it.
-				restarted := inferenceJobCheckpoint{Replanned: checkpoint.Replanned, Restarted: true}
+				restarted := inferenceJobCheckpoint{Binding: checkpoint.Binding, Replanned: checkpoint.Replanned, Restarted: true}
 				held, err = store.Update(held.ID, held.Lease.Epoch, func(record *job.Record) error {
 					record.Progress.Done, record.Progress.Total, record.Progress.UpdatedAt = 0, 0, job.At(time.Now())
 					return nil
@@ -1070,13 +1261,89 @@ func (e *JobExecution) execute(serving context.Context, store job.Store, held *j
 	}
 }
 
+// A waiting native image cancellation keeps the existing cancel waiting word
+// in its checkpoint before contacting the accepted handle. Overlapping lease
+// owners and later sweeps can only read that handle's retained end.
+const nativeImageCancelWaiting = "cancel:unavailable"
+
+// readNativeImageCancel reads an accepted operation through its recorded
+// route. The runtime's standing callback makes a quiet current decision.
+// Leaf configurations without that callback have no such decision here.
+func (e *JobExecution) readNativeImageCancel(ctx context.Context, store job.Store, held *job.Record, work inferenceJobWork, checkpoint inferenceJobCheckpoint, lease *inferenceLease) error {
+	pending := func() error { return e.releaseWaiting(store, held, &checkpoint, nativeImageCancelWaiting) }
+	if e.provider == nil || e.provider.cfg.Standing == nil {
+		return pending()
+	}
+	ctx = WithPeer(ctx, e.submitter(held.ID))
+	subject, resolved := e.resolveJobSubject(ctx, work, held.ID)
+	if resolved != ContentResolved || subject.Account == "" {
+		return pending()
+	}
+	host, _ := e.recordedJobHost(checkpoint, work.Request.Image.Credential)
+	if host == nil {
+		return pending()
+	}
+	if refusal, err := e.provider.standing(ctx, subject, host, host.Credential); err != nil || refusal != "" {
+		return pending()
+	}
+	host, _ = e.recordedJobHost(checkpoint, work.Request.Image.Credential)
+	if host == nil || ctx.Err() != nil {
+		return pending()
+	}
+	selected, profile := e.backendFor(host, work.Request)
+	backend, ok := selected.(nativeImageJobBackend)
+	if !ok {
+		return pending()
+	}
+	leaveHost := e.occupyHost(host.Name).leave
+	defer leaveHost()
+	stop := context.AfterFunc(ctx, leaveHost)
+	defer stop()
+	plan := inferenceJobPlan{subject: subject, host: host, model: checkpoint.Model, placement: servedPlace(host), profile: profile}
+	return e.finishNativeImageCancel(ctx, store, held, work, plan, checkpoint, lease, backend)
+}
+
+func (e *JobExecution) finishNativeImageCancel(ctx context.Context, store job.Store, held *job.Record, work inferenceJobWork, plan inferenceJobPlan, checkpoint inferenceJobCheckpoint, lease *inferenceLease, backend nativeImageJobBackend) error {
+	reread := checkpoint.Waiting == nativeImageCancelWaiting
+	if !reread {
+		checkpoint.Waiting = nativeImageCancelWaiting
+		var err error
+		held, err = store.Update(held.ID, held.Lease.Epoch, func(record *job.Record) error {
+			return record.SetCheckpoint(checkpoint)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	wait, done := context.WithTimeout(ctx, UpstreamCleanupBudget)
+	var err error
+	if reread {
+		err = backend.retainedCancelEnd(wait, plan.host, checkpoint.Handle)
+	} else {
+		err = backend.Cancel(wait, plan.host, checkpoint.Handle, plan.headers)
+	}
+	done()
+	switch {
+	case errors.Is(err, errNativeImageStopUnconfirmed):
+		checkpoint.Failure = engineStopUnconfirmed
+		return e.finishRecorded(store, held, job.StateFailed, checkpoint, work, plan, 0, lease)
+	case err != nil:
+		return e.releaseWaitingRecorded(ctx, store, held, checkpoint, nativeImageCancelWaiting, work, plan)
+	default:
+		checkpoint.Waiting = ""
+		return e.finishRecorded(store, held, job.StateCancelled, checkpoint, work, plan, 0, lease)
+	}
+}
+
 // pollWait is how long the executor waits before it reads a running upstream
 // again: generatingInferenceJobPollInterval while the upstream reports steps
 // of work under way, so each step reaches the job's progress, and the poll
 // interval while it is queued or reports nothing, so a remote API is not
 // asked more often than before. video@1's Observe has no wait for a change,
 // so a shorter poll stands in for one (live walkthrough 2026-10-02, D10: a
-// 5 s poll skipped steps of about 5.8 s).
+// 5 s poll skipped steps of about 5.8 s). video@1 stays as it is (ruling
+// 49.8); video@2 (ruling 47.23) carries wait_ms, and the native video
+// backend follows it there (backlog/GATEWAY-VIDEO.md).
 func (e *JobExecution) pollWait(p durableJobProgress) time.Duration {
 	every := e.pollInterval
 	if every <= 0 {
@@ -1108,6 +1375,17 @@ func (e *JobExecution) pinnedHost(name string) *router.Host {
 		}
 	}
 	return nil
+}
+
+func (e *JobExecution) recordedJobHost(checkpoint inferenceJobCheckpoint, credential string) (*router.Host, string) {
+	host := e.pinnedHost(checkpoint.Host)
+	if host == nil || !host.Servable() || checkpoint.Model == "" || host.Credential != credential {
+		return nil, "host:unavailable"
+	}
+	if checkpoint.Binding != inferenceHostBinding(host) || checkpoint.Adapter != imageAdapterFor(host) {
+		return nil, "host:replaced"
+	}
+	return host, ""
 }
 
 func (e *JobExecution) publish(ctx context.Context, store job.Store, held *job.Record, work inferenceJobWork, plan inferenceJobPlan, checkpoint inferenceJobCheckpoint, outputs []durableJobOutput, lease *inferenceLease) error {
@@ -1159,10 +1437,16 @@ func (e *JobExecution) publish(ctx context.Context, store job.Store, held *job.R
 	return e.finishRecorded(store, held, job.StateComplete, checkpoint, work, plan, int64(len(outputs)), lease)
 }
 
-func (e *JobExecution) releaseWaiting(store job.Store, held *job.Record, checkpoint inferenceJobCheckpoint, waiting string) error {
-	checkpoint.Waiting = waiting
+// releaseWaiting leaves the checkpoint intact when the caller supplies nil.
+func (e *JobExecution) releaseWaiting(store job.Store, held *job.Record, checkpoint *inferenceJobCheckpoint, waiting string) error {
+	e.noteWaiting(held.ID)
 	updated, err := store.Update(held.ID, held.Lease.Epoch, func(record *job.Record) error {
-		record.State, record.Error = job.StateRunning, waiting
+		record.Error = waiting
+		if checkpoint == nil {
+			return nil
+		}
+		record.State = job.StateRunning
+		checkpoint.Waiting = waiting
 		return record.SetCheckpoint(checkpoint)
 	})
 	if err != nil {
@@ -1172,26 +1456,28 @@ func (e *JobExecution) releaseWaiting(store job.Store, held *job.Record, checkpo
 }
 
 func (e *JobExecution) releaseWaitingRecorded(ctx context.Context, store job.Store, held *job.Record, checkpoint inferenceJobCheckpoint, waiting string, work inferenceJobWork, plan inferenceJobPlan) error {
-	if err := e.releaseWaiting(store, held, checkpoint, waiting); err != nil {
+	if err := e.releaseWaiting(store, held, &checkpoint, waiting); err != nil {
 		return err
 	}
-	e.recordJobAttempt(ctx, held, work, plan, "waiting", waiting, 0)
-	return nil
+	return e.recordJobAttempt(ctx, held, work, plan, "waiting", waiting, 0)
 }
 
 // recordedHostWait bounds how long a job waits for its recorded server to
 // come back once it is gone (INF-G10). A variable so tests can shorten it.
 var recordedHostWait = 30 * time.Minute
 
+// mayResend uses the saved adapter instead of today's server to decide whether
+// the original work was native and credential-free (INF-G7 and INF-G10).
+func mayResend(checkpoint inferenceJobCheckpoint, credential string) bool {
+	return credential == "" && checkpoint.Adapter == "native"
+}
+
 // recordedHostChanged handles a job sent to a server that is no longer the
 // one it recorded (INF-G10). A server whose declaration was replaced, or one
-// gone for recordedHostWait, cannot know the job's operation: a job that
-// spends no credential is planned afresh once, with its same request_id, on
-// whatever server the router picks now, and fails there with the plan's own
-// reason when none serves it; a second change, or a job spending a
-// credential, whose resend could be charged twice, fails as host:replaced or
-// host:gone. A server gone for less than the wait leaves the job waiting as
-// host:unavailable. No job waits on a changed server without end.
+// gone for recordedHostWait, cannot know the job's operation. A credential-free
+// native job is planned afresh once for another local native server, with its
+// same request_id. Other jobs and jobs that already used this replan fail as
+// host:replaced or host:gone. A shorter outage keeps waiting as host:unavailable.
 func (e *JobExecution) recordedHostChanged(ctx context.Context, store job.Store, held *job.Record, work inferenceJobWork, plan inferenceJobPlan, checkpoint inferenceJobCheckpoint, reason string, lease *inferenceLease) error {
 	if reason == "host:unavailable" {
 		now := e.now()
@@ -1203,16 +1489,15 @@ func (e *JobExecution) recordedHostChanged(ctx context.Context, store job.Store,
 		}
 		reason = "host:gone"
 	}
-	if checkpoint.Replanned || work.Request.Image.Credential != "" {
+	if checkpoint.Replanned || !mayResend(checkpoint, work.Request.Image.Credential) {
 		checkpoint.Waiting, checkpoint.Failure = "", reason
 		lease.stop()
 		if err := e.finish(store, held, job.StateFailed, checkpoint); err != nil {
 			return err
 		}
-		e.recordJobAttempt(ctx, held, work, plan, "failed", reason, 0)
-		return nil
+		return e.recordJobAttempt(ctx, held, work, plan, "failed", reason, 0)
 	}
-	return e.releaseWaitingRecorded(ctx, store, held, inferenceJobCheckpoint{Replanned: true, Restarted: checkpoint.Restarted}, reason+":replanned", work, plan)
+	return e.releaseWaitingRecorded(ctx, store, held, inferenceJobCheckpoint{Binding: checkpoint.Binding, Replanned: true, Restarted: checkpoint.Restarted}, reason+":replanned", work, plan)
 }
 
 func (e *JobExecution) finish(store job.Store, held *job.Record, state job.State, checkpoint inferenceJobCheckpoint) error {
@@ -1233,26 +1518,39 @@ func (e *JobExecution) finish(store job.Store, held *job.Record, state job.State
 
 func (e *JobExecution) finishRecorded(store job.Store, held *job.Record, state job.State, checkpoint inferenceJobCheckpoint, work inferenceJobWork, plan inferenceJobPlan, images int64, lease *inferenceLease) error {
 	lease.stop()
+	unconfirmed := state == job.StateFailed && checkpoint.Failure == engineStopUnconfirmed
+	if unconfirmed {
+		checkpoint.Waiting = ""
+	}
 	if err := e.finish(store, held, state, checkpoint); err != nil {
 		return err
 	}
 	outcome := "failed"
+	if unconfirmed {
+		outcome = wire.ReplyOutcomeUnavailable.String()
+	}
 	if state == job.StateComplete {
 		outcome = "completed"
 	} else if state == job.StateCancelled {
 		outcome = "cancelled"
 	}
-	e.recordJobAttempt(context.Background(), held, work, plan, outcome, checkpoint.Failure, images)
-	return nil
+	return e.recordJobAttempt(context.Background(), held, work, plan, outcome, checkpoint.Failure, images)
 }
 
-func (e *JobExecution) recordJobAttempt(ctx context.Context, held *job.Record, work inferenceJobWork, plan inferenceJobPlan, outcome, reason string, images int64) {
+// recordJobAttempt writes the usage record of one attempt of held. A record
+// names the job's account and program; a job whose caller cannot be resolved
+// gets no record, and the error names the operation and the outcome.
+func (e *JobExecution) recordJobAttempt(ctx context.Context, held *job.Record, work inferenceJobWork, plan inferenceJobPlan, outcome, reason string, images int64) error {
 	subject := plan.subject
 	if subject.Account == "" {
+		resolved := ContentResolved
 		if e.resolveOperationSubject != nil {
-			subject, _ = e.resolveOperationSubject(ctx, held.ID, work.Scope, work.Request.Image.Credential)
+			subject, resolved = e.resolveOperationSubject(ctx, held.ID, work.Scope, work.Request.Image.Credential)
 		} else {
-			subject, _ = e.resolveSubject(ctx, work.Scope, work.Request.Image.Credential)
+			subject, resolved = e.resolveSubject(ctx, work.Scope, work.Request.Image.Credential)
+		}
+		if resolved != ContentResolved || subject.Account == "" {
+			return fmt.Errorf("the %s attempt's usage record was not written: its caller resolved as %s", outcome, resolved)
 		}
 	}
 	host, model, credential := "", work.Request.Image.Model, work.Request.Image.Credential
@@ -1269,6 +1567,7 @@ func (e *JobExecution) recordJobAttempt(ctx context.Context, held *job.Record, w
 		record.Ceiling = e.provider.cfg.Ceilings.State(credential)
 	}
 	e.provider.record(record)
+	return nil
 }
 
 func (e *JobExecution) OperationWaiting(record *job.Record) string {
@@ -1277,6 +1576,9 @@ func (e *JobExecution) OperationWaiting(record *job.Record) string {
 	}
 	var checkpoint inferenceJobCheckpoint
 	if record.DecodeCheckpoint(&checkpoint) == nil {
+		if !record.State.Terminal() && record.Error == hostUnboundWaiting && checkpoint.unbound() {
+			return hostUnboundWaiting
+		}
 		return checkpoint.Waiting
 	}
 	return ""

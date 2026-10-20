@@ -145,7 +145,7 @@ func TestRequestNamesItsInputUntilItEnds(t *testing.T) {
 	if named := f.provider.NamedInputs(); len(named) != 1 || !named[digest] {
 		t.Fatalf("a live request names %v", named)
 	}
-	if c := f.provider.CancelTranscription(caller, a.Operation); c.Outcome != wire.CancelOutcomeCancelled {
+	if c := f.provider.CancelTranscription(context.Background(), caller, a.Operation); c.Outcome != wire.CancelOutcomeCancelled {
 		t.Fatalf("cancel %+v", c)
 	}
 	_, end := drainTranscription(t, f.provider, caller, a.Operation, 0)

@@ -7,17 +7,10 @@ Call text, embedding, speech, transcription, image or live-voice models without
 putting a provider key or vendor protocol in the application. The application
 names a model family and the behavior it needs. The runtime chooses an allowed
 local engine such as Ollama or Lemonade, or a hosted server such as
-OpenRouter, then applies the named credential inside the service.
-Video generation and image batches use durable jobs, with retained results and
-recovery after the application reconnects.
-
-**Known implementation limit (INF-P4, planned 0.9):** automatic sequential audit
-history recovery remains pending. Invalid required journal data currently
-returns a typed unavailable page; it does not recover or skip that history.
-
-**What's new here:** Applications call local and hosted models with no API key
-and no vendor protocol in the application: the service holds the credential,
-checks the person's rule and records each call.
+OpenRouter, then applies the named credential inside the service. The service
+checks the person's rule and records each call. Video generation and image
+batches use durable jobs, with retained results and recovery after the
+application reconnects.
 
 [CONTRACT.md](CONTRACT.md) states the obligations. `inference.thrift` is the
 definition. The generated Go, C++, Python, Rust and JavaScript protocol code
@@ -27,20 +20,12 @@ The request carries messages of typed parts (text, image by storage digest,
 tool call, tool result), tools, options, vendor extensions, guarantees and a
 credential name. A reply streams as bounded pages: `Start` admits the call,
 `Observe` reads [deltas](https://openabstractions.github.io/reference.html#concept-inference.operation-delta) from a cursor with a long-poll wait, and `Cancel` stops
-it. A request nobody observes is closed, because a stream nobody reads is
-spend.
-
-The example is in [Chat with a model](#chat-with-a-model).
+it. A request nobody observes is closed.
 
 ## Choose an entrypoint
 
-- An application integrating OA: a native service client, resolved through the facade.
-  Check the [language and platform coverage](https://openabstractions.org/coverage.html)
-  for the operations your application needs.
-- Any language over HTTP: the gateway.
-- OpenCode: the OA JavaScript provider.
-- An AI assistant (Claude Desktop and similar MCP clients): the curated MCP
-  gateway.
+Check the [language and platform coverage](https://openabstractions.org/coverage.html)
+for the operations your application needs.
 
 | Application | Entry point | Identity and policy |
 | --- | --- | --- |
@@ -51,11 +36,16 @@ The example is in [Chat with a model](#chat-with-a-model).
 
 ## Set up a model server
 
-Model servers come from a product's own endpoint record, an installed OA
-provider declaration, or explicit operator configuration. A default local
-address alone registers no third-party product. Use `inference server add`
-for a local engine whose product records no endpoint, or for a hosted server. `openabstractions inference server list` shows every declared
-model server, installed and operator-added alike.
+On Windows, ComfyUI and SwarmUI can report their local image servers over an
+authenticated OpenAbstractions connection. Keep the application when its
+registration asks, then leave its connector running. OpenAbstractions checks
+the listener belongs to that kept application and retires its report when the
+connection ends. Declared local servers work on Windows and will work on
+Linux and macOS after x-3 adds the required identity proof.
+
+Model servers also come from a product's own endpoint record, an installed
+OA provider declaration, or explicit hosted-server configuration.
+`openabstractions inference server list` shows every declared model server.
 
 Before an application's first call, one rule must grant it
 `abstraction.inference/complete` on the chosen model server. A person grants
@@ -65,8 +55,8 @@ records their answer as the rule from then on. The application has no path
 to grant its own access.
 
 `--program` names the built binary's absolute path. Build the application
-first; `go run` starts a fresh temporary binary on every run, which never
-matches a grant.
+first: `go run` starts a fresh temporary binary on every run, and a grant
+names one path.
 
 Grant one application access to a default local engine, with no model server
 to declare — `ollama`, `lmstudio` or `lemonade`; `openabstractions inference
@@ -79,12 +69,11 @@ openabstractions rights grant --for inference --program /absolute/path/to/app --
 The bundle also grants `abstraction.router/inventory.read`. The same
 program can list this machine's models before choosing one to chat with.
 
-For a local engine at a non-default address, declare the model server first,
-then grant the application:
+When a server reported by a registered application appears in the list, grant
+your application access by server name:
 
 ```console
-openabstractions inference server add ollama --base http://127.0.0.1:12345
-openabstractions rights grant --for inference --program /absolute/path/to/app --host ollama
+openabstractions rights grant --for inference --program /absolute/path/to/app --host comfyui
 ```
 
 For a hosted server, register the credential value through standard input
@@ -105,10 +94,10 @@ openabstractions rights grant --for inference --program /absolute/path/to/app \
   --host openrouter --credential openrouter
 ```
 
-Naming only `abstraction.inference/chat@1` and `abstraction.router/router@1`
-as in earlier examples scopes the credential to chat alone: a request to
-`/v1/embeddings` or a live session then reads `not_permitted` (CONTRACT.md
-INF-M1, W5; inference-facade review finding 8).
+A credential registered for `abstraction.inference/chat@1` and
+`abstraction.router/router@1` alone serves chat alone: a request to
+`/v1/embeddings` or a live session reads `not_permitted` (CONTRACT.md INF-M1,
+INF-W5).
 
 The provider configuration and inference request retain `openrouter`, the
 credential name. The credential manager and applier keep the value at the
@@ -118,9 +107,10 @@ commands require an authorized operator and a running runtime.
 
 ## Where each product's address is read
 
-`AddHost` accepts an explicit base URL for any engine. Five products declare
-themselves without one, each from its own record of where it listens, and
-nothing else (CONTRACT.md INF-H1):
+`AddHost` accepts an explicit base URL. A local declaration made with a URL
+alone stays listed and reads `engine program unverified` internally. Five
+products declare their endpoints using their own records (CONTRACT.md
+INF-H1):
 
 | Product | Its own record |
 | --- | --- |
@@ -132,11 +122,11 @@ nothing else (CONTRACT.md INF-H1):
 
 A product that recorded nothing declares no model server. Its documented
 default address alone supplies no registration. Explicit operator entries
-remain registered when their server is offline. A malformed record
-is no declaration, logged with its reason; no probe opens a connection,
-scans a port or listens for multicast. llama-swap records its listen address
-only in its command line, with no default configuration path, and an
-operator names it explicitly with `inference server add`.
+remain registered when their server is offline. A malformed record declares
+nothing and is logged with its reason. Reading a record opens no connection,
+scans no port and listens for no multicast. llama-swap records its listen
+address in its command line. A manually declared llama-swap URL stays listed
+and unverified.
 
 ## Chat with a model
 
@@ -164,7 +154,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	chat, err := facade.Discover().ResolveInference(ctx, facade.Requirements{})
+	chat, err := facade.Discover().ResolveInferenceChat(ctx, facade.Requirements{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -194,9 +184,8 @@ resolution succeeds, and `reply.Outcome` reads
 
 ## List the models this machine can serve
 
-A chat@1 request must name its model, and no default model exists yet, so an
-application that does not know a name asks the router for the ones this
-machine can already serve:
+A chat@1 request must name its model. An application that does not know a
+name asks the router for the ones this machine can already serve:
 
 ```go
 package main
@@ -272,11 +261,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	pick, _ := model.LocalPick(fit)
-	if pick < 0 {
+	if fit.Pick == nil {
 		log.Fatalf("no catalogue model fits this computer (%s)", fit.Outcome)
 	}
-	entry := fit.Entries[pick]
+	entry := fit.Entries[*fit.Pick]
 
 	// 2. Not served yet: ask OA's setup step. The person answers in OA.
 	if entry.Availability != model.AvailabilityServed {
@@ -294,7 +282,7 @@ func main() {
 	}
 
 	// 3. Chat with the model this computer serves.
-	chat, err := machine.ResolveInference(ctx, facade.Requirements{})
+	chat, err := machine.ResolveInferenceChat(ctx, facade.Requirements{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -317,13 +305,15 @@ func main() {
 }
 ```
 
-Add the modules with `go get github.com/openabstractions/abstraction-facade/go@v0.8.0
-github.com/openabstractions/abstraction-inference/go@v0.8.0
-github.com/openabstractions/abstraction-model/go@v0.8.0`.
+Add the modules with `go get github.com/openabstractions/abstraction-facade/go@latest
+github.com/openabstractions/abstraction-inference/go@latest
+github.com/openabstractions/abstraction-model/go@latest`. The examples on this
+page use the typed accessor names that publish with 0.9.0. In the published
+v0.8.0 modules the `chat@1` accessor is `ResolveInference`.
 
 - `FitContext` needs the router's `inventory.read` right, which the
   [inference grant](#set-up-a-model-server) includes.
-- `LocalPick` returns the first entry this computer serves or has room for.
+- `Pick` is the index of the first entry this computer serves or has room for.
 - `RequestSetup` needs a confirmed registration whose signed manifest
   declares a `chat` model need, and the Panel must be running. It answers
   `asked`, `already_set_up` or `cannot_run`. After `asked`, the person sees
@@ -340,6 +330,8 @@ The current source provides these contracts through the runtime:
 | --- | --- |
 | `chat@1` | Text and tool-call deltas, including vision input by digest |
 | `chat@2` | An explicit model or a named, caller-scoped selection policy for a chat call |
+| `chat@3` | Progress, public reasoning and answer as separate blocks, served on the local application endpoint beside `chat@2` |
+| `preload@1` | The caller's own prompt prefix evaluated before its first request |
 | `embed@1` | Bounded embedding vectors |
 | `transcription@1` | Text and timestamped segments from stored audio |
 | `speech@1` | Streamed audio and a digest-addressed final delivery |
@@ -348,16 +340,18 @@ The current source provides these contracts through the runtime:
 | `live@1` | One voice turn with ordered PCM input, transcript and audio output |
 | `selection-operator@2` | Read and edit policies with an optional logical provider pin; a separate `selection.manage_for` grant permits configuring another program in the bound account |
 
+An application submits video as [a durable job](#durable-video-and-image-batches).
+`video@1` is the native provider's side of that job.
+
 An `image@2` policy target leaves inline guarantees and credential empty; the
 stored candidates provide placement and credential names. The optional provider
 pin names a current logical declaration. Exact engine binary and model artifact
 hashes belong to the installed adapter's configuration and provenance.
 
-The Thrift definition generates API types and protocol bindings for Go, C++,
-Python, Rust and JavaScript. The Go service owns provider communication,
-credentials and output storage. The [contract page](CONTRACT.md) describes
-lifecycle and authorization; generated bindings alone do not establish tested
-SDK coverage.
+The Go service owns provider communication, credentials and output storage.
+The [contract page](CONTRACT.md) describes lifecycle and authorization, and the
+[coverage page](https://openabstractions.org/coverage.html) lists the tested
+languages.
 
 ## Go provider
 
@@ -376,18 +370,15 @@ SDK coverage.
 - `inference.Config.Admit` runs after request, rights, content, budget and
   credential preflight, before accepted execution, for a provider whose own
   program has work to do on the selected model server, such as loading an
-  object. A false answer keeps
-  the provider's own reason word instead of turning into an upstream failure
-  (CONTRACT.md INF-A5); the model host uses it in place of its own
-  dispatcher.
+  object. A false answer reports the provider's own reason word (CONTRACT.md
+  INF-A5). The model host uses it as its dispatcher.
 - `inference.Provider.ActiveForModel` reports whether a request for a model
   is still active or retained for observation. A provider that loaded that
   model as an object through `Admit` can keep it loaded for as long as the
-  request is open, instead of tracking calls itself.
+  request is open.
 - `service.Listen` serves the inference contracts on one endpoint and binds
   every caller by [Program](https://openabstractions.github.io/reference.html#concept-identity.listener-program-need) proof. Current macOS source uses XPC for that proof;
-  the Unix-socket path remains below the required policy. The published 0.2.0
-  package predates XPC support.
+  the Unix-socket path remains below the required policy.
 
 The same endpoint serves `transcription@1`. A request names an audio digest in
 the runtime content store; the provider authorizes and verifies at most 16 MiB
@@ -410,9 +401,10 @@ server's `complete` right. The user runtime serves the reader and writer over
 one service-owned store, with a 16 MiB limit per image and a 64 MiB total
 image payload limit per request. Repeated images count toward that total.
 
-A remote runtime needs the content in its own authorized store. Automatic
-content transfer and gateway image uploads remain future work; the gateway
-currently refuses image input. Native OA clients use digest references.
+A remote runtime needs the content in its own authorized store; automatic
+content transfer to it is future work. The gateway accepts inline base64
+images, stores them for the bound program and sends their digests on
+(CONTRACT.md INF-W13).
 
 ## Generated images, speech and live voice
 
@@ -434,8 +426,7 @@ A Realtime-speaking client opens `GET /v1/realtime?model=<name>` with its
 gateway key and gets one manually committed audio turn on one `live@1`
 session. The model in that URL names the model server, and the program's
 permission to spend on that server is decided before the upgrade completes,
-so a program without it reads an ordinary HTTP refusal rather than an error
-on an open socket. `session.update` carries the voice and the PCM16 format,
+and a program without it reads an ordinary HTTP refusal. `session.update` carries the voice and the PCM16 format,
 `input_audio_buffer.append` the audio, `response.create` the turn, and
 `response.output_audio.delta`, `response.output_audio_transcript.delta` and
 `response.done` the result. The supported event subset is specified in the
@@ -449,10 +440,10 @@ Applications submit a generated `job.thrift` request document as job kind
 `inference` through the existing job API. They keep the receipt to observe,
 reconcile, cancel and read the typed result after their process exits. The
 runtime uses the same caller permissions, credential manager and content
-storage as other inference calls. Replicate asynchronous predictions are the
-first backend. A graph-kind model server, such as ComfyUI, is Next work; see
-CONTRACT.md "Next: video generation" and `research/first-run/ENGINES.md` §6
-and §8.
+storage as other inference calls. Replicate asynchronous predictions and native
+providers that serve `video@1`, the model host's `sd-server` and the PyTorch
+provider, run the work. A graph-kind model server, such as ComfyUI, is not
+built; see [Next: video generation](CONTRACT.md#next-video-generation).
 
 The required `abstraction.inference/recoverable-upstream@1` guarantee records
 submission intent and provider handles durably. A known handle resumes after
@@ -463,80 +454,45 @@ own goroutine under its lease. A local model server runs one job at a time
 and a hosted service four by default (`JobExecution.SetHostConcurrency`); a
 job queued behind them shows the waiting word `host:busy` and is planned
 again once its turn comes (CONTRACT.md INF-G9). Result documents contain
-authorized content references. The job contract page retains its
-provider-independent vocabulary.
+authorized content references.
 
 ## Packing model files
 
-`modelpack` turns a safetensors or GGUF file, or a whole
-model folder, into an OpenAbstractions model archive: a zip of STORED,
-64 KiB-aligned entries that standard zip tools open, led by `oa-archive.json`
-with every file's digest, 16 MiB span digests and tensor table (CONTRACT.md
-INF-MP6, INF-MP9). BF16 and F16 tensors are cut into 512 KiB units, each
-coded where this machine loads it faster than the plain bytes (INF-MP2);
-quantised tensors, F32 and every other file are stored as they are, under
-their own names. The command works on files and reaches no service.
-
-```sh
-modelpack measure model.safetensors     # this machine's rates, as --rates takes them
-modelpack model.safetensors model.oa.zip
-modelpack info model.oa.zip             # digests, units per encoding, bytes kept
-modelpack verify model.oa.zip --digest sha256:<hex>
-modelpack restore model.oa.zip model.safetensors   # byte for byte
-modelpack ./my-model my-model.oa.zip    # a folder: one archive
-modelpack restore my-model.oa.zip ./my-model-again
-```
-
-Without `--rates`, `pack` measures for a few seconds first. Each unit takes
-`stored`, `exp-huffman-v1` (about 0.67 of BF16 kept) or, for BF16,
-`exp-fixed3-v1` (about 0.70 kept, several times faster to decode per core),
-whichever loads soonest on this machine. A file with encoded units is the
-entry `<path>.oa-units`, which `restore` turns back into the file; a file
-whose units all stay stored is its own entry, which any zip tool extracts as
-the file. An archive moved to another machine stays valid there and may be
-packed again with that machine's rates. Pickles (`.pth`, `.pt`, `.ckpt`,
-`.bin`) are refused: loading one runs code.
+`modelpack` turns safetensors and GGUF files into model archives. It ships in
+the [provider kit](https://github.com/openabstractions/abstraction-provider-kit),
+and the kit's [model packs](https://github.com/openabstractions/abstraction-provider-kit/blob/main/CONTRACT.md#model-packs)
+contract defines the format.
 
 ## Runtime configuration
 
 The user runtime (`openabstractions serve runtime`) composes the provider with
-its rights policy and credentials manager. Model servers come from
-`<state>/inference/hosts.json`:
+its rights policy and credentials manager. The registry holds servers from
+products, registered applications and `inference server add`.
 
-```json
-{
-  "local": [{"kind": "ollama", "base": "http://127.0.0.1:11434"}],
-  "hosted": [{"name": "openrouter", "base": "https://openrouter.ai/api/v1",
-              "wire": "openai-compatible", "credential": "openrouter"}],
-  "ceilings": {"openrouter": {"tokens_per_day": 200000, "micros_per_day": 5000000}}
-}
-```
-
-Without the file, or without `local`, the runtime reaches this machine's
-Lemonade, LM Studio and Ollama at their default addresses. A hosted server's
-listing is read under the runtime's own program: its credential needs an
-`apply` rule for that program and consumer `abstraction.router/router@1`; each
-application needs its own `apply` rule and an `abstraction.inference/complete`
-rule on `server:<name>`. `host add` writes the runtime program's own `apply`
-rule when it declares a model server whose credential is already registered;
-the credential's own `Store` writes it when the credential is registered
-after the model server is already declared (CONTRACT.md INF-P2). Either order
-reaches the same rule; a survey reports a missing one by naming the runtime
-program in the model server's `down` reason, `credential:<outcome> for
+A hosted server's listing is read under the runtime's own program: its
+credential needs an `apply` rule for that program and consumer
+`abstraction.router/router@1`. Each application needs its own `apply` rule and
+an `abstraction.inference/complete` rule on `server:<name>`. `inference server
+add` writes the runtime program's own `apply` rule when it declares a model
+server whose credential is already registered. The credential's own `Store`
+writes it when the credential is registered after the model server is
+declared (CONTRACT.md INF-P2). A survey reports a missing rule by naming the
+runtime program in the model server's `down` reason, `credential:<outcome> for
 <program>`.
 
-`abstraction.inference/operator@1`, served on the same endpoint, edits that
-file and reads the audit. `openabstractions inference server add|list|remove`,
-`key issue|revoke|list` and `audit`, and the Panel's inference page, call it:
+`abstraction.inference/operator@1`, served on the same endpoint, edits the
+model servers and reads the audit. `openabstractions inference server
+add|list|remove`, `key issue|revoke|list` and `audit`, and the Panel's
+inference page, call it:
 
 ```sh
 openabstractions inference server add openrouter --base https://openrouter.ai/api/v1 \
   --api openai-compatible --credential openrouter --tokens-per-day 200000
-openabstractions inference key issue --for /usr/bin/python3
+openabstractions inference key issue --for /absolute/path/to/program
 openabstractions inference audit
 ```
 
-`host add` also writes the `complete` rule on the new model server for the
+`inference server add` also writes the `complete` rule on the new model server for the
 command line and the Panel, and for a hosted server the runtime's own `apply`
 rule on its credential. It records the model server's modalities
 (`--modalities`, by default the wire's own table: every modality for
@@ -544,9 +500,9 @@ rule on its credential. It records the model server's modalities
 `transcription` for `deepgram-prerecorded`, `speech` for
 `elevenlabs-stream`, `image` for `stability-v2beta`, `fal-queue` and
 `replicate-predictions`, `chat` for `anthropic-messages`) and
-`declared_by: operator`. A budget record has room for requests, images,
-audio seconds and characters per day, and this version enforces every unit
-it configures (CONTRACT.md INF-C2).
+`declared_by: operator`. A budget counts requests, tokens, spend, images,
+audio seconds and characters per day, and the runtime enforces every unit it
+configures (CONTRACT.md INF-C2).
 
 ## Gateway
 
@@ -567,7 +523,7 @@ runtime for that run, and leaves the installed setting unchanged.
 The gateway speaks OpenAI `POST /v1/chat/completions` and `GET /v1/models`,
 and Anthropic `POST /v1/messages`, with server-sent events. `gateway.Listen`
 binds each connection's peer through the socket-owner table
-(`identity.BindLoopback`) before reading it, requires a non-empty key before
+(`identity.BindLoopbackServer`) before reading it, requires a non-empty key before
 reading a body, and admits the request through the provider as that program:
 its rules decide, and the audit records the gateway route and the socket
 rung. On macOS the gateway still refuses every connection: XPC service proof
@@ -576,8 +532,8 @@ non-empty key: its chat reaches a hosted model server under the credential
 the server names, and the program's own rules decide each use. A gateway
 key minted with `key issue` is held in the platform store as a credentials
 record of kind `openabstractions/local-key@1` and is verified for its
-program; a key alone grants nothing, and which consumer it admits for
-follows the route, not the key itself (CONTRACT.md INF-W4, INF-W5). A chat
+program. A key alone grants nothing, and the route decides which consumer it
+admits for (CONTRACT.md INF-W4, INF-W5). A chat
 call refused for want of a first-use answer is held open until the person
 answers (INF-W10).
 
@@ -600,16 +556,15 @@ The core admits the operation and passes a credential-protected HTTP client to
 that dialer. Audio formats, event kinds, terminal outcomes and adapter errors
 use typed options. The core owns cancellation and session cleanup.
 
-The gateway's current import is
-`github.com/openabstractions/abstraction-inference/adapters/go/gateway`.
-See the [adapter README](adapters/go/README.md) for migration and dependency
-status. The [contract](CONTRACT.md) defines provider-independent call behavior.
-The [provider kit's reviewed engine bindings](https://github.com/openabstractions/abstraction-provider-kit/blob/main/CONTRACT.md#reviewed-engine-bindings)
-own engine-specific options, environment, prompt/media checks and platform video
-encoding. Their legacy `INF-` IDs and inference section anchors remain valid
-through explicit forwarding. Shared provider execution now uses the provider
-kit; its [0.8 migration guide](https://github.com/openabstractions/abstraction-provider-kit/blob/main/MIGRATING-0.8.md) maps Go imports. Inference retains mandatory pure
-request safety at its neutral media boundary.
+The gateway's import is
+`github.com/openabstractions/abstraction-inference/adapters/go/gateway`; the
+[adapter README](adapters/go/README.md) covers its dependencies. The
+[contract](CONTRACT.md) defines provider-independent call behavior. The
+[provider kit's reviewed engine bindings](https://github.com/openabstractions/abstraction-provider-kit/blob/main/CONTRACT.md#reviewed-engine-bindings)
+own engine-specific options, environment, prompt and media checks and platform
+video encoding. Shared provider execution uses the provider kit; its
+[0.8 migration guide](https://github.com/openabstractions/abstraction-provider-kit/blob/main/MIGRATING-0.8.md)
+maps Go imports.
 
 <!-- BEGIN GENERATED PERMISSION DEFINITIONS -->
 
@@ -621,11 +576,18 @@ This reference records compiled receiving support; RIGHTS.json names the compila
 
 | Action | Resource profile | Owning operations | First-use targets | Compiled receiver |
 |---|---|---|---|---|
-| `abstraction.inference/audit.read` | `abstraction.rights/legacy-exact-string@1` | `abstraction.inference/operator@1#Audit` | `none` | served in compiled context |
+| `abstraction.inference/audit.read` | `abstraction.rights/legacy-exact-string@1` | `abstraction.inference/operator@1#Audit`, `abstraction.inference/operator@1#ObserveOperator` | `none` | served in compiled context |
 | `abstraction.inference/complete` | `abstraction.rights/legacy-exact-string@1` | `abstraction.inference/chat@1#Start`, `abstraction.inference/chat@2#Start`, `abstraction.inference/preload@1#Preload`, `abstraction.inference/embed@1#Embed`, `abstraction.inference/transcription@1#Start`, `abstraction.inference/speech@1#Start`, `abstraction.inference/live@1#Start`, `abstraction.inference/image@1#Start`, `abstraction.inference/image@2#Start`, `abstraction.inference/video@1#Start` | Legacy `exact` | served in compiled context |
-| `abstraction.inference/host.manage` | `abstraction.rights/legacy-exact-string@1` | `abstraction.inference/operator@1#Hosts`, `abstraction.inference/operator@1#AddHost`, `abstraction.inference/operator@1#RemoveHost`, `abstraction.inference/operator@1#Gateway`, `abstraction.inference/operator@1#SetGateway` | `none` | served in compiled context |
-| `abstraction.inference/key.issue` | `abstraction.rights/legacy-exact-string@1` | `abstraction.inference/operator@1#Keys`, `abstraction.inference/operator@1#IssueKey`, `abstraction.inference/operator@1#RevokeKey` | `none` | served in compiled context |
+| `abstraction.inference/host.manage` | `abstraction.rights/legacy-exact-string@1` | `abstraction.inference/operator@1#Hosts`, `abstraction.inference/operator@1#AddHost`, `abstraction.inference/operator@1#RemoveHost`, `abstraction.inference/operator@1#Gateway`, `abstraction.inference/operator@1#SetGateway`, `abstraction.inference/operator@1#Ollama`, `abstraction.inference/operator@1#SetOllama`, `abstraction.inference/operator@1#ObserveOperator` | `none` | served in compiled context |
+| `abstraction.inference/key.issue` | `abstraction.rights/legacy-exact-string@1` | `abstraction.inference/operator@1#Keys`, `abstraction.inference/operator@1#IssueKey`, `abstraction.inference/operator@1#RevokeKey`, `abstraction.inference/operator@1#ObserveOperator` | `none` | served in compiled context |
 | `abstraction.inference/selection.manage` | `abstraction.rights/legacy-exact-string@1` | `abstraction.inference/selection-operator@2#Read`, `abstraction.inference/selection-operator@2#Put`, `abstraction.inference/selection-operator@2#DeletePolicy` | `none` | served in compiled context |
 | `abstraction.inference/selection.manage_for` | `abstraction.rights/legacy-exact-string@1` | `abstraction.inference/selection-operator@2#Read`, `abstraction.inference/selection-operator@2#Put`, `abstraction.inference/selection-operator@2#DeletePolicy`, `abstraction.inference/selection-operator@2#ReadAccountDefault`, `abstraction.inference/selection-operator@2#PutAccountDefault`, `abstraction.inference/selection-operator@2#DeleteAccountDefault` | `none` | served in compiled context |
 
 <!-- END GENERATED PERMISSION DEFINITIONS -->
+
+## Status
+
+**Known implementation limit (INF-P4, planned 0.9):** opening the audit journal
+drops lines that are not JSON. A retained entry that fails the wire schema makes
+every `Audit` and `Requests` page that reaches it read `unavailable`; the
+runtime neither repairs nor skips it.

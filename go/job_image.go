@@ -100,9 +100,9 @@ func (b nativeImageJobBackend) start(ctx context.Context, submission durableJobS
 	return durableJobStatus{State: durableJobRunning, Handle: admission.Operation}, nil
 }
 
-// Poll reads the operation's deltas from the start: the latest progress
-// becomes the job's progress as percent of 100, and the end delta ends the
-// job. An operation the provider no longer knows, because it or its engine
+// Poll reads the operation's deltas from the start. Model loading is a wait,
+// measured generation is progress as percent of 100, and the end delta ends
+// the job. An operation the provider no longer knows, because it or its engine
 // restarted, reads as provider:lost: the executor sends the work again from
 // the start once, and a second loss fails the job (INF-G7).
 func (b nativeImageJobBackend) Poll(ctx context.Context, host *router.Host, handle string, request jobwire.Request, _ map[string]string) (durableJobStatus, error) {
@@ -116,6 +116,7 @@ func (b nativeImageJobBackend) Poll(ctx context.Context, host *router.Host, hand
 		cancelAcceptedNativeImage(transport, handle)
 		return durableJobStatus{State: durableJobFailed, Handle: handle, Reason: reason}, nil
 	}
+	var hadResults, gap bool
 	for cursor := int64(0); ; {
 		page, err := client.Observe(handle, cursor, 256, 65536, 0)
 		if err != nil {
@@ -129,6 +130,7 @@ func (b nativeImageJobBackend) Poll(ctx context.Context, host *router.Host, hand
 			if page.Next <= cursor {
 				return durableJobStatus{}, errors.New("native image observation gap")
 			}
+			gap = true
 			cursor = page.Next
 			continue
 		case wire.PageOutcomeUnknown:
@@ -149,11 +151,17 @@ func (b nativeImageJobBackend) Poll(ctx context.Context, host *router.Host, hand
 			}
 			switch delta.Kind {
 			case wire.DeltaKindImageProgress:
-				if percent := delta.ImageProgress.Percent; percent > 0 {
-					status.Progress = durableJobProgress{Done: percent, Total: 100}
+				progress := delta.ImageProgress
+				switch {
+				case progress.Message == "loading model":
+					status.Progress = durableJobProgress{Loading: true}
+				case progress.Percent > 0:
+					status.Progress = durableJobProgress{Done: progress.Percent, Total: 100}
 				}
+			case wire.DeltaKindImageResult:
+				hadResults = true
 			case wire.DeltaKindEnd:
-				return b.ended(ctx, transport, handle, request, *delta.ImageEnd)
+				return b.ended(ctx, transport, handle, request, *delta.ImageEnd, hadResults || gap)
 			}
 		}
 		if page.AtEnd {
@@ -169,13 +177,19 @@ func (b nativeImageJobBackend) Poll(ctx context.Context, host *router.Host, hand
 // ended is the job's status for the provider's terminal reply. A completed
 // reply's deliveries are copied from the provider's content reader under
 // the same bounds a synchronous call applies.
-func (b nativeImageJobBackend) ended(ctx context.Context, transport listen.FrameClient, handle string, request jobwire.Request, end wire.ImageReply) (durableJobStatus, error) {
+func (b nativeImageJobBackend) ended(ctx context.Context, transport listen.FrameClient, handle string, request jobwire.Request, end wire.ImageReply, mayHaveResults bool) (durableJobStatus, error) {
 	results := make([]wire.ImageResult, len(end.Deliveries))
 	for i, delivery := range end.Deliveries {
 		results[i] = wire.ImageResult{Index: int64(i), Delivery: delivery}
 	}
 	if !validImageAccounting(end.Reason, end.Usage, end.Cost) || validateRemoteImageTerminal(imageWireRequest(request.Image), results, end) != "" {
 		return durableJobStatus{State: durableJobFailed, Handle: handle, Reason: "native:terminal"}, nil
+	}
+	if imageStopUnconfirmed(end.Outcome, end.Reason) {
+		if mayHaveResults {
+			return durableJobStatus{State: durableJobFailed, Handle: handle, Reason: "native:terminal"}, nil
+		}
+		return durableJobStatus{State: durableJobFailed, Handle: handle, Reason: engineStopUnconfirmed}, nil
 	}
 	switch end.Outcome {
 	case wire.ReplyOutcomeCompleted:
@@ -202,7 +216,16 @@ func (nativeImageJobBackend) Cancel(ctx context.Context, host *router.Host, hand
 	if !ok {
 		return errors.New("native transport unavailable")
 	}
-	return nativeCancelled(wire.NewImageClient(transport.WithContext(ctx)).Cancel(handle))
+	return nativeImageCancel(ctx, transport, handle, 0, false)
+}
+
+func (nativeImageJobBackend) retainedCancelEnd(ctx context.Context, host *router.Host, handle string) error {
+	transport, ok := host.NativeTransport()
+	if !ok {
+		return errors.New("native transport unavailable")
+	}
+	client := wire.NewImageClient(transport.WithContext(ctx))
+	return nativeImageCancellationEnd(ctx, nil, handle, 0, false, client.Observe)
 }
 
 // nativeCancelled reads a provider's answer to Cancel: the operation was

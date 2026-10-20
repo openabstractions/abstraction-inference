@@ -82,9 +82,11 @@ func TestAPromptOverOllamasLoadedWindowIsRefusedNotCut(t *testing.T) {
 	ollama := newFakeOllama(t)
 	r := router.New(router.Ollama(ollama.server.URL))
 	r.Survey()
-	p, err := New(Config{Router: r, SurveyAge: time.Hour,
+	p, err := New(Config{Router: r, SurveyAge: time.Hour, LocalHTTP: fixtureEngineHTTP(ollama.server.Client()),
 		Decide: func(context.Context, Subject, string, string) (string, error) { return "permitted", nil },
-		Apply:  func(context.Context, Subject, string, string, string) (map[string]string, string) { return nil, "unknown" }})
+		Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
+			return nil, "unknown"
+		}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package inference
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"sync/atomic"
@@ -59,7 +60,7 @@ func chat3RelayOperationFor(t *testing.T, p *Provider, subject Subject) *operati
 	t.Helper()
 	r := chat3RequestFixture()
 	r.Identity.HistoryEpoch = p.chat3History.window().HistoryEpoch
-	e, owner, _, _, err := p.chat3History.reserve(subject, r.Identity, []byte("body"), p.cfg.Now())
+	e, owner, _, _, err := p.chat3History.reserveHistory(subject, r.Identity, []byte("body"), p.cfg.Now())
 	if err != nil || !owner {
 		t.Fatal("reserve relay identity")
 	}
@@ -168,8 +169,8 @@ func TestChat3RelayUnknownProgressIsDisplayOnlyAndOriginStallPassesThrough(t *te
 	prefill := false
 	ctx = context.WithValue(ctx, executionPrefillKey{}, func(int64, int64) bool { prefill = true; return true })
 	end := f.provider.runChat3Relay(ctx, op, wire.Request{}, func(context.Context) chat3RelayClient { return relay })
-	if armed || prefill || !op.generation.deadline.IsZero() {
-		t.Fatal("relay created a second generation timer")
+	if armed || prefill || op.generation.started {
+		t.Fatal("relay acquired local generation evidence")
 	}
 	if len(op.chat3.events) != 1 || op.chat3.events[0].Progress.Phase != "future.phase" {
 		t.Fatal("unknown display phase changed")
@@ -189,5 +190,32 @@ func TestChat3RelayKeyIsScopedAndUnambiguous(t *testing.T) {
 	id.HistoryEpoch = "other"
 	if first == chat3RelayKey(Subject{Account: "a", Program: "bc"}, id) {
 		t.Fatal("caller epoch not included")
+	}
+}
+
+// A native provider's terminal passes through with this runtime's own
+// served_by: the provider the router decided, whatever the provider's end
+// names (inference.thrift ServedBy). An oa-ipc engine package's end names
+// no server at all.
+func TestChat3NativeRelayKeepsTheRuntimesServedBy(t *testing.T) {
+	f := setup(t, router.WireOpenAICompatible, nil)
+	for i, named := range []*wire.ServedBy{nil, {Place: wire.ServedPlaceLocal, Server: "engine"}} {
+		subject := caller
+		subject.Program = filepath.Join(t.TempDir(), fmt.Sprintf("app%d.exe", i))
+		op := chat3RelayOperationFor(t, f.provider, subject)
+		op.host = &router.Host{Name: "engine-check-engine-template", Wire: router.WireNative}
+		op.placement = servedPlace(op.host)
+		terminal := wire.ChatResult{Outcome: wire.ChatResultOutcomeCompleted, ServedBy: named}
+		relay := &chat3RelayFixture{admission: wire.ChatAdmission{Outcome: wire.ChatStartOutcomeAccepted, Request: "engine-id"}, pages: []wire.ChatPage{{Outcome: wire.PageOutcomePage, Next: 1, AtEnd: true,
+			Events: []wire.ChatEvent{{Sequence: 0, Kind: wire.ChatEventKindEnd, End: &terminal}}}}}
+		result := f.provider.runChat3Relay(context.Background(), op, wire.Request{}, func(context.Context) chat3RelayClient { return relay })
+		if result.Outcome != wire.ReplyOutcomeCompleted {
+			t.Fatalf("relay result %+v", result)
+		}
+		op.emit(wire.Delta{Kind: wire.DeltaKindEnd, End: &result}, time.Now())
+		got := op.chat3.events[len(op.chat3.events)-1].End
+		if got.ServedBy == nil || got.ServedBy.Server != "engine-check-engine-template" || got.ServedBy.Place != wire.ServedPlaceLocal || got.Outcome != wire.ChatResultOutcomeCompleted {
+			t.Fatalf("the native end named %+v (provider's end named %+v)", got.ServedBy, named)
+		}
 	}
 }

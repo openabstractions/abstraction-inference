@@ -27,7 +27,10 @@ func (o *budgetUnknownOperator) SetProgramBudget(wire.ProgramBudgetChange) (wire
 	o.calls++
 	return wire.ProgramBudgetResult{}, wire.DispatchError(o.code)
 }
-func TestProgramBudgetUnknownMethodIsTypedUnsupported(t *testing.T) {
+
+// An earlier operator@1 answers unknown_method, and the client returns it as
+// it comes (rulings 2026-11-24 generated-only-3, 4).
+func TestProgramBudgetUnknownMethodComesAsItIs(t *testing.T) {
 	for _, code := range []string{"unknown_method", "unavailable"} {
 		t.Run(code, func(t *testing.T) {
 			port := &budgetUnknownOperator{code: code}
@@ -55,12 +58,11 @@ func TestProgramBudgetUnknownMethodIsTypedUnsupported(t *testing.T) {
 			if port.calls != 2 {
 				t.Fatal("method repeated", port.calls)
 			}
-			if code == "unknown_method" {
-				if readErr != nil || writeErr != nil || page.Outcome != wire.ProgramBudgetReadOutcomeUnsupported || change.Outcome != wire.ProgramBudgetEditOutcomeUnsupported || page.Revision != "" || len(page.Entries) != 0 {
-					t.Fatal(page, change, readErr, writeErr)
+			for _, err := range []error{readErr, writeErr} {
+				var failure *wire.ServiceError
+				if !errors.As(err, &failure) || string(failure.Code) != code {
+					t.Fatal("the service's error did not come as it is", page, change, readErr, writeErr)
 				}
-			} else if readErr == nil || writeErr == nil {
-				t.Fatal("ordinary failure became supported or unsupported", readErr, writeErr)
 			}
 		})
 	}

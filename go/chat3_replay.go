@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
-	"strconv"
 	"unicode/utf8"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
@@ -61,9 +59,9 @@ func chat3ReplayOmission(seal wire.ReasoningSeal, origin string) *wire.SealOmiss
 
 // chat3ApplyReplay follows the request projection's message order. Providers
 // receive only opaque seals; public reasoning text never enters this path.
-func chat3ApplyReplay(ctx context.Context, origin string, req wire.Request, body map[string]any, images map[string][]byte) {
+func chat3ApplyReplay(ctx context.Context, origin string, req wire.Request, body map[string]any, images map[string][]byte, cache anthropicCacheControls) {
 	input, ok := ctx.Value(chat3ReplayContextKey{}).(chat3ReplayInput)
-	if !ok {
+	if !ok && len(cache.Messages) == 0 {
 		return
 	}
 	var messages []map[string]any
@@ -75,6 +73,7 @@ func chat3ApplyReplay(ctx context.Context, origin string, req wire.Request, body
 			projected, _ = openAIBody("", one, images)["messages"].([]map[string]any)
 		} else {
 			projected, _ = anthropicBody("", one, images)["messages"].([]map[string]any)
+			cache.applyMessage(i, projected)
 		}
 		if i >= len(input.messages) || len(input.messages[i].Reasoning) == 0 {
 			messages = append(messages, projected...)
@@ -205,49 +204,14 @@ func chat3ReplayEncoding(v any) ([]byte, bool, error) {
 // chat3Post retains the shared post owner for ordinary requests. Opaque JSON
 // replay requires sending its original lexical bytes; HTTP credential and
 // status handling follows post's existing boundary.
-func chat3Post(ctx context.Context, client *http.Client, address string, body map[string]any, headers map[string]string) (*http.Response, *wire.Reply) {
+func chat3Post(ctx context.Context, client *http.Client, address string, body map[string]any, headers map[string]string, diagnostic *string) (*http.Response, *wire.Reply) {
 	raw, opaque, err := chat3ReplayEncoding(body)
-	if !opaque {
-		return post(ctx, client, address, body, headers)
+	if err == nil && !opaque {
+		raw, err = json.Marshal(body)
 	}
 	if err != nil {
 		r := failed(wire.ReplyOutcomeInvalid, "upstream:encoding")
 		return nil, &r
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, bytes.NewReader(raw))
-	if err != nil {
-		r := failed(wire.ReplyOutcomeUnavailable, "upstream:address")
-		return nil, &r
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	generationSent(ctx)
-	resp, err := credentialRequestClient(client, headers).Do(req)
-	if err != nil {
-		r := failed(wire.ReplyOutcomeUnavailable, "upstream:unreachable")
-		return nil, &r
-	}
-	postResponse(ctx, resp)
-	if resp.StatusCode == http.StatusOK {
-		return resp, nil
-	}
-	//unchecked: a failed bounded read retains the HTTP-status refusal
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	//unchecked: cleanup before returning the status-code outcome
-	resp.Body.Close()
-	window, input, overflow := contextOverflow(b)
-	clear(b)
-	if overflow && resp.StatusCode != http.StatusTooManyRequests {
-		r := overflowed(window, input)
-		return nil, &r
-	}
-	outcome := wire.ReplyOutcomeRefused
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		outcome = wire.ReplyOutcomeUnavailable
-	}
-	r := failed(outcome, "upstream:"+strconv.Itoa(resp.StatusCode))
-	return nil, &r
+	return postEncoded(ctx, client, address, raw, headers, diagnostic)
 }

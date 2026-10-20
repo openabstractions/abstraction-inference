@@ -161,6 +161,11 @@ type durableFixture struct {
 
 func newDurableFixture(t *testing.T, backend *fakeDurableBackend) *durableFixture {
 	t.Helper()
+	return newDurableFixtureWithSingleSend(t, backend, false)
+}
+
+func newDurableFixtureWithSingleSend(t *testing.T, backend *fakeDurableBackend, singleSend bool) *durableFixture {
+	t.Helper()
 	host := router.NewHosted("replicate", "https://api.replicate.com", router.WireReplicatePredictions, "replicate")
 	routes := router.New(host)
 	routes.UseCredentials(func(context.Context, string, string, string) (map[string]string, error) {
@@ -168,7 +173,7 @@ func newDurableFixture(t *testing.T, backend *fakeDurableBackend) *durableFixtur
 	})
 	routes.Survey()
 	fixture := &durableFixture{backend: backend, permitted: true, outputSubjects: []Subject{caller}, recorded: make(chan struct{}, 16)}
-	provider, err := New(Config{Router: routes,
+	provider, err := New(Config{Router: routes, SingleSend: singleSend,
 		Decide: func(ctx context.Context, subject Subject, _, _ string) (string, error) {
 			fixture.mu.Lock()
 			defer fixture.mu.Unlock()
@@ -229,8 +234,8 @@ func newDurableFixture(t *testing.T, backend *fakeDurableBackend) *durableFixtur
 
 type boundInferenceExecutor struct{ *JobExecution }
 
-func (e boundInferenceExecutor) CheckSubjectAdmission(binding acceptanceprovider.Binding, kind string, spec []byte, required []string) (acceptance.AcceptanceOutcome, string) {
-	return e.CheckAdmissionForSubject(binding.Scope, kind, spec, required, Subject{Account: binding.Subject.Account, Program: binding.Subject.Program}, binding.Peer)
+func (e boundInferenceExecutor) CheckSubjectAdmission(_ context.Context, binding acceptanceprovider.Binding, kind string, spec []byte, required []string) (acceptance.AcceptanceOutcome, string) {
+	return e.CheckAdmissionForSubject(context.Background(), binding.Scope, kind, spec, required, Subject{Account: binding.Subject.Account, Program: binding.Subject.Program}, binding.Peer)
 }
 
 func (e boundInferenceExecutor) PrepareSubjectScoped(binding acceptanceprovider.Binding, id, kind string, spec []byte, required []string) ([]byte, []string, error) {
@@ -972,16 +977,16 @@ func TestInferenceJobAdmissionUsesReceiverSubjectWithoutScopeInversion(t *testin
 	fixture.execution.resolveSubject = func(context.Context, string, string) (Subject, ContentOutcome) {
 		return Subject{}, ContentForbidden
 	}
-	if outcome, _ := fixture.execution.CheckAdmission("unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}); outcome != acceptance.AcceptanceOutcomeForbidden {
+	if outcome, _ := fixture.execution.CheckAdmission(context.Background(), "unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}); outcome != acceptance.AcceptanceOutcomeForbidden {
 		t.Fatalf("legacy scope inversion outcome %s", outcome)
 	}
-	if outcome, reason := fixture.execution.CheckAdmissionForSubject("unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil); outcome != acceptance.AcceptanceOutcomeAccepted {
+	if outcome, reason := fixture.execution.CheckAdmissionForSubject(context.Background(), "unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil); outcome != acceptance.AcceptanceOutcomeAccepted {
 		t.Fatalf("receiver subject admission %s %s", outcome, reason)
 	}
 	fixture.mu.Lock()
 	fixture.permitted = false
 	fixture.mu.Unlock()
-	if outcome, reason := fixture.execution.CheckAdmissionForSubject("unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil); outcome != acceptance.AcceptanceOutcomeForbidden || reason != "rights:denied" {
+	if outcome, reason := fixture.execution.CheckAdmissionForSubject(context.Background(), "unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil); outcome != acceptance.AcceptanceOutcomeForbidden || reason != "rights:denied" {
 		t.Fatalf("permanent refusal was not reported before acceptance: %s %s", outcome, reason)
 	}
 }
@@ -1155,7 +1160,7 @@ func TestInferenceJobAdmissionNamesPendingFirstUseQuestions(t *testing.T) {
 	})
 	check := func(want string) {
 		t.Helper()
-		outcome, reason := fixture.execution.CheckAdmissionForSubject("unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil)
+		outcome, reason := fixture.execution.CheckAdmissionForSubject(context.Background(), "unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil)
 		if outcome != acceptance.AcceptanceOutcomeForbidden || reason != want {
 			t.Fatalf("admission %s %q, want forbidden %q", outcome, reason, want)
 		}
@@ -1193,7 +1198,7 @@ func TestInferenceJobAdmissionCredentialQuestionStaysForbidden(t *testing.T) {
 		return nil, "not_permitted"
 	}
 	fixture.execution.SetPendingQuestions(func(_ context.Context, _ Subject, ids []string) ([]string, error) { return ids, nil })
-	outcome, reason := fixture.execution.CheckAdmissionForSubject("unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil)
+	outcome, reason := fixture.execution.CheckAdmissionForSubject(context.Background(), "unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil)
 	if want := "credential:not_permitted rights:question_pending:q-cred"; outcome != acceptance.AcceptanceOutcomeForbidden || reason != want {
 		t.Fatalf("admission %s %q, want forbidden %q", outcome, reason, want)
 	}
@@ -1234,7 +1239,7 @@ func TestInferenceJobAdmissionEditInputQuestion(t *testing.T) {
 		return nil, ContentForbidden
 	}
 	fixture.execution.SetPendingQuestions(func(_ context.Context, _ Subject, ids []string) ([]string, error) { return ids, nil })
-	outcome, reason := fixture.execution.CheckAdmissionForSubject("unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil)
+	outcome, reason := fixture.execution.CheckAdmissionForSubject(context.Background(), "unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil)
 	want := "rights:not_granted content:read:forbidden output:forbidden rights:question_pending:q-complete rights:question_pending:q-input rights:question_pending:q-output"
 	if outcome != acceptance.AcceptanceOutcomeForbidden || reason != want {
 		t.Fatalf("admission %s %q, want forbidden %q", outcome, reason, want)
@@ -1284,7 +1289,7 @@ func TestInferenceJobQuestionsOnlyAdmissionAnswersQuestionsOnly(t *testing.T) {
 		return ids, nil
 	})
 	questions := func(spec []byte, required []string) []string {
-		return fixture.execution.AdmissionQuestionsForSubject("unmapped-scope", submission.Kind, spec, required, caller, nil)
+		return fixture.execution.AdmissionQuestionsForSubject(context.Background(), "unmapped-scope", submission.Kind, spec, required, caller, nil)
 	}
 	if got := questions(submission.Spec, []string{RecoverableUpstreamGuarantee}); !slices.Equal(got, []string{"q-complete", "q-output"}) {
 		t.Fatalf("questions %v", got)
@@ -1293,7 +1298,7 @@ func TestInferenceJobQuestionsOnlyAdmissionAnswersQuestionsOnly(t *testing.T) {
 	if got := questions(submission.Spec, []string{RecoverableUpstreamGuarantee}); len(got) != 0 || applied {
 		t.Fatalf("granted job named %v (credential applied %v)", got, applied)
 	}
-	if outcome, reason := fixture.execution.CheckAdmissionForSubject("unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil); outcome != acceptance.AcceptanceOutcomeForbidden || !strings.HasPrefix(reason, "credential:not_permitted") {
+	if outcome, reason := fixture.execution.CheckAdmissionForSubject(context.Background(), "unmapped-scope", submission.Kind, submission.Spec, []string{RecoverableUpstreamGuarantee}, caller, nil); outcome != acceptance.AcceptanceOutcomeForbidden || !strings.HasPrefix(reason, "credential:not_permitted") {
 		t.Fatalf("full admission %s %q", outcome, reason)
 	}
 	granted, decided = false, 0
@@ -1309,5 +1314,48 @@ func TestInferenceJobQuestionsOnlyAdmissionAnswersQuestionsOnly(t *testing.T) {
 	fixture.execution.onError = func(error) {}
 	if got := questions(submission.Spec, []string{RecoverableUpstreamGuarantee}); len(got) != 0 {
 		t.Fatalf("a failed lookup named %v", got)
+	}
+}
+
+// A job whose caller cannot be resolved when its attempt is recorded ends in
+// its state, writes no usage record with an empty account, and returns the
+// cause to the sweep.
+func TestInferenceJobUnresolvedCallerAtRecordReturnsTheError(t *testing.T) {
+	fixture := newDurableFixture(t, &fakeDurableBackend{})
+	document := &jobwire.Document{Request: &jobwire.Request{Profile: jobwire.ProfileImageBatch, Image: jobwire.ImageRequest{
+		Model: "black-forest-labs/flux-schnell", Mode: jobwire.ModeGenerate, Prompt: "lighthouse", Size: "1024x1024", Count: 1,
+		Guarantees: []jobwire.RequestGuarantee{jobwire.RequestGuaranteeHostedAllowed}, Credential: "replicate", Extensions: map[string]string{},
+	}}}
+	prepared, _, err := fixture.execution.PrepareScoped("caller-scope", "unresolved", InferenceJobKind, jobwire.Encode(document), []string{RecoverableUpstreamGuarantee})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := job.NewMemoryStore()
+	id, err := store.Submit(job.Record{ID: "unresolved", Kind: InferenceJobKind, State: job.StatePending, Spec: prepared})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetIntent(id, job.WantCancel, "caller"); err != nil {
+		t.Fatal(err)
+	}
+	held, err := store.Claim(id, "worker", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.execution.resolveSubject = func(context.Context, string, string) (Subject, ContentOutcome) {
+		return Subject{}, ContentUnavailable
+	}
+	err = fixture.execution.execute(context.Background(), store, held)
+	if err == nil || !strings.Contains(err.Error(), "usage record was not written") || !strings.Contains(err.Error(), string(ContentUnavailable)) {
+		t.Fatalf("execute answered %v", err)
+	}
+	record, err := store.Load(id)
+	if err != nil || record.State != job.StateCancelled {
+		t.Fatalf("job state %+v %v", record, err)
+	}
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	if len(fixture.records) != 0 {
+		t.Fatalf("usage records written without a caller: %+v", fixture.records)
 	}
 }

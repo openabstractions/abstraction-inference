@@ -38,6 +38,13 @@ type chat3Epoch struct {
 	bytes   int
 }
 
+type chat3Rotation struct {
+	open     *chat3Epoch
+	key      chat3HistoryKey
+	previous *chat3HistoryEntry
+	size     int
+}
+
 // chat3History implements the Job-owned epoch/equality contract, without a
 // durable-work promise. At most one open and one closing table retain bodies.
 // Its mutex is never held across admission, transport or a duplicate's wait.
@@ -137,9 +144,10 @@ func (h *chat3History) closingHorizon() time.Time {
 	return last
 }
 
-// reserve returns either the one new admission owner, a retained duplicate,
-// or a final no-admission outcome. Zero retry means no known duration.
-func (h *chat3History) reserve(subject Subject, identity acceptance.RequestIdentity, body []byte, now time.Time) (*chat3HistoryEntry, bool, wire.ChatStartOutcome, int64, error) {
+// reserve returns one new admission owner, a retained duplicate, a final
+// no-admission outcome, or a proposed rotation. The Start settles a rotation.
+// Zero retry means no known duration.
+func (h *chat3History) reserve(subject Subject, identity acceptance.RequestIdentity, body []byte, now time.Time) (*chat3HistoryEntry, bool, wire.ChatStartOutcome, int64, *chat3Rotation) {
 	if identity.Key == "" || len(identity.Key) > 128 || !utf8.ValidString(identity.Key) || identity.Attempt < 0 {
 		return nil, false, wire.ChatStartOutcomeInvalid, 0, nil
 	}
@@ -176,8 +184,9 @@ func (h *chat3History) reserve(subject Subject, identity acceptance.RequestIdent
 	if table != h.open {
 		return nil, false, wire.ChatStartOutcomeUnknown, 0, nil
 	}
+	var previous *chat3HistoryEntry
 	if identity.Attempt > 0 {
-		previous := table.entries[chat3HistoryKey{subject: subject, key: identity.Key, attempt: identity.Attempt - 1}]
+		previous = table.entries[chat3HistoryKey{subject: subject, key: identity.Key, attempt: identity.Attempt - 1}]
 		if previous == nil {
 			return nil, false, wire.ChatStartOutcomeUnknown, 0, nil
 		}
@@ -198,21 +207,35 @@ func (h *chat3History) reserve(subject Subject, identity acceptance.RequestIdent
 			}
 			return nil, false, wire.ChatStartOutcomeUnavailable, retry, nil
 		}
-		id, err := freshChat3Epoch()
-		if err != nil {
-			return nil, false, wire.ChatStartOutcomeUnavailable, 0, err
-		}
-		h.closing, h.open = table, &chat3Epoch{id: id, entries: map[chat3HistoryKey]*chat3HistoryEntry{}}
-		// The request's old epoch was fenced by rotation. Never substitute the
-		// fresh epoch or automatically start under a new identity.
-		return nil, false, wire.ChatStartOutcomeUnknown, 0, nil
+		return nil, false, wire.ChatStartOutcomeUnknown, 0, &chat3Rotation{open: table, key: key, previous: previous, size: len(body)}
 	}
 	e := &chat3HistoryEntry{body: bytes.Clone(body), done: make(chan struct{})}
-	if identity.Attempt > 0 {
-		e.remoteEpoch = table.entries[chat3HistoryKey{subject: subject, key: identity.Key, attempt: identity.Attempt - 1}].remoteEpoch
+	if previous != nil {
+		e.remoteEpoch = previous.remoteEpoch
 	}
 	table.entries[key], table.bytes = e, table.bytes+len(body)
 	return e, true, wire.ChatStartOutcomeAccepted, 0, nil
+}
+
+func (h *chat3History) canRotateLocked(plan *chat3Rotation) bool {
+	table := h.open
+	if table != plan.open || h.closing != nil || table.entries[plan.key] != nil ||
+		len(table.entries) < h.entries && plan.size <= h.bytes-table.bytes {
+		return false
+	}
+	if plan.previous != nil {
+		key := plan.key
+		key.attempt--
+		// The same entry still owns the immutable body checked by reserve.
+		if table.entries[key] != plan.previous || !plan.previous.failed {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *chat3History) rotateLocked(next *chat3Epoch) {
+	h.closing, h.open = h.open, next
 }
 
 func (h *chat3History) complete(e *chat3HistoryEntry, admission wire.ChatAdmission, now time.Time) {

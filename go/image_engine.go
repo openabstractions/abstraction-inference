@@ -2,6 +2,8 @@ package inference
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"unicode/utf8"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
@@ -30,6 +32,10 @@ type ImageEngineReply struct {
 	Images  []ImageOutput
 	Usage   wire.Usage
 	Cost    *wire.Cost
+	// StopUnconfirmed reports that the adapter asked its engine to stop and
+	// could not confirm that its work ended. It is honoured only with an
+	// unavailable outcome and no images.
+	StopUnconfirmed bool
 }
 
 // ImageEngine is an explicitly composed local provider implementation.
@@ -62,8 +68,22 @@ func (p *Provider) runImageEngine(ctx context.Context, host *router.Host, model 
 	forwarded.Credential = ""
 	forwarded.Extensions = cloneStrings(req.Extensions)
 	result := p.cfg.ImageEngine.Run(ctx, model, forwarded, resolved, progress)
-	if ctx.Err() != nil {
+	stopUnconfirmed := result.StopUnconfirmed && result.Outcome == wire.ReplyOutcomeUnavailable && len(result.Images) == 0
+	if result.StopUnconfirmed && !stopUnconfirmed {
+		const message = "image engine returned StopUnconfirmed with an incompatible reply"
+		if p.cfg.OnError == nil {
+			slog.Warn(message)
+		} else {
+			p.report(errors.New(message))
+		}
+	}
+	if ctx.Err() != nil && !stopUnconfirmed {
 		return imageBackendReply{outcome: wire.ReplyOutcomeCancelled, reason: "caller"}
+	}
+	if stopUnconfirmed {
+		result.Reason = engineStopUnconfirmed
+	} else if result.Reason == engineStopUnconfirmed {
+		return imageBackendReply{outcome: wire.ReplyOutcomeUnavailable, reason: "engine:invalid_reply"}
 	}
 	if !result.Outcome.Known() || result.Outcome != wire.ReplyOutcomeCompleted && len(result.Images) != 0 ||
 		!validImageAccounting(result.Reason, result.Usage, result.Cost) ||

@@ -144,15 +144,15 @@ func TestRemoteExecutionLostReplyAcrossProfiles(t *testing.T) {
 							var stopped wire.Cancellation
 							switch profile {
 							case "chat":
-								stopped = f.provider.Cancel(claimCaller, a.Operation)
+								stopped = f.provider.Cancel(context.Background(), claimCaller, a.Operation)
 							case "image":
-								stopped = f.provider.CancelImage(claimCaller, a.Operation)
+								stopped = f.provider.CancelImage(context.Background(), claimCaller, a.Operation)
 							case "speech":
-								stopped = f.provider.CancelSpeech(claimCaller, a.Operation)
+								stopped = f.provider.CancelSpeech(context.Background(), claimCaller, a.Operation)
 							case "transcription":
-								stopped = f.provider.CancelTranscription(claimCaller, a.Operation)
+								stopped = f.provider.CancelTranscription(context.Background(), claimCaller, a.Operation)
 							case "live":
-								stopped = f.provider.CancelLive(claimCaller, a.Operation)
+								stopped = f.provider.CancelLive(context.Background(), claimCaller, a.Operation)
 							}
 							// Cancellation was requested, but the remote result is still
 							// unknown. Cancel must not claim confirmed cancellation.

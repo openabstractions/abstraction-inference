@@ -526,12 +526,16 @@ func (p *Provider) ReadyComfyRecipeAliases(ctx context.Context, bindingID, expec
 	if p.cfg.ValidateComfyBinding != nil && !p.cfg.ValidateComfyBinding(ctx, bindingID, expectedBase) {
 		return nil, errors.New("comfyui:binding")
 	}
+	client, reason := p.admittedHTTP(ctx, &router.Host{Name: "comfyui", BindingID: bindingID, Base: expectedBase}, false)
+	if reason != "" {
+		return nil, errors.New(reason)
+	}
 	var aliases []string
 	for _, binding := range p.comfyBindings() {
 		if binding.BindingID != bindingID || binding.ExpectedBase != expectedBase {
 			continue
 		}
-		if reason := p.verifyComfyRecipe(ctx, &binding); reason != "" {
+		if reason := p.verifyComfyRecipe(ctx, client, &binding); reason != "" {
 			if reason == "comfyui:not-ready" {
 				continue
 			}
@@ -553,8 +557,10 @@ func (p *Provider) DiscoverComfyRecipes(ctx context.Context, bindingID, expected
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || strings.TrimRight(base.Path, "/") != "" {
 		return errors.New("comfyui:binding")
 	}
-	client := *p.cfg.HTTP
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client, reason := p.admittedHTTP(ctx, &router.Host{Name: "comfyui", BindingID: bindingID, Base: expectedBase}, false)
+	if reason != "" {
+		return errors.New(reason)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(expectedBase, "/")+"/abstraction/recipes", nil)
@@ -639,7 +645,7 @@ func (p *Provider) replaceDiscoveredComfyRecipes(ctx context.Context, bindingID,
 
 // verifyComfyCheckpoint proves actual loader eligibility before the compatible
 // checkpoint branch. A removed recipe alias in a router cache cannot bypass it.
-func (p *Provider) verifyComfyCheckpoint(ctx context.Context, host *router.Host, model string) string {
+func (p *Provider) verifyComfyCheckpoint(ctx context.Context, client *http.Client, host *router.Host, model string) string {
 	if p.cfg.ValidateComfyBinding != nil && !p.cfg.ValidateComfyBinding(ctx, host.BindingID, host.Base) {
 		return "comfyui:binding"
 	}
@@ -647,8 +653,6 @@ func (p *Provider) verifyComfyCheckpoint(ctx context.Context, host *router.Host,
 	if !comfyRelative(filename) {
 		return "comfyui:checkpoint"
 	}
-	client := *p.cfg.HTTP
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(host.Base, "/")+"/models/checkpoints", nil)
@@ -706,13 +710,10 @@ func (r *ComfyRecipe) workflow(req wire.ImageRequest) map[string]any {
 	return graph
 }
 
-func (p *Provider) verifyComfyRecipe(ctx context.Context, b *ComfyRecipeBinding) string {
+func (p *Provider) verifyComfyRecipe(ctx context.Context, client *http.Client, b *ComfyRecipeBinding) string {
 	if !p.cfg.ValidateComfyBinding(ctx, b.BindingID, b.ExpectedBase) {
 		return "comfyui:binding"
 	}
-	// A copy prevents the supplier manifest from redirecting this same-host read.
-	client := *p.cfg.HTTP
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, b.ExpectedBase+b.ManifestPath, nil)
@@ -781,22 +782,26 @@ func (p *Provider) verifyComfyRecipe(ctx context.Context, b *ComfyRecipeBinding)
 }
 
 func (p *Provider) runBoundComfyImage(ctx context.Context, host *router.Host, model string, req wire.ImageRequest, bounds imageOutputBounds, progress func(int64, string)) imageBackendReply {
+	client, reason := p.admittedHTTP(ctx, host, false)
+	if reason != "" {
+		return imageBackendFailure(wire.ReplyOutcomeUnavailable, reason)
+	}
 	b, reason := p.comfyRecipeBinding(host, model)
 	if reason != "" {
 		return imageBackendFailure(wire.ReplyOutcomeUnsupportedFeature, reason)
 	}
-	return p.runAdmittedComfyImage(ctx, host, model, req, b, bounds, progress)
+	return p.runAdmittedComfyImage(ctx, client, host, model, req, b, bounds, progress)
 }
 
-func (p *Provider) runAdmittedComfyImage(ctx context.Context, host *router.Host, model string, req wire.ImageRequest, b *ComfyRecipeBinding, bounds imageOutputBounds, progress func(int64, string)) imageBackendReply {
+func (p *Provider) runAdmittedComfyImage(ctx context.Context, client *http.Client, host *router.Host, model string, req wire.ImageRequest, b *ComfyRecipeBinding, bounds imageOutputBounds, progress func(int64, string)) imageBackendReply {
 	if b == nil {
-		if reason := p.verifyComfyCheckpoint(ctx, host, model); reason != "" {
+		if reason := p.verifyComfyCheckpoint(ctx, client, host, model); reason != "" {
 			return imageBackendFailure(wire.ReplyOutcomeUnavailable, reason)
 		}
 		if p.cfg.ValidateComfyBinding != nil && !p.cfg.ValidateComfyBinding(ctx, host.BindingID, host.Base) {
 			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "comfyui:binding")
 		}
-		return runComfyImage(ctx, p.cfg.HTTP, host, strings.TrimPrefix(model, "checkpoints/"), req, bounds, progress)
+		return runComfyImage(ctx, client, host, strings.TrimPrefix(model, "checkpoints/"), req, bounds, progress)
 	}
 	if host.BindingID != b.BindingID || host.Base != b.ExpectedBase || model != b.Recipe.Alias() {
 		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "comfyui:binding")
@@ -805,11 +810,11 @@ func (p *Provider) runAdmittedComfyImage(ctx context.Context, host *router.Host,
 	if reason = b.Recipe.requestReason(req); reason != "" {
 		return imageBackendFailure(wire.ReplyOutcomeUnsupportedFeature, reason)
 	}
-	if reason = p.verifyComfyRecipe(ctx, b); reason != "" {
+	if reason = p.verifyComfyRecipe(ctx, client, b); reason != "" {
 		return imageBackendFailure(wire.ReplyOutcomeUnavailable, reason)
 	}
 	if !p.cfg.ValidateComfyBinding(ctx, b.BindingID, b.ExpectedBase) {
 		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "comfyui:binding")
 	}
-	return runComfyGraph(ctx, p.cfg.HTTP, host, req, b.Recipe.workflow(req), b.Recipe.data.Output, bounds, progress)
+	return runComfyGraph(ctx, client, host, req, b.Recipe.workflow(req), b.Recipe.data.Output, bounds, progress)
 }

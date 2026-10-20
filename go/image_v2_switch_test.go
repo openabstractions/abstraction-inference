@@ -129,7 +129,8 @@ func TestImageV2ProviderSwitchUsesExactPinForBothAdopterCallers(t *testing.T) {
 	activeProvider := ""
 	var decisions []string
 	provider, err := New(Config{
-		Router: routes,
+		Router:    routes,
+		LocalHTTP: fixtureEngineHTTP(nil),
 		Decide: func(_ context.Context, subject Subject, action, resource string) (string, error) {
 			if action != ActionComplete || !strings.HasPrefix(resource, "host:") {
 				t.Errorf("unexpected authority check from %s: %s on %s", subject.Program, action, resource)

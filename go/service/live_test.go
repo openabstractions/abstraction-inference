@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -83,7 +82,7 @@ func (c *ipcLiveConnection) Close() { c.once.Do(func() { close(c.closed) }) }
 
 func (f *liveIPCFixture) waitRecords(t *testing.T, count int) []inference.Record {
 	t.Helper()
-	timer := time.NewTimer(time.Second)
+	timer := time.NewTimer(eventWait(t))
 	defer timer.Stop()
 	for {
 		f.recordMu.Lock()
@@ -108,7 +107,7 @@ func (f *liveIPCFixture) waitRecords(t *testing.T, count int) []inference.Record
 
 func serveLiveIPC(t *testing.T) *liveIPCFixture {
 	t.Helper()
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	f := &liveIPCFixture{output: []byte{10, 20, 30, 40}, recorded: make(chan struct{}, 8)}
@@ -189,7 +188,7 @@ func serveLiveIPC(t *testing.T) *liveIPCFixture {
 		_ = p.Close()
 	})
 	f.endpoint = endpoint
-	f.client = wire.NewLiveClient(listen.FrameClient{Endpoint: endpoint}.WithDefaults(35*time.Second, MaxFrameBytes))
+	f.client = wire.NewLiveClient(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)}.WithDefaults(35*time.Second, MaxFrameBytes))
 	return f
 }
 
@@ -210,7 +209,7 @@ func TestLiveNativeIPCBindsCallerAndCompletes(t *testing.T) {
 	}
 	// Ownership is by bound program, so another connection from this executable
 	// can commit the operation it started through the first connection.
-	second := wire.NewLiveClient(listen.FrameClient{Endpoint: f.endpoint}.WithDefaults(35*time.Second, MaxFrameBytes))
+	second := wire.NewLiveClient(listen.FrameClient{Endpoint: f.endpoint, Server: fixtureServer(f.endpoint)}.WithDefaults(35*time.Second, MaxFrameBytes))
 	committed, err := second.Commit(admission.Operation)
 	if err != nil || committed.Outcome != wire.LiveInputOutcomeAccepted || committed.NextSequence != 1 {
 		t.Fatalf("commit = %+v, %v", committed, err)
@@ -265,7 +264,7 @@ func TestLiveNativeIPCCancelledObserveAndAbsentEndpoint(t *testing.T) {
 	}
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancelWait()
-	waiting := wire.NewLiveClient(listen.FrameClient{Endpoint: f.endpoint}.WithDefaults(35*time.Second, MaxFrameBytes).WithContext(waitCtx))
+	waiting := wire.NewLiveClient(listen.FrameClient{Endpoint: f.endpoint, Server: fixtureServer(f.endpoint)}.WithDefaults(35*time.Second, MaxFrameBytes).WithContext(waitCtx))
 	started := time.Now()
 	if _, err := waiting.Observe(admission.Operation, 0, 1, 1024, 30000); err == nil {
 		t.Fatal("cancelled Observe succeeded")
@@ -281,7 +280,7 @@ func TestLiveNativeIPCCancelledObserveAndAbsentEndpoint(t *testing.T) {
 	absent := endpointFor(t)
 	absentCtx, cancelAbsent := context.WithTimeout(context.Background(), time.Second)
 	defer cancelAbsent()
-	absentClient := wire.NewLiveClient(listen.FrameClient{Endpoint: absent}.WithDefaults(time.Second, MaxFrameBytes).WithContext(absentCtx))
+	absentClient := wire.NewLiveClient(listen.FrameClient{Endpoint: absent, Server: fixtureServer(absent)}.WithDefaults(time.Second, MaxFrameBytes).WithContext(absentCtx))
 	if _, err := absentClient.Start(request); err == nil {
 		t.Fatal("absent endpoint Start succeeded")
 	}

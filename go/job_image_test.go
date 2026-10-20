@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	jobwire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/job"
+	job "github.com/openabstractions/abstraction-job/go"
 	acceptance "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	router "github.com/openabstractions/abstraction-router/go"
 	storage "github.com/openabstractions/abstraction-storage/go"
@@ -28,15 +32,21 @@ const testImageModel = "sdxl-turbo"
 // operation reports progress and then, unless hold is set, its images and
 // its end; a cancelled operation ends cancelled.
 type fakeImageProvider struct {
-	mu        sync.Mutex
-	store     *storage.ContentStore
-	images    [][]byte
-	hold      bool
-	starts    []wire.ImageRequest
-	cancels   []string
-	observed  map[string]int
-	counts    map[string]int64
-	cancelled map[string]bool
+	mu               sync.Mutex
+	store            *storage.ContentStore
+	images           [][]byte
+	hold             bool
+	loadFinished     <-chan struct{}
+	stopUnconfirmed  bool
+	stopEndReady     <-chan struct{}
+	endedUnavailable bool
+	resultBeforeStop bool
+	pagedResults     bool
+	starts           []wire.ImageRequest
+	cancels          []string
+	observed         map[string]int
+	counts           map[string]int64
+	cancelled        map[string]bool
 }
 
 func (f *fakeImageProvider) Start(request wire.ImageRequest) (wire.Admission, error) {
@@ -56,12 +66,44 @@ func (f *fakeImageProvider) Observe(operation string, cursor, maxDeltas, _, _ in
 		return wire.DeltaPage{Outcome: wire.PageOutcomeUnknown, Deltas: []wire.Delta{}, Next: cursor}, nil
 	}
 	f.observed[operation]++
-	deltas := []wire.Delta{{Kind: wire.DeltaKindImageProgress, ImageProgress: &wire.ImageProgress{Percent: 40, Message: "sampling"}}}
+	sampling := wire.Delta{Kind: wire.DeltaKindImageProgress, ImageProgress: &wire.ImageProgress{Percent: 40, Message: "sampling"}}
+	deltas := []wire.Delta{sampling}
+	if f.loadFinished != nil {
+		// An older PyTorch producer reports a nominal one percent during load.
+		deltas = []wire.Delta{{Kind: wire.DeltaKindImageProgress, ImageProgress: &wire.ImageProgress{Percent: 1, Message: "loading model"}}}
+		select {
+		case <-f.loadFinished:
+			deltas = append(deltas, sampling)
+		default:
+		}
+	}
 	end := func(reply wire.ImageReply) {
 		reply.Host, reply.Model = "image-provider", testImageModel
 		deltas = append(deltas, wire.Delta{Kind: wire.DeltaKindEnd, ImageEnd: &reply})
 	}
 	switch {
+	case f.cancelled[operation] && f.stopUnconfirmed:
+		if f.stopEndReady != nil {
+			ready := false
+			select {
+			case <-f.stopEndReady:
+				ready = true
+			default:
+			}
+			if !ready {
+				break
+			}
+		}
+		if f.resultBeforeStop {
+			delivery := wire.Delivery{Digest: "sha256:" + strings.Repeat("a", 64), MediaType: "image/png", Size: 1, Location: "local"}
+			deltas = append(deltas, wire.Delta{Kind: wire.DeltaKindImageResult, ImageResult: &wire.ImageResult{Delivery: delivery}})
+			if f.pagedResults {
+				maxDeltas = 1
+			}
+		}
+		end(wire.ImageReply{Outcome: wire.ReplyOutcomeUnavailable, Reason: engineStopUnconfirmed, Deliveries: []wire.Delivery{}})
+	case f.cancelled[operation] && f.endedUnavailable:
+		end(wire.ImageReply{Outcome: wire.ReplyOutcomeUnavailable, Reason: "native:unreachable", Deliveries: []wire.Delivery{}})
 	case f.cancelled[operation]:
 		end(wire.ImageReply{Outcome: wire.ReplyOutcomeCancelled, Reason: "cancel", Deliveries: []wire.Delivery{}})
 	case !f.hold:
@@ -107,6 +149,13 @@ func (f *fakeImageProvider) Cancel(operation string) (wire.Cancellation, error) 
 		return wire.Cancellation{Outcome: wire.CancelOutcomeUnknown}, nil
 	}
 	f.cancelled[operation] = true
+	if f.stopUnconfirmed {
+		return wire.Cancellation{Outcome: wire.CancelOutcomeUnavailable}, nil
+	}
+	if f.endedUnavailable {
+		unavailable := wire.ReplyOutcomeUnavailable
+		return wire.Cancellation{Outcome: wire.CancelOutcomeEnded, ReplyOutcome: &unavailable}, nil
+	}
 	cancelled := wire.ReplyOutcomeCancelled
 	return wire.Cancellation{Outcome: wire.CancelOutcomeCancelled, ReplyOutcome: &cancelled}, nil
 }
@@ -191,10 +240,241 @@ func TestNativeImageJobCompletesThroughProviderImageService(t *testing.T) {
 	}
 }
 
+func TestNativeImageJobReportsLoadingUntilGenerationProgress(t *testing.T) {
+	loadFinished := make(chan struct{})
+	fake := &fakeImageProvider{hold: true, loadFinished: loadFinished, images: [][]byte{testPNG}}
+	v := newNativeJobRuntime(t, "image-provider", serveFakeImageProvider(t, fake), testImageModel, router.ProfileImage, nil, nil)
+	submission, accepted := submitImageBatch(t, v, "image-loading", 1)
+	if accepted.Receipt == nil {
+		t.Fatalf("submit %+v", accepted)
+	}
+	v.run(t)
+	operations := v.jobs.BindOperations("caller-scope")
+	for _, stage := range []struct {
+		waiting     string
+		done, total int64
+	}{{"model:loading", 0, 0}, {"", 40, 100}} {
+		v.awaitWaiting(t, submission.Identity, stage.waiting)
+		observed, err := operations.ObserveWork(submission.Identity)
+		snapshot := observed.Snapshot
+		if err != nil || snapshot == nil || snapshot.State != acceptance.WorkStateRunning ||
+			snapshot.Waiting != stage.waiting || snapshot.Progress.Done != stage.done || snapshot.Progress.Total != stage.total {
+			t.Fatalf("snapshot %+v (%v), want progress %d/%d and waiting %q", snapshot, err, stage.done, stage.total, stage.waiting)
+		}
+		if stage.waiting == "model:loading" {
+			close(loadFinished)
+		}
+	}
+	fake.mu.Lock()
+	fake.hold = false
+	fake.mu.Unlock()
+	final := waitDurable(t, operations, submission.Identity, true)
+	if final.State != acceptance.WorkStateComplete || final.Waiting != "" {
+		t.Fatalf("final %+v", final)
+	}
+}
+
 // Cancelling a running image job cancels the provider's operation once and
 // ends the job cancelled.
 func TestNativeImageJobCancelReachesProvider(t *testing.T) {
-	fake := &fakeImageProvider{hold: true}
+	checkNativeImageJobCancel(t, &fakeImageProvider{hold: true})
+}
+
+func TestNativeImageJobRecordsUnconfirmedStopWithoutResending(t *testing.T) {
+	checkNativeImageJobCancel(t, &fakeImageProvider{hold: true, stopUnconfirmed: true})
+}
+
+func TestNativeImageJobRereadsRetainedStopUntilTerminalWrite(t *testing.T) {
+	t.Run("unconfirmed stop", func(t *testing.T) { checkNativeImageJobRetainedWrite(t, true) })
+	t.Run("confirmed cancellation", func(t *testing.T) { checkNativeImageJobRetainedWrite(t, false) })
+}
+
+func checkNativeImageJobRetainedWrite(t *testing.T, unconfirmed bool) {
+	t.Helper()
+	stopEndReady := make(chan struct{})
+	fake := &fakeImageProvider{hold: true, stopUnconfirmed: unconfirmed, stopEndReady: stopEndReady}
+	rereading, standingMode, standingChecks := false, "", 0
+	v := newNativeJobRuntime(t, "image-provider", serveFakeImageProvider(t, fake), testImageModel, router.ProfileImage, nil, func(cfg *Config) {
+		cfg.Admit = func(context.Context, *router.Host, string) (string, bool) {
+			t.Error("the accepted native operation tried to activate an engine")
+			return "fixture:no-activation", false
+		}
+		decide, prepare := cfg.Decide, cfg.PrepareContentWrite
+		cfg.Decide = func(ctx context.Context, subject Subject, action, resource string) (string, error) {
+			if rereading {
+				t.Error("retained read attempted a Start-time decision")
+				return "not_permitted", nil
+			}
+			return decide(ctx, subject, action, resource)
+		}
+		cfg.PrepareContentWrite = func(ctx context.Context, subject Subject, profile, media string, bytes int64) (ContentCommitter, ContentOutcome) {
+			if rereading {
+				t.Error("retained read attempted output preparation")
+				return nil, ContentForbidden
+			}
+			return prepare(ctx, subject, profile, media, bytes)
+		}
+		cfg.AskInput = func(context.Context, Subject, string) {
+			t.Error("retained native operation attempted an input Ask")
+		}
+		cfg.Apply = func(context.Context, Subject, string, string, string) (map[string]string, string) {
+			t.Error("retained native operation attempted credential acquisition")
+			return nil, "not_permitted"
+		}
+		cfg.Standing = func(_ context.Context, subject Subject, host, credential string) (string, error) {
+			standingChecks++
+			if !rereading || subject.Account != caller.Account || subject.Program != caller.Program || host != "image-provider" || credential != "" {
+				t.Errorf("incorrect retained standing: subject=%+v host=%q credential=%q", subject, host, credential)
+			}
+			switch standingMode {
+			case "withheld":
+				return "rights:denied", nil
+			case "unknown":
+				return "", errors.New("fixture: standing unavailable")
+			default:
+				return "", nil
+			}
+		}
+	})
+	request := jobwire.Request{Profile: jobwire.ProfileImageBatch, Image: jobwire.ImageRequest{
+		Model: testImageModel, Mode: jobwire.ModeGenerate, Prompt: "a lighthouse", Size: "512x512", Count: 1,
+		Guarantees: []jobwire.RequestGuarantee{jobwire.RequestGuaranteeLocalOnly}}}
+	const key = "retained-native-image"
+	prepared, _, err := v.execution.PrepareScoped("caller-scope", key, InferenceJobKind,
+		jobwire.Encode(&jobwire.Document{Request: &request}), []string{RecoverableUpstreamGuarantee})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	store, err := job.NewFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := store.Submit(job.Record{ID: key, Kind: InferenceJobKind, State: job.StatePending, Spec: prepared})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.execution.SetOperationSubjectResolver(func(_ context.Context, operation, scope, credential string) (Subject, ContentOutcome) {
+		if operation != id || scope != "caller-scope" || credential != "" {
+			t.Errorf("incorrect retained subject lookup: %q %q %q", operation, scope, credential)
+			return Subject{}, ContentUnavailable
+		}
+		return caller, ContentResolved
+	})
+	claim := func(owner string) *job.Record {
+		t.Helper()
+		held, err := store.Claim(id, owner, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return held
+	}
+	host := v.execution.pinnedHost("image-provider")
+	if host == nil {
+		t.Fatal("fixture's accepted route is absent")
+	}
+	backend := nativeImageJobBackend{}
+	started, err := backend.Submit(t.Context(), durableJobSubmission{
+		host: host, model: testImageModel, operation: id, request: request, program: caller.Program})
+	if err != nil || started.State != durableJobRunning || started.Handle != "image-1" {
+		t.Fatalf("native Start: %+v, %v", started, err)
+	}
+	held := claim("initial")
+	if _, err := store.Update(id, held.Lease.Epoch, func(record *job.Record) error {
+		record.State = job.StateRunning
+		return record.SetCheckpoint(inferenceJobCheckpoint{Phase: "submitted", Host: host.Name,
+			Binding: inferenceHostBinding(host), Model: testImageModel, Adapter: "native", Handle: started.Handle})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	held, err = store.SetIntent(id, job.WantCancel, "caller-scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaiting := func(state job.State) {
+		t.Helper()
+		record, err := store.Load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved inferenceJobCheckpoint
+		if err := record.DecodeCheckpoint(&saved); err != nil || record.State != state ||
+			record.Wants() != job.WantCancel || saved.Waiting != nativeImageCancelWaiting || saved.Handle != started.Handle {
+			t.Fatalf("retained wait changed: state=%s want=%s intent=%s checkpoint=%+v err=%v",
+				record.State, state, record.Wants(), saved, err)
+		}
+	}
+	failAfter := 2 // The first write marks Cancel, the second writes the terminal state.
+	if unconfirmed {
+		if err := v.execution.execute(t.Context(), store, held); err != nil {
+			t.Fatal(err)
+		}
+		assertWaiting(job.StatePending)
+		close(stopEndReady)
+		rereading = true
+		held = claim("failed-writer")
+		failAfter = 1 // Only the terminal write remains on this readback.
+	}
+
+	// The first terminal write fails after the exact end was read. A new
+	// holder must be able to read it again with the same operation handle.
+	cut := &failingCheckpointStore{Store: store, failAfter: failAfter}
+	if err := v.execution.execute(t.Context(), cut, held); !errors.Is(err, io.ErrUnexpectedEOF) || cut.failAfter != 0 {
+		t.Fatalf("the terminal write was not stopped: %v", err)
+	}
+	rereading = true
+	assertWaiting(job.StateRunning)
+	if err := store.Release(id, held.Lease.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	store, err = job.NewFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaiting(job.StatePending)
+	for _, mode := range []string{"withheld", "unknown"} {
+		standingMode = mode
+		if err := v.execution.execute(t.Context(), store, claim(mode)); err != nil {
+			t.Fatal(err)
+		}
+		assertWaiting(job.StatePending)
+	}
+	standingMode = ""
+	if err := v.execution.execute(t.Context(), store, claim("final-writer")); err != nil {
+		t.Fatal(err)
+	}
+	record, err := store.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantState, wantFailure, wantReads, wantStanding := job.StateCancelled, "", 1, 3
+	if unconfirmed {
+		wantState, wantFailure, wantReads, wantStanding = job.StateFailed, engineStopUnconfirmed, 4, 4
+	}
+	var finished inferenceJobCheckpoint
+	if err := record.DecodeCheckpoint(&finished); err != nil || record.State != wantState ||
+		record.Error != wantFailure || record.Wants() != job.WantCancel ||
+		finished.Handle != started.Handle || finished.Failure != wantFailure || finished.Waiting != "" || finished.Result != nil {
+		t.Fatalf("terminal retained read changed: state=%s intent=%s checkpoint=%+v err=%v",
+			record.State, record.Wants(), finished, err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.starts) != 1 || len(fake.cancels) != 1 || fake.cancels[0] != started.Handle || fake.observed[started.Handle] != wantReads {
+		t.Fatalf("dispatch replay or missing observation: starts=%d cancels=%v observations=%v",
+			len(fake.starts), fake.cancels, fake.observed)
+	}
+	if standingChecks != wantStanding {
+		t.Fatalf("current standing checked %d times, want %d", standingChecks, wantStanding)
+	}
+}
+
+func TestNativeImageJobRetainsOrdinaryEndedCancellation(t *testing.T) {
+	checkNativeImageJobCancel(t, &fakeImageProvider{hold: true, endedUnavailable: true})
+}
+
+func checkNativeImageJobCancel(t *testing.T, fake *fakeImageProvider) {
+	t.Helper()
 	v := newNativeJobRuntime(t, "image-provider", serveFakeImageProvider(t, fake), testImageModel, router.ProfileImage, nil, nil)
 	submission, accepted := submitImageBatch(t, v, "image-cancel", 1)
 	if accepted.Receipt == nil {
@@ -217,13 +497,44 @@ func TestNativeImageJobCancelReachesProvider(t *testing.T) {
 		t.Fatalf("cancel %+v %v", result, err)
 	}
 	final := waitDurable(t, operations, submission.Identity, true)
-	if final.State != acceptance.WorkStateCancelled {
+	if fake.stopUnconfirmed {
+		if final.State != acceptance.WorkStateFailed || final.Failure == nil || final.Failure.Message != engineStopUnconfirmed ||
+			!final.CancellationRequested || final.Waiting != "" {
+			t.Fatalf("unconfirmed job %+v, failure %+v", final, final.Failure)
+		}
+	} else if final.State != acceptance.WorkStateCancelled {
 		t.Fatalf("final %+v", final)
 	}
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	if len(fake.cancels) != 1 || fake.cancels[0] != "image-1" {
-		t.Fatalf("provider cancels %v", fake.cancels)
+	if len(fake.cancels) != 1 || fake.cancels[0] != "image-1" || len(fake.starts) != 1 {
+		t.Fatalf("provider cancels %v, starts %d", fake.cancels, len(fake.starts))
+	}
+}
+
+func TestNativeImageJobPollRejectsUnconfirmedStopAfterResult(t *testing.T) {
+	for _, paged := range []bool{false, true} {
+		name := "same page"
+		if paged {
+			name = "earlier page"
+		}
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeImageProvider{hold: true, stopUnconfirmed: true, resultBeforeStop: true, pagedResults: paged}
+			v := newNativeJobRuntime(t, "image-provider", serveFakeImageProvider(t, fake), testImageModel, router.ProfileImage, nil, nil)
+			a, err := fake.Start(wire.ImageRequest{Count: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fake.Cancel(a.Operation); err != nil {
+				t.Fatal(err)
+			}
+			host := v.execution.pinnedHost("image-provider")
+			backend := nativeImageJobBackend{}
+			status, err := backend.Poll(t.Context(), host, a.Operation, jobwire.Request{Image: jobwire.ImageRequest{Count: 1}}, nil)
+			if err != nil || status.State != durableJobFailed || status.Reason != "native:terminal" || len(status.Outputs) != 0 {
+				t.Fatalf("inconsistent image end was accepted: status=%+v err=%v", status, err)
+			}
+		})
 	}
 }
 

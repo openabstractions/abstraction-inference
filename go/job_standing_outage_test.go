@@ -130,7 +130,7 @@ func TestInferenceJobInitialClaimUsesKeeperLeaseDuration(t *testing.T) {
 	const ttl = 600 * time.Millisecond
 	e := &JobExecution{leaseTTL: ttl}
 	store := new(initialStandingClaim)
-	e.dispatch(t.Context(), store, &job.Record{ID: "standing-outage"}, new(sync.WaitGroup))
+	e.dispatch(t.Context(), store, &job.Record{ID: "standing-outage"}, new(sync.WaitGroup), nil)
 	if store.ttl != ttl {
 		t.Fatalf("initial claim TTL was %v, want keeper TTL %v", store.ttl, ttl)
 	}

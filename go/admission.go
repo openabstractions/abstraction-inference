@@ -2,9 +2,9 @@ package inference
 
 import (
 	"context"
-	"github.com/openabstractions/abstraction-identity/remote"
 	"time"
 
+	"github.com/openabstractions/abstraction-identity/remote"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
 	watch "github.com/openabstractions/abstraction-watch/go"
@@ -33,7 +33,7 @@ func WithAdmissionProfile(ctx context.Context, profile string) context.Context {
 // profile is the request's, which the hook reads by AdmissionProfile. The
 // typed outcome preserves authority refusal separately from a provider hook's
 // existing refusal-word mapping.
-func (p *Provider) admitModel(ctx context.Context, host *router.Host, profile, model string, subject *Subject, authority Subject, credential string) (*modelActivity, wire.StartOutcome, string) {
+func (p *Provider) admitModel(ctx context.Context, host *router.Host, profile, model string, authority Subject, credential string, op *operation) (_ *modelActivity, outcome wire.StartOutcome, reason string) {
 	if ctx.Err() != nil {
 		return nil, wire.StartOutcomeUnavailable, "caller"
 	}
@@ -46,13 +46,17 @@ func (p *Provider) admitModel(ctx context.Context, host *router.Host, profile, m
 	if host.Wire == router.WireRemote {
 		credential = ""
 	}
-	if refusal, err := p.standing(ctx, authority, host.Name, credential); err != nil {
+	if refusal, err := p.standing(ctx, authority, host, credential); err != nil {
 		return nil, wire.StartOutcomeUnavailable, "rights:unavailable"
 	} else if refusal != "" {
 		return nil, wire.StartOutcomeNotPermitted, refusal
 	}
-	if p.cfg.Admit == nil && subject == nil {
+	if p.cfg.Admit == nil && op == nil {
 		return nil, wire.StartOutcomeAccepted, ""
+	}
+	var subject *Subject
+	if op != nil {
+		subject = &op.subject
 	}
 	activity, reserveReason := p.reserveModelActivity(model, subject)
 	if activity == nil {
@@ -61,35 +65,43 @@ func (p *Provider) admitModel(ctx context.Context, host *router.Host, profile, m
 		}
 		return nil, wire.StartOutcomeUnavailable, reserveReason
 	}
+	admitted := false
+	defer func() {
+		if !admitted {
+			if refusal := p.releasePendingStart(op, activity); refusal != "" {
+				outcome, reason = wire.StartOutcomeNotPermitted, refusal
+			}
+		}
+	}()
 	if ctx.Err() != nil {
-		p.releaseModelActivity(activity)
 		return nil, wire.StartOutcomeUnavailable, "caller"
 	}
 	if p.ctx.Err() != nil {
-		p.releaseModelActivity(activity)
 		return nil, wire.StartOutcomeUnavailable, "provider:closed"
 	}
 	if reason, ok := p.admitHost(ctx, host, profile, model); !ok {
-		p.releaseModelActivity(activity)
 		return nil, admitStartOutcome(reason), reason
 	}
 	if ctx.Err() != nil {
-		p.releaseModelActivity(activity)
 		return nil, wire.StartOutcomeUnavailable, "caller"
 	}
 	if p.ctx.Err() != nil {
-		p.releaseModelActivity(activity)
 		return nil, wire.StartOutcomeUnavailable, "provider:closed"
 	}
-	// Readiness may wait without an operation for Recheck to observe. Read
-	// authority again before the caller can accept or send upstream work.
-	if refusal, err := p.standing(ctx, authority, host.Name, credential); err != nil {
-		p.releaseModelActivity(activity)
+	// The operation's authority and cancel function are sealed before the
+	// final decision. A committed edit now sees it in this set or in p.ops.
+	if op != nil {
+		p.mu.Lock()
+		p.pendingStarts[op] = struct{}{}
+		p.mu.Unlock()
+		p.wakeWatch()
+	}
+	if refusal, err := p.standing(ctx, authority, host, credential); err != nil {
 		return nil, wire.StartOutcomeUnavailable, "rights:unavailable"
 	} else if refusal != "" {
-		p.releaseModelActivity(activity)
 		return nil, wire.StartOutcomeNotPermitted, refusal
 	}
+	admitted = true
 	return activity, wire.StartOutcomeAccepted, ""
 }
 
@@ -130,12 +142,12 @@ const StartFailedPrefix = "start_failed:"
 type replyDeadlineKey struct{}
 
 // WithReplyDeadline names when the caller stops listening for this call's
-// answer, where the call's own context lives longer. A native frame carries
-// no client deadline: the endpoint's call context lasts its whole connection
-// budget, while every generated client gives Start the default call budget.
-// Admission hooks then answer by this deadline less admitReplyMargin (R28: a
-// launch wait ran to the connection budget, the client had hung up at five
-// seconds, and the client read the definite activating refusal as a lost call).
+// answer, where the call's own context lives longer: the frame's timeout_ms
+// (abstraction-ipc IPC-A1), or the default client budget for a frame that
+// carries none. Admission hooks answer by this deadline less
+// admitReplyMargin (R28: a launch wait ran to the connection budget, the
+// client had hung up, and the client read the definite activating refusal as
+// a lost call).
 func WithReplyDeadline(ctx context.Context, deadline time.Time) context.Context {
 	return context.WithValue(ctx, replyDeadlineKey{}, deadline)
 }
@@ -150,44 +162,189 @@ const admitReplyMargin = 1500 * time.Millisecond
 func (p *Provider) bindOperation(ctx context.Context, op *operation) {
 	if routeOf(ctx).name == RouteRemote || remote.ValidSubjectProgram(op.subject.Program) {
 		op.remoteValues = context.WithoutCancel(ctx)
+	} else {
+		op.peer = PeerFromContext(ctx)
 	}
 	if binding, pinned := ctx.Value(executionBindingKey{}).(ExecutionBinding); pinned {
 		op.bindingID = binding.BindingID
 	}
 }
 
-// admitOperationWithActivity transfers a pending model admission into the
-// operation map under the same lock. ActiveForModel therefore sees one or the
-// other without a gap while the operation begins.
-func (p *Provider) admitOperationWithActivity(ctx context.Context, op *operation, activity *modelActivity) (wire.StartOutcome, string) {
+// startAdmission owns an unaccepted Start's reservation, context and headers.
+// A successful transfer hands off the context and headers to the run.
+type startAdmission struct {
+	op       *operation
+	activity *modelActivity
+	headers  map[string]string
+	accepted bool
+}
+
+func (p *Provider) prepareStart(ctx context.Context, start *startAdmission, op *operation) context.Context {
+	p.bindOperation(ctx, op)
+	runCtx, cancel := context.WithCancel(p.ctx)
+	op.cancel = cancel
+	start.op = op
+	return runCtx
+}
+
+func (p *Provider) admitStart(ctx context.Context, start *startAdmission) (wire.StartOutcome, string) {
+	op := start.op
+	activity, outcome, reason := p.admitModel(ctx, op.host, op.profile, op.model, op.subject, op.credential, op)
+	start.activity = activity
+	return outcome, reason
+}
+
+func (p *Provider) releaseStart(start *startAdmission) {
+	if start.accepted {
+		return
+	}
+	if start.activity != nil {
+		p.releasePendingStart(start.op, start.activity)
+	}
+	if start.op != nil {
+		start.op.cancel()
+	}
+	clear(start.headers)
+}
+
+// releasePendingStart withdraws a Start and its reservation. An already
+// recorded pass refusal controls the reply even when the last check failed.
+func (p *Provider) releasePendingStart(op *operation, activity *modelActivity) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	var refusal string
+	if op != nil {
+		op.mu.Lock()
+		defer op.mu.Unlock()
+		refusal = op.stopReason
+		delete(p.pendingStarts, op)
+		op.pendingChat = nil
+	}
+	p.releaseModelActivityLocked(activity)
+	return refusal
+}
+
+// pendingStartOutcomeLocked checks the original caller and the pass's sealed
+// refusal. The caller holds p.mu followed by op.mu.
+func (p *Provider) pendingStartOutcomeLocked(ctx context.Context, op *operation) (wire.StartOutcome, string) {
+	if op.stopReason != "" {
+		return wire.StartOutcomeNotPermitted, op.stopReason
+	}
+	if outcome, reason := p.currentStartOutcome(ctx); outcome != wire.StartOutcomeAccepted {
+		return outcome, reason
+	}
+	if _, pending := p.pendingStarts[op]; !pending {
+		return wire.StartOutcomeUnavailable, "rights:unavailable"
+	}
+	return wire.StartOutcomeAccepted, ""
+}
+
+func (p *Provider) currentStartOutcome(ctx context.Context) (wire.StartOutcome, string) {
 	if ctx.Err() != nil {
 		return wire.StartOutcomeUnavailable, "caller"
 	}
 	if p.ctx.Err() != nil {
 		return wire.StartOutcomeUnavailable, "provider:closed"
 	}
+	return wire.StartOutcomeAccepted, ""
+}
+
+// admitOperationWithActivity transfers both the standing entry and model
+// reservation into the operation map with no gap. The run is then joinable.
+func (p *Provider) admitOperationWithActivity(ctx context.Context, op *operation, activity *modelActivity) (wire.StartOutcome, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if outcome, reason := p.pendingStartOutcomeLocked(ctx, op); outcome != wire.StartOutcomeAccepted {
+		return outcome, reason
+	}
 	active := 0
 	for _, existing := range p.ops {
-		if existing.subject == op.subject && !existing.isEnded() {
+		if existing != op && existing.subject == op.subject && existing.usesStartCapacity() {
 			active++
 		}
 	}
 	if active >= p.cfg.MaxOperations {
 		return wire.StartOutcomeExhausted, "capacity"
 	}
-	p.releaseModelActivityLocked(activity)
 	// The caller can observe only after admission returns its operation ID.
 	// Preserve started for wall metrics while arming idle at registration.
-	op.mu.Lock()
 	if p.observe == nil {
 		p.observe = watch.NewGate(watch.DefaultWaiters)
 	}
 	op.observe = p.observe
 	op.lastObserve = p.cfg.Now()
-	op.mu.Unlock()
-	p.ops[op.id] = op
-	p.runs.Add(1)
+	if outcome, reason := p.currentStartOutcome(ctx); outcome != wire.StartOutcomeAccepted {
+		return outcome, reason
+	}
+	delete(p.pendingStarts, op)
+	op.pendingChat = nil
+	p.releaseModelActivityLocked(activity)
+	if op.authorizing {
+		op.authorizing = false
+		op.chat3.windowCaller = nil
+	} else {
+		p.ops[op.id] = op
+		p.runs.Add(1)
+		p.wakeWatch()
+	}
 	return wire.StartOutcomeAccepted, ""
+}
+
+// finishDuplicateStart resolves an already-known chat@3 result without a run.
+// A pass's refusal of this pending Start still controls its own reply.
+func (p *Provider) finishDuplicateStart(ctx context.Context, start *startAdmission) (wire.StartOutcome, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	start.op.mu.Lock()
+	defer start.op.mu.Unlock()
+	outcome, reason := p.chatIdentityAdmissionLocked(ctx, start.op)
+	p.finishChat3StartLocked(start)
+	return outcome, reason
+}
+
+// finishChat3Rotation settles only the no-start capacity result. A stale plan
+// leaves the pending Start for ordinary history admission to evaluate again.
+func (p *Provider) finishChat3Rotation(ctx context.Context, start *startAdmission, plan *chat3Rotation, next *chat3Epoch) (bool, wire.StartOutcome, string) {
+	callerDone := ctx.Done()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	start.op.mu.Lock()
+	defer start.op.mu.Unlock()
+	if outcome, reason := p.chatIdentityAdmissionLocked(ctx, start.op); outcome != wire.StartOutcomeAccepted {
+		p.finishChat3StartLocked(start)
+		return true, outcome, reason
+	}
+	h := p.chat3History
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.canRotateLocked(plan) {
+		return false, wire.StartOutcomeAccepted, ""
+	}
+	// Close and a pass's stop serialize through the held locks. Check the
+	// caller again immediately before rotation without calling into its context.
+	select {
+	case <-callerDone:
+		p.finishChat3StartLocked(start)
+		return true, wire.StartOutcomeUnavailable, "caller"
+	default:
+	}
+	h.rotateLocked(next)
+	p.finishChat3StartLocked(start)
+	return true, wire.StartOutcomeAccepted, ""
+}
+
+func (p *Provider) chatIdentityAdmissionLocked(ctx context.Context, op *operation) (wire.StartOutcome, string) {
+	if op.authorizing {
+		return p.currentStartOutcome(ctx)
+	}
+	return p.pendingStartOutcomeLocked(ctx, op)
+}
+
+// finishChat3StartLocked withdraws this pending Start under p.mu and op.mu.
+func (p *Provider) finishChat3StartLocked(start *startAdmission) {
+	delete(p.pendingStarts, start.op)
+	p.releaseModelActivityLocked(start.activity)
+	start.activity = nil
 }

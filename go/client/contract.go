@@ -190,6 +190,25 @@ type LiveRequest = wire.LiveRequest
 type LiveTranscript = wire.LiveTranscript
 type LocalKey = wire.LocalKey
 type Message = wire.Message
+type OllamaChange = wire.OllamaChange
+type OllamaState = wire.OllamaState
+type OperatorObservation = wire.OperatorObservation
+type OperatorObservationOutcome = wire.OperatorObservationOutcome
+
+const OperatorObservationOutcomeChanged = wire.OperatorObservationOutcomeChanged
+const OperatorObservationOutcomeUnchanged = wire.OperatorObservationOutcomeUnchanged
+const OperatorObservationOutcomeGap = wire.OperatorObservationOutcomeGap
+const OperatorObservationOutcomeForbidden = wire.OperatorObservationOutcomeForbidden
+const OperatorObservationOutcomeUnavailable = wire.OperatorObservationOutcomeUnavailable
+const OperatorObservationOutcomeInvalid = wire.OperatorObservationOutcomeInvalid
+
+func OperatorObservationOutcomeValues() []OperatorObservationOutcome {
+	return wire.OperatorObservationOutcomeValues()
+}
+func ParseOperatorObservationOutcome(word string) (OperatorObservationOutcome, bool) {
+	return wire.ParseOperatorObservationOutcome(word)
+}
+
 type Options = wire.Options
 type PageOutcome = wire.PageOutcome
 
@@ -261,6 +280,7 @@ const ServiceErrorCodeUnknownVersion = wire.ServiceErrorCodeUnknownVersion
 const ServiceErrorCodeUnknownService = wire.ServiceErrorCodeUnknownService
 const ServiceErrorCodeUnknownMethod = wire.ServiceErrorCodeUnknownMethod
 const ServiceErrorCodeWrongMode = wire.ServiceErrorCodeWrongMode
+const ServiceErrorCodeInternal = wire.ServiceErrorCodeInternal
 
 func ServiceErrorCodeValues() []ServiceErrorCode { return wire.ServiceErrorCodeValues() }
 

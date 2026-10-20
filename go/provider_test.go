@@ -20,6 +20,7 @@ import (
 
 	identity "github.com/openabstractions/abstraction-identity"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-rights/go/service/enforce"
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
@@ -83,6 +84,137 @@ func TestEngineUnverifiedReasonUsesEligibleSnapshot(t *testing.T) {
 				t.Fatalf("unrelated or filtered cause escaped: %v %s", picked, reason)
 			}
 		})
+	}
+}
+
+func TestLocalHTTPRefusesChatAndImageBeforeAuthority(t *testing.T) {
+	host := router.OpenAICompatible("fixture-local", "https://engine.invalid", "/v1", []string{"fixture-model"})
+	host.Profiles = []string{router.ProfileChat, router.ProfileImage}
+	for _, tc := range []struct {
+		name    string
+		factory func(context.Context, *router.Host) (*http.Client, error)
+	}{
+		{name: "absent"},
+		{name: "refused", factory: func(context.Context, *router.Host) (*http.Client, error) { return nil, identity.ErrNotProven }},
+		{name: "implicit transport", factory: func(context.Context, *router.Host) (*http.Client, error) { return &http.Client{}, nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := []Record{}
+			p, err := New(Config{Router: router.New(host), LocalHTTP: tc.factory,
+				HTTP: &http.Client{Transport: imageRoundTrip(func(*http.Request) (*http.Response, error) {
+					t.Fatal("local call reached hosted HTTP")
+					return nil, identity.ErrNotProven
+				})}, Decide: func(context.Context, Subject, string, string) (string, error) {
+					t.Fatal("unverified engine reached rights")
+					return "unavailable", nil
+				}, Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
+					t.Fatal("unverified engine reached credentials")
+					return nil, "unavailable"
+				}, Record: func(record Record) { records = append(records, record) }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			chat := wire.Request{Model: "fixture-model", Messages: []wire.Message{{Role: wire.RoleUser, Parts: []wire.Part{{Kind: wire.PartKindText, Text: "hello"}}}}}
+			image := wire.ImageRequest{Model: "fixture-model", Mode: wire.ImageModeGenerate, Prompt: "a small lighthouse", Size: "1024x1024", Count: 1}
+			want := "engine:unverified:fixture-local"
+			if a := p.Start(t.Context(), caller, chat); a.Outcome != wire.StartOutcomeNoHost || a.Reason != want {
+				t.Fatalf("chat admission: %+v", a)
+			}
+			if a := p.StartImage(t.Context(), caller, image); a.Outcome != wire.StartOutcomeNoHost || a.Reason != want {
+				t.Fatalf("image admission: %+v", a)
+			}
+			if len(records) != 2 || records[0].Reason != want || records[1].Reason != want {
+				t.Fatalf("refusal records: %+v", records)
+			}
+		})
+	}
+}
+
+func TestChatAdmissionKeepsCompleteWithSelectedHostBinding(t *testing.T) {
+	const name, model = "fixture-host", "fixture-model"
+	selected := router.OpenAICompatible(name, "https://local.fixture.invalid", "/v1", []string{model})
+	selected.BindingID = "fixture-binding"
+	replacement := router.OpenAICompatible(name, "https://other.fixture.invalid", "/v1", []string{model})
+	replacement.BindingID = "replacement-binding"
+	routes := router.NewWithHTTPClient(&http.Client{Transport: imageRoundTrip(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("fixture declines router discovery")
+	})}, selected)
+	var decisions, sends atomic.Int64
+	upstream := &http.Client{Transport: imageRoundTrip(func(*http.Request) (*http.Response, error) {
+		sends.Add(1)
+		return nil, errors.New("fixture rejects upstream work")
+	})}
+	p, err := New(Config{Router: routes, LocalHTTP: func(context.Context, *router.Host) (*http.Client, error) { return upstream, nil },
+		Decide: func(ctx context.Context, subject Subject, action, resource string) (string, error) {
+			decisions.Add(1)
+			if subject != caller || action != ActionComplete || resource != ResourceHost(name) {
+				t.Fatalf("unexpected decision target: %+v %q %q", subject, action, resource)
+			}
+			if binding, ok := enforce.ExpectedHostBinding(ctx, name); !ok || binding != selected.BindingID {
+				t.Fatalf("the decision lost the selected host binding: %q, %t", binding, ok)
+			}
+			// A replacement published during the decision cannot supply the
+			// prior destination's permission.
+			routes.SetHosts(replacement)
+			return "permitted", nil
+		},
+		Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
+			t.Error("changed route reached credentials")
+			return nil, "unavailable"
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	req := wire.Request{Model: model, Messages: []wire.Message{{Role: wire.RoleUser, Parts: []wire.Part{{Kind: wire.PartKindText, Text: "hello"}}}}}
+	if got := p.Start(t.Context(), caller, req); got.Outcome != wire.StartOutcomeUnavailable || got.Reason != "rights:unavailable" || got.Operation != "" {
+		t.Fatalf("changed route admission: %+v", got)
+	}
+	if decisions.Load() != 1 || sends.Load() != 0 {
+		t.Fatalf("changed route decisions=%d sends=%d", decisions.Load(), sends.Load())
+	}
+}
+
+func TestLocalHTTPUsesAdmittedPlacementAndPreservesRequestDeadline(t *testing.T) {
+	local := router.OpenAICompatible("local", "https://engine.invalid", "/v1", nil)
+	hosted := router.NewHosted("hosted", "http://127.0.0.1:1", router.WireOpenAICompatible, "fixture-credential")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	calls := 0
+	verified := &http.Client{Timeout: time.Millisecond, Transport: imageRoundTrip(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if got, ok := req.Context().Deadline(); !ok || !got.Equal(deadline) {
+			t.Fatalf("request deadline: %v, want %v", got, deadline)
+		}
+		return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": {"/next"}}, Body: http.NoBody}, nil
+	})}
+	hostedClient := &http.Client{Timeout: time.Minute}
+	p := &Provider{hostedHTTP: hostedClient, cfg: Config{LocalHTTP: func(gotCtx context.Context, gotHost *router.Host) (*http.Client, error) {
+		if gotCtx != ctx || gotHost != local {
+			t.Fatalf("local client requested for %v %v", gotCtx, gotHost)
+		}
+		return verified, nil
+	}}}
+	if client, reason := p.admittedHTTP(ctx, hosted, false); client == nil || client == hostedClient || client.Timeout != hostedClient.Timeout || reason != "" {
+		t.Fatalf("hosted client: %p %q", client, reason)
+	}
+	client, reason := p.admittedHTTP(ctx, local, false)
+	if client == nil || reason != "" {
+		t.Fatalf("local client: %p %q", client, reason)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, local.Base, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if calls != 1 || response.StatusCode != http.StatusTemporaryRedirect || verified.Timeout != time.Millisecond {
+		t.Fatalf("redirect or timeout policy changed: %d, %d, %s", calls, response.StatusCode, verified.Timeout)
 	}
 }
 
@@ -186,11 +318,21 @@ type logged struct {
 	method, path string
 	header       http.Header
 	body         string
+	connection   uint64
+	protocol     string
+	close        bool
 }
+
+type upstreamConnectionKey struct{}
 
 func newUpstream(t *testing.T) *upstream {
 	u := &upstream{t: t, chunks: []string{"Hel", "lo", "!"}, input: 7, output: 3, closed: make(chan time.Time, 4), interval: 20 * time.Millisecond}
-	u.server = httptest.NewServer(http.HandlerFunc(u.serve))
+	var connections atomic.Uint64
+	u.server = httptest.NewUnstartedServer(http.HandlerFunc(u.serve))
+	u.server.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+		return context.WithValue(ctx, upstreamConnectionKey{}, connections.Add(1))
+	}
+	u.server.Start()
 	t.Cleanup(u.server.Close)
 	return u
 }
@@ -213,8 +355,10 @@ func (u *upstream) posts() []logged {
 
 func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	connection, _ := r.Context().Value(upstreamConnectionKey{}).(uint64)
 	u.mu.Lock()
-	u.log = append(u.log, logged{method: r.Method, path: r.URL.Path, header: r.Header.Clone(), body: string(body)})
+	u.log = append(u.log, logged{method: r.Method, path: r.URL.Path, header: r.Header.Clone(), body: string(body),
+		connection: connection, protocol: r.Proto, close: r.Close})
 	u.mu.Unlock()
 	authorized := r.Header.Get("Authorization") == "Bearer "+secret || r.Header.Get("x-api-key") == secret || r.Header.Get("xi-api-key") == secret
 	if !authorized {
@@ -489,6 +633,9 @@ func setup(t *testing.T, kind string, tune func(*Config)) *fixture {
 	if tune != nil {
 		tune(&cfg)
 	}
+	if cfg.LocalHTTP == nil {
+		cfg.LocalHTTP = fixtureEngineHTTP(cfg.HTTP)
+	}
 	p, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -498,6 +645,19 @@ func setup(t *testing.T, kind string, tune func(*Config)) *fixture {
 	t.Cleanup(func() { p.Close() })
 	f.provider = p
 	return f
+}
+
+// fixtureEngineHTTP supplies explicitly held in-process test transports.
+// Installed engine composition uses its native connection verifier.
+func fixtureEngineHTTP(client *http.Client) func(context.Context, *router.Host) (*http.Client, error) {
+	if client == nil {
+		client = &http.Client{}
+	}
+	fixture := *client
+	if fixture.Transport == nil {
+		fixture.Transport = http.DefaultTransport
+	}
+	return func(context.Context, *router.Host) (*http.Client, error) { return &fixture, nil }
 }
 
 func hostedRequest(credential string) wire.Request {
@@ -830,7 +990,7 @@ func TestAnObserverInFlightKeepsTheOperationAlive(t *testing.T) {
 		t.Fatal("an observed operation was closed as idle")
 	default:
 	}
-	c := f.provider.Cancel(caller, a.Operation)
+	c := f.provider.Cancel(context.Background(), caller, a.Operation)
 	if c.Outcome != wire.CancelOutcomeCancelled || c.ReplyOutcome == nil || *c.ReplyOutcome != wire.ReplyOutcomeCancelled {
 		t.Fatalf("cancel %+v", c)
 	}
@@ -839,7 +999,7 @@ func TestAnObserverInFlightKeepsTheOperationAlive(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancel left the upstream open")
 	}
-	c = f.provider.Cancel(caller, a.Operation)
+	c = f.provider.Cancel(context.Background(), caller, a.Operation)
 	if c.Outcome != wire.CancelOutcomeEnded || *c.ReplyOutcome != wire.ReplyOutcomeCancelled {
 		t.Fatalf("second cancel %+v", c)
 	}
@@ -1127,7 +1287,7 @@ func TestOperationsAreVisibleOnlyToTheirCaller(t *testing.T) {
 	if page := f.provider.Observe(context.Background(), stranger, a.Operation, 0, 1, 1024, 0); page.Outcome != wire.PageOutcomeUnknown {
 		t.Fatalf("stranger observe %+v", page)
 	}
-	if c := f.provider.Cancel(stranger, a.Operation); c.Outcome != wire.CancelOutcomeUnknown {
+	if c := f.provider.Cancel(context.Background(), stranger, a.Operation); c.Outcome != wire.CancelOutcomeUnknown {
 		t.Fatalf("stranger cancel %+v", c)
 	}
 	if page := f.provider.Observe(context.Background(), Subject{}, a.Operation, 0, 1, 1024, 0); page.Outcome != wire.PageOutcomeForbidden {

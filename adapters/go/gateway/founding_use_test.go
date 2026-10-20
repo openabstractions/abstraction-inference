@@ -214,6 +214,9 @@ func (f *foundingUse) open(t *testing.T) *foundingUse {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { provider.Close() })
+	if err := provider.BindChatV3LogicalOwner("gateway-test"); err != nil {
+		t.Fatal(err)
+	}
 	subject := inference.Subject{Account: account(t), Program: program}
 	window, err := Listen("127.0.0.1:0", Config{Chat: provider, Account: subject.Account, Record: record, OnError: logf,
 		Bind: func(net.Conn, time.Time) (Bound, error) { return fixedBound{subject}, nil },
@@ -307,8 +310,9 @@ func TestFoundingUseDeepseekReasonerWithToolsThroughTheGateway(t *testing.T) {
 	var completion struct {
 		Choices []struct {
 			Message struct {
-				Content   *string          `json:"content"`
-				ToolCalls []map[string]any `json:"tool_calls"`
+				Content          *string          `json:"content"`
+				ReasoningContent string           `json:"reasoning_content"`
+				ToolCalls        []map[string]any `json:"tool_calls"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -320,8 +324,10 @@ func TestFoundingUseDeepseekReasonerWithToolsThroughTheGateway(t *testing.T) {
 	if choice.FinishReason != "tool_calls" || len(choice.Message.ToolCalls) != 1 || choice.Message.ToolCalls[0]["id"] != "call_00_riga" {
 		t.Fatalf("turn 1 reply %s", answer)
 	}
-	if strings.Contains(answer, "get_weather for Riga") {
-		t.Fatalf("reasoning reached the client as answer text: %s", answer)
+	// The reasoning reaches the client as reasoning_content, never as
+	// answer text (INF-Q8).
+	if choice.Message.Content != nil || !strings.Contains(choice.Message.ReasoningContent, "get_weather for Riga") {
+		t.Fatalf("reasoning in turn 1 reply %s", answer)
 	}
 
 	// Turn 2, streaming: the client sends the call back without
@@ -510,6 +516,7 @@ func TestFirstSpendQuestionHoldsTheCallUntilAnswered(t *testing.T) {
 // question when ask is set, and answers every later admission unavailable
 // with reason "second-admission".
 type heldProvider struct {
+	nopChat
 	ask      bool
 	attempts int
 }
@@ -524,20 +531,18 @@ func (p *heldProvider) admit(ctx context.Context) wire.Admission {
 	}
 	return wire.Admission{Outcome: wire.StartOutcomeUnavailable, Reason: "second-admission"}
 }
-func (p *heldProvider) Start(ctx context.Context, _ inference.Subject, _ wire.Request) wire.Admission {
-	return p.admit(ctx)
+func (p *heldProvider) StartV3(ctx context.Context, _ inference.Subject, _ wire.RequestV3) wire.ChatAdmission {
+	a := p.admit(ctx)
+	outcome, _ := wire.ParseChatStartOutcome(a.Outcome.String())
+	return wire.ChatAdmission{Outcome: outcome, Reason: a.Reason}
 }
-func (*heldProvider) Observe(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.DeltaPage {
-	return wire.DeltaPage{}
-}
-func (*heldProvider) Cancel(inference.Subject, string) wire.Cancellation { return wire.Cancellation{} }
 func (p *heldProvider) StartImage(ctx context.Context, _ inference.Subject, _ wire.ImageRequest) wire.Admission {
 	return p.admit(ctx)
 }
 func (*heldProvider) ObserveImage(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.DeltaPage {
 	return wire.DeltaPage{}
 }
-func (*heldProvider) CancelImage(inference.Subject, string) wire.Cancellation {
+func (*heldProvider) CancelImage(context.Context, inference.Subject, string) wire.Cancellation {
 	return wire.Cancellation{}
 }
 func (p *heldProvider) StartSpeech(ctx context.Context, _ inference.Subject, _ wire.SpeechRequest) wire.Admission {
@@ -546,7 +551,7 @@ func (p *heldProvider) StartSpeech(ctx context.Context, _ inference.Subject, _ w
 func (*heldProvider) ObserveSpeech(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.DeltaPage {
 	return wire.DeltaPage{}
 }
-func (*heldProvider) CancelSpeech(inference.Subject, string) wire.Cancellation {
+func (*heldProvider) CancelSpeech(context.Context, inference.Subject, string) wire.Cancellation {
 	return wire.Cancellation{}
 }
 func (p *heldProvider) StartTranscription(ctx context.Context, _ inference.Subject, _ wire.TranscriptionRequest) wire.Admission {
@@ -555,7 +560,7 @@ func (p *heldProvider) StartTranscription(ctx context.Context, _ inference.Subje
 func (*heldProvider) ObserveTranscription(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.DeltaPage {
 	return wire.DeltaPage{}
 }
-func (*heldProvider) CancelTranscription(inference.Subject, string) wire.Cancellation {
+func (*heldProvider) CancelTranscription(context.Context, inference.Subject, string) wire.Cancellation {
 	return wire.Cancellation{}
 }
 func (p *heldProvider) Embed(ctx context.Context, _ inference.Subject, _ wire.EmbedRequest) wire.Embeddings {
@@ -580,7 +585,7 @@ func (*heldProvider) ObserveLive(context.Context, inference.Subject, string, int
 func (*heldProvider) CommitLive(context.Context, inference.Subject, string) wire.LiveInputResult {
 	return wire.LiveInputResult{}
 }
-func (*heldProvider) CancelLive(inference.Subject, string) wire.Cancellation {
+func (*heldProvider) CancelLive(context.Context, inference.Subject, string) wire.Cancellation {
 	return wire.Cancellation{}
 }
 
@@ -625,6 +630,17 @@ func TestEveryRouteHoldsAQuestionedRefusalThroughTheWindow(t *testing.T) {
 		}},
 		{"realtime", func(w *Window, rw http.ResponseWriter, b Bound) {
 			w.openAIRealtime(rw, httptest.NewRequest(http.MethodGet, "/v1/realtime?model=gpt-realtime", nil), b, Grant{Credential: "openai"})
+		}},
+		// The keyless Ollama routes ask on first use for the bound program
+		// as the /v1 routes do (ruling 2026-11-24 item 39).
+		{"ollama chat", func(w *Window, rw http.ResponseWriter, b Bound) {
+			w.ollamaChat(rw, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false}`)), b, Grant{})
+		}},
+		{"ollama generate", func(w *Window, rw http.ResponseWriter, b Bound) {
+			w.ollamaGenerate(rw, httptest.NewRequest(http.MethodPost, "/api/generate", strings.NewReader(`{"model":"m","prompt":"hi"}`)), b, Grant{})
+		}},
+		{"ollama embed", func(w *Window, rw http.ResponseWriter, b Bound) {
+			w.ollamaEmbed(rw, httptest.NewRequest(http.MethodPost, "/api/embed", strings.NewReader(`{"model":"e","input":"hi"}`)), b, Grant{})
 		}},
 	}
 	cases := []struct {
@@ -678,6 +694,21 @@ func TestEveryRouteHoldsAQuestionedRefusalThroughTheWindow(t *testing.T) {
 	}
 }
 
+// refreshedUploadBound supplies a new in-memory peer at the next recheck.
+// The fixture only observes which pointer reaches the store and pending check.
+type refreshedUploadBound struct {
+	fixedBound
+	peer, next *identity.Peer
+}
+
+func (b *refreshedUploadBound) Peer() *identity.Peer { return b.peer }
+func (b *refreshedUploadBound) Recheck() error {
+	if b.next != nil {
+		b.peer, b.next = b.next, nil
+	}
+	return nil
+}
+
 // An upload the store refuses for want of its input profile holds the call
 // for the input question the store raised, inside the same hold as the start
 // (INF-W10): an Allow stores the upload and starts the request once; no
@@ -685,15 +716,16 @@ func TestEveryRouteHoldsAQuestionedRefusalThroughTheWindow(t *testing.T) {
 // (INF-W11) and starts nothing.
 func TestUploadStoreHoldsForItsInputQuestion(t *testing.T) {
 	subject := inference.Subject{Account: "account", Program: "/apps/uploader"}
+	extension := inference.BrowserExtension{Origin: "chrome-extension://fixture", Name: "fixture"}
 	type uploadRoute struct {
 		name   string
 		chat   Chat
-		call   func(w *Window, rw http.ResponseWriter)
+		call   func(w *Window, rw http.ResponseWriter, b Bound)
 		starts func() int
 	}
 	image := &fakeImage{}
 	transcriber := &fakeTranscriber{}
-	routes := []uploadRoute{{"image edit", image, func(w *Window, rw http.ResponseWriter) {
+	routes := []uploadRoute{{"image edit", image, func(w *Window, rw http.ResponseWriter, b Bound) {
 		*image = fakeImage{}
 		var body bytes.Buffer
 		mw := multipart.NewWriter(&body)
@@ -705,31 +737,46 @@ func TestUploadStoreHoldsForItsInputQuestion(t *testing.T) {
 		_ = mw.Close()
 		r := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
 		r.Header.Set("Content-Type", mw.FormDataContentType())
-		w.openAIImageEdit(rw, r, fixedBound{subject}, Grant{})
+		w.openAIImageEdit(rw, r.WithContext(inference.WithExtension(r.Context(), extension)), b, Grant{})
 	}, func() int {
 		if image.request.Mode == wire.ImageModeEdit {
 			return 1
 		}
 		return 0
-	}}, {"transcription", transcriber, func(w *Window, rw http.ResponseWriter) {
+	}}, {"transcription", transcriber, func(w *Window, rw http.ResponseWriter, b Bound) {
 		transcriber.starts = 0
 		r, _ := multipartAudio(t)
-		w.openAITranscription(rw, r, fixedBound{subject}, Grant{})
+		w.openAITranscription(rw, r.WithContext(inference.WithExtension(r.Context(), extension)), b, Grant{})
 	}, func() int { return transcriber.starts }}}
 	for _, route := range routes {
 		for _, allow := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/allow=%v", route.name, allow), func(t *testing.T) {
 				stores, awaits := 0, 0
 				granted := false
+				firstPeer, currentPeer := new(identity.Peer), new(identity.Peer)
+				binding := &refreshedUploadBound{fixedBound: fixedBound{subject}, peer: firstPeer}
+				var firstAsked *inference.Asked
 				w := &Window{cfg: Config{Chat: route.chat,
 					StoreContent: func(ctx context.Context, got inference.Subject, _ string, _ []byte) inference.ContentOutcome {
 						stores++
 						if got != subject {
 							t.Errorf("stored for %+v", got)
 						}
+						if got, ok := inference.ExtensionFromContext(ctx); !ok || got != extension {
+							t.Errorf("store attempt %d carried extension %+v", stores, got)
+						}
+						peer := inference.PeerFromContext(ctx)
+						asked := inference.AskedFrom(ctx)
 						if !granted {
-							inference.AskedFrom(ctx).Add("q-input")
+							if peer != firstPeer || asked == nil {
+								t.Error("first store attempt lacked its connection or collector")
+							}
+							firstAsked = asked
+							asked.Add("q-input")
 							return inference.ContentForbidden
+						}
+						if peer != currentPeer || asked == nil || asked == firstAsked || len(asked.IDs()) != 0 {
+							t.Error("retried store attempt lacked its current connection or a fresh collector")
 						}
 						return inference.ContentResolved
 					},
@@ -742,12 +789,18 @@ func TestUploadStoreHoldsForItsInputQuestion(t *testing.T) {
 							t.Errorf("held on %v", ids)
 						}
 						granted = allow
+						binding.next = currentPeer
 						return allow
 					},
-					Pending: func(_ context.Context, _ inference.Subject, ids []string) []string { return ids },
+					Pending: func(ctx context.Context, _ inference.Subject, ids []string) []string {
+						if inference.PeerFromContext(ctx) != currentPeer {
+							t.Error("pending check used an earlier connection")
+						}
+						return ids
+					},
 				}}
 				rw := httptest.NewRecorder()
-				route.call(w, rw)
+				route.call(w, rw, binding)
 				if awaits != 1 {
 					t.Fatalf("held %d times, want once", awaits)
 				}

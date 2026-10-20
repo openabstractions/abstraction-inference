@@ -68,6 +68,7 @@ func imageFieldsFixture(t *testing.T, declare bool, fields func(map[string]strin
 			return fields(values)
 		}
 	}
+	cfg.LocalHTTP = fixtureEngineHTTP(server.Client())
 	p, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)

@@ -5,11 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
-	"runtime"
 	"testing"
 	"time"
 
-	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
@@ -24,6 +22,10 @@ type lyingSpeech struct {
 
 func (l lyingSpeech) Start(wire.SpeechRequest) (wire.Admission, error) {
 	return wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: "leaf-op", Host: "leaf", Model: "fixture-voice"}, nil
+}
+
+func (l lyingSpeech) StartByPolicy(string, wire.SpeechRequest) (wire.Admission, error) {
+	return wire.Admission{Outcome: wire.StartOutcomeUnavailable, Reason: "selection:unavailable"}, nil
 }
 
 func (l lyingSpeech) Observe(_ string, cursor, _, _, _ int64) (wire.DeltaPage, error) {
@@ -42,14 +44,14 @@ func (lyingSpeech) Cancel(string) (wire.Cancellation, error) {
 // native transport, as nativeEmbedFixture serves embed@1.
 func nativeSpeechFixture(t *testing.T, handler wire.Speech) *router.Host {
 	t.Helper()
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoint := listen.Endpoint("inf-speech-" + fixtureSuffix())
+	endpoint := nativeFixtureEndpoint(t, "inf-speech-"+fixtureSuffix())
 	l, err := listen.ListenFramed(endpoint, listen.Program)
 	if err != nil {
 		t.Fatal(err)

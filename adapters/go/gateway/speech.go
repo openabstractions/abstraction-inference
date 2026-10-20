@@ -109,11 +109,11 @@ func (w *Window) openAISpeech(rw http.ResponseWriter, r *http.Request, b Bound, 
 	for cursor := int64(0); ; {
 		page := provider.ObserveSpeech(r.Context(), b.Subject(), a.Operation, cursor, 256, 65536, 25000)
 		if r.Context().Err() != nil {
-			provider.CancelSpeech(b.Subject(), a.Operation)
+			provider.CancelSpeech(r.Context(), b.Subject(), a.Operation)
 			return
 		}
 		if page.Outcome != wire.PageOutcomePage {
-			provider.CancelSpeech(b.Subject(), a.Operation)
+			provider.CancelSpeech(r.Context(), b.Subject(), a.Operation)
 			if !wrote {
 				writeError(rw, http.StatusServiceUnavailable, "unavailable", "observe: "+page.Outcome.String())
 			}
@@ -122,7 +122,7 @@ func (w *Window) openAISpeech(rw http.ResponseWriter, r *http.Request, b Bound, 
 		for _, d := range page.Deltas {
 			if d.Audio != nil {
 				if _, err := rw.Write(d.Audio.Data); err != nil {
-					provider.CancelSpeech(b.Subject(), a.Operation)
+					provider.CancelSpeech(r.Context(), b.Subject(), a.Operation)
 					return
 				}
 				wrote = true
@@ -138,7 +138,7 @@ func (w *Window) openAISpeech(rw http.ResponseWriter, r *http.Request, b Bound, 
 			}
 		}
 		if page.AtEnd {
-			provider.CancelSpeech(b.Subject(), a.Operation)
+			provider.CancelSpeech(r.Context(), b.Subject(), a.Operation)
 			if !wrote {
 				writeError(rw, http.StatusServiceUnavailable, "unavailable", "observe: missing terminal reply")
 			}

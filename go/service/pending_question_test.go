@@ -2,12 +2,10 @@ package service
 
 import (
 	"context"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
-	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
@@ -18,7 +16,7 @@ import (
 // not_granted and raises the question q-pending.
 func pendingHost(t *testing.T, configure func(*Host)) string {
 	t.Helper()
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	upstream, _, _ := fakeUpstream(t, false)
@@ -68,7 +66,7 @@ func TestNativePendingQuestionRefusesWithinDefaultBudget(t *testing.T) {
 				}
 			})
 			started := time.Now()
-			v, err := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Timeout: listen.DefaultFrameTimeout}).Start(request())
+			v, err := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint), Timeout: listen.DefaultFrameTimeout}).Start(request())
 			if err != nil {
 				t.Fatalf("client with the default budget: %v after %v", err, time.Since(started))
 			}
@@ -87,7 +85,7 @@ func TestNativeAnsweredQuestionIsNotNamed(t *testing.T) {
 	endpoint := pendingHost(t, func(h *Host) {
 		h.PendingQuestions = func(context.Context, inference.Subject, []string) ([]string, error) { return nil, nil }
 	})
-	v, err := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Timeout: listen.DefaultFrameTimeout}).Start(request())
+	v, err := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint), Timeout: listen.DefaultFrameTimeout}).Start(request())
 	if err != nil || v.Outcome != wire.StartOutcomeNotPermitted || v.Reason != "rights:not_granted" {
 		t.Fatalf("refusal %+v %v", v, err)
 	}

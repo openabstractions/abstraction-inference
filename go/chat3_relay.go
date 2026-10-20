@@ -40,6 +40,10 @@ func (p *Provider) relayChat3(ctx context.Context, op *operation, legacy wire.Re
 	var ok bool
 	if op.host.Wire == router.WireRemote {
 		transport, ok = op.host.RemoteTransport()
+	} else if op.chat3.activation != nil {
+		if pinned := op.chat3.activationTransport; pinned != nil {
+			transport, ok = *pinned, true
+		}
 	} else {
 		transport, ok = op.host.NativeTransport()
 	}
@@ -97,6 +101,11 @@ func (p *Provider) runChat3Relay(ctx context.Context, op *operation, legacy wire
 	op.mu.Unlock()
 	a, err := client(ctx).Start(forwarded)
 	if err != nil {
+		if service, ok := err.(*wire.ServiceError); ok && service != nil && op.host.Wire == router.WireNative {
+			op.mu.Lock()
+			op.chat3.nativeStartError = service.Code
+			op.mu.Unlock()
+		}
 		return failed(wire.ReplyOutcomeUnavailable, remoteRequestReason(err))
 	}
 	if a.Outcome != wire.ChatStartOutcomeAccepted {
@@ -155,10 +164,6 @@ func (p *Provider) runChat3Relay(ctx context.Context, op *operation, legacy wire
 			}
 		}
 		cursor = page.Next
-		if len(page.Events) == 0 && !idleRelay(ctx) {
-			cancel()
-			return failed(wire.ReplyOutcomeCancelled, "caller")
-		}
 	}
 }
 

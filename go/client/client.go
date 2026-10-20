@@ -30,9 +30,6 @@ const callMargin = 5 * time.Second
 // Chat calls abstraction.inference/chat@1.
 type Chat struct{ transport listen.FrameClient }
 
-// New binds an explicit endpoint.
-func New(endpoint string) *Chat { return NewWithTransport(listen.FrameClient{Endpoint: endpoint}) }
-
 // NewWithTransport retains the caller's endpoint, server trust and limits.
 func NewWithTransport(transport listen.FrameClient) *Chat {
 	return &Chat{transport: transport.WithDefaults(callMargin, 1<<20)}

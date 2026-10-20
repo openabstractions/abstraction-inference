@@ -2,11 +2,9 @@ package service
 
 import (
 	"context"
-	"runtime"
 	"sync"
 	"testing"
 
-	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
@@ -20,7 +18,7 @@ import (
 // declared credential: complete is decided for that server, and its refusal
 // is the one that asks the person.
 func TestNativeHostedCallWithoutCredentialNameReachesTheDeclaredServer(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	for name, placement := range map[string]inference.ExecutionPlacement{"remote endpoint": inference.ExecutionRemote, "any endpoint": inference.ExecutionAny} {
@@ -56,7 +54,7 @@ func TestNativeHostedCallWithoutCredentialNameReachesTheDeclaredServer(t *testin
 			t.Cleanup(func() { stop(); <-done; provider.Close() })
 			q := request()
 			q.Credential = ""
-			a, err := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Timeout: listen.DefaultFrameTimeout}).Start(q)
+			a, err := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint), Timeout: listen.DefaultFrameTimeout}).Start(q)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -74,7 +72,7 @@ func TestNativeHostedCallWithoutCredentialNameReachesTheDeclaredServer(t *testin
 
 // A local-only endpoint still never reaches a hosted server.
 func TestLocalEndpointKeepsHostedServersOut(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	upstream, _, _ := fakeUpstream(t, false)
@@ -104,7 +102,7 @@ func TestLocalEndpointKeepsHostedServersOut(t *testing.T) {
 	t.Cleanup(func() { stop(); <-done; provider.Close() })
 	q := request()
 	q.Credential = ""
-	a, err := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Timeout: listen.DefaultFrameTimeout}).Start(q)
+	a, err := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint), Timeout: listen.DefaultFrameTimeout}).Start(q)
 	if err != nil || a.Outcome != wire.StartOutcomeNoHost {
 		t.Fatalf("admission %+v %v", a, err)
 	}

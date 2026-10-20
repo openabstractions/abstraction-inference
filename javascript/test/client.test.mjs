@@ -3,7 +3,7 @@ import test from 'node:test';
 import {readFileSync} from 'node:fs';
 import {FoldV3, ChatV3, ChatV3Session, ChatStartOutcome, ChatGuarantee} from '../index.js';
 import {decodeChatEvent, decodeRequestV3, encodeRequestV3} from '../js/abstraction/inference/api/index.mjs';
-import {Chat, PartKind, Role, chatV2Contract, resolveInferenceV2} from '../index.js';
+import {Chat, PartKind, Role, inferenceChatContract, inferenceChatV2Contract, resolveInferenceChat, resolveInferenceChatV2} from '../index.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -102,16 +102,16 @@ class ScriptedV2Binding {
     if (call.method === 'Start') {
       return reply('Start', {outcome: 'accepted', reason: '', operation: 'policy-operation', host: 'actual-host',
         model: 'actual-model', retention_ms: 60000, idle_ms: 10000, retained_deltas: 16,
-        preferred_model: 'preferred-model', selection_reason: 'preferred'}, chatV2Contract);
+        preferred_model: 'preferred-model', selection_reason: 'preferred'}, inferenceChatV2Contract);
     }
     if (call.method === 'Observe') {
       if (this.state.pages.length === 0 && this.state.observeError) throw this.state.observeError;
-      return reply('Observe', this.state.pages.shift(), chatV2Contract);
+      return reply('Observe', this.state.pages.shift(), inferenceChatV2Contract);
     }
     if (call.method === 'Cancel') {
       this.state.cancelCount++;
       this.state.resolveCancelled?.();
-      return reply('Cancel', {outcome: 'cancelled'}, chatV2Contract);
+      return reply('Cancel', {outcome: 'cancelled'}, inferenceChatV2Contract);
     }
     throw new Error(`unexpected chat@2 ${call.method}`);
   }
@@ -135,8 +135,8 @@ function policyRequest() {
 }
 
 async function v2Chat(state, abortSignal) {
-  return resolveInferenceV2({async resolveService(contract, options) {
-    assert.equal(contract, chatV2Contract);
+  return resolveInferenceChatV2({async resolveService(contract, options) {
+    assert.equal(contract, inferenceChatV2Contract);
     assert.equal(options.scope, 'local');
     return new ScriptedV2Binding(state, {cancellation: abortSignal ?? null});
   }}, {scope: 'local'});
@@ -155,10 +155,10 @@ test('caller guarantees use the generated additive method once and never retry u
         assert.deepEqual(args.request.content.guarantees, []);
         if (unsupported) throw new Error('unknown_method: StartWithGuarantees');
         return reply(call.method, {outcome: 'no_host', reason: 'selection:placement', operation: '', host: '', model: '',
-          retention_ms: 0, idle_ms: 0, retained_deltas: 0, preferred_model: ''}, chatV2Contract);
+          retention_ms: 0, idle_ms: 0, retained_deltas: 0, preferred_model: ''}, inferenceChatV2Contract);
       },
     };
-    const chat = await resolveInferenceV2({async resolveService() { return binding; }});
+    const chat = await resolveInferenceChatV2({async resolveService() { return binding; }});
     if (unsupported) await assert.rejects(chat.startStream(policyRequest(), ['local-only']), /unknown_method/);
     else assert.equal((await chat.startStream(policyRequest(), ['local-only'])).admission.reason, 'selection:placement');
     assert.equal(calls.length, 1);
@@ -242,4 +242,28 @@ test('chat@2 partial output followed by an observe error keeps one admission and
   await state.cancelled;
   assert.equal(state.calls.filter((method) => method === 'Start').length, 1);
   assert.equal(state.cancelCount, 1);
+});
+
+// RULINGS-2026-11-24-generated-only-2.md, 1: resolveInferenceChat returns the
+// Chat, whose observe bounds each call by the call budget plus its wait; a
+// 30 s wait gets more than 35 s, a call that does not wait 5 s.
+test('resolveInferenceChat returns a Chat whose observe call covers its wait', async () => {
+  const deadlines = [];
+  const binding = {
+    withCallDeadline(deadline) { deadlines.push(deadline - performance.now()); return this; },
+    async exchangeFrame(frame) {
+      const call = JSON.parse(decoder.decode(frame));
+      return reply(call.method, {outcome: 'unknown', next: 0, deltas: [], retained_from: 0, at_end: false}, 'abstraction.inference/chat@1');
+    },
+  };
+  const chat = await resolveInferenceChat({async resolveService(contract, options) {
+    assert.equal(contract, inferenceChatContract);
+    assert.deepEqual(options, {guarantees: [], scope: 'any'});
+    return binding;
+  }});
+  assert.ok(chat instanceof Chat);
+  await chat.observe('operation', 0n, 1n, 1024n, 30000n).catch(() => undefined);
+  await chat.observe('operation', 0n, 1n, 1024n, 0n).catch(() => undefined);
+  assert.ok(deadlines[0] > 34900 && deadlines[0] <= 35000, String(deadlines[0]));
+  assert.ok(deadlines[1] > 4900 && deadlines[1] <= 5000, String(deadlines[1]));
 });

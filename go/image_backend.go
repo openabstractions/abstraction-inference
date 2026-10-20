@@ -25,10 +25,10 @@ import (
 
 const upstreamImageReadLimit = 80 << 20
 
-const (
-	minimumImagePollDelay = 25 * time.Millisecond
-	maximumImagePollTime  = 30 * time.Minute
-)
+// minimumImagePollDelay is the shortest wait between polls of an upstream
+// image run. A run polls until it ends or its operation's context ends: the
+// caller's cancel, or the provider's idle watch of an unobserved operation.
+const minimumImagePollDelay = 25 * time.Millisecond
 
 type imageOutputBounds struct {
 	each  int64
@@ -250,10 +250,6 @@ func retryDelay(resp *http.Response) time.Duration {
 	return 100 * time.Millisecond
 }
 
-func imagePollContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, maximumImagePollTime)
-}
-
 func waitImagePoll(ctx context.Context, delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -371,9 +367,6 @@ func runReplicateImage(ctx context.Context, client *http.Client, host *router.Ho
 	if prediction.ID == "" {
 		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:response")
 	}
-	callerCtx := ctx
-	ctx, stopPolling := imagePollContext(ctx)
-	defer stopPolling()
 	terminal := false
 	defer func() {
 		if !terminal {
@@ -397,10 +390,7 @@ func runReplicateImage(ctx context.Context, client *http.Client, host *router.Ho
 		}
 		progress(0, prediction.Status)
 		if !waitImagePoll(ctx, delay) {
-			if callerCtx.Err() != nil {
-				return imageBackendFailure(wire.ReplyOutcomeCancelled, "caller")
-			}
-			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:timeout")
+			return imageBackendFailure(wire.ReplyOutcomeCancelled, "caller")
 		}
 		poll, failed := imageRequest(ctx, client, http.MethodGet, strings.TrimRight(host.Base, "/")+"/v1/predictions/"+url.PathEscape(prediction.ID), "", nil, headers)
 		if poll == nil {
@@ -463,9 +453,6 @@ func runFalImage(ctx context.Context, client *http.Client, host *router.Host, mo
 	statusURL := base + "/requests/" + url.PathEscape(state.RequestID) + "/status"
 	responseURL := base + "/requests/" + url.PathEscape(state.RequestID)
 	cancelURL := base + "/requests/" + url.PathEscape(state.RequestID) + "/cancel"
-	callerCtx := ctx
-	ctx, stopPolling := imagePollContext(ctx)
-	defer stopPolling()
 	terminal := false
 	defer func() {
 		if !terminal {
@@ -481,10 +468,7 @@ func runFalImage(ctx context.Context, client *http.Client, host *router.Host, mo
 	for {
 		progress(0, strings.ToLower(state.Status))
 		if !waitImagePoll(ctx, delay) {
-			if callerCtx.Err() != nil {
-				return imageBackendFailure(wire.ReplyOutcomeCancelled, "caller")
-			}
-			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:timeout")
+			return imageBackendFailure(wire.ReplyOutcomeCancelled, "caller")
 		}
 		poll, failed := imageRequest(ctx, client, http.MethodGet, statusURL, "", nil, headers)
 		if poll == nil {
@@ -590,7 +574,19 @@ func runComfyGraph(ctx context.Context, client *http.Client, host *router.Host, 
 	if err != nil {
 		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:client-id")
 	}
-	resp, failed := jsonImageRequest(ctx, client, http.MethodPost, strings.TrimRight(host.Base, "/")+"/prompt", map[string]any{"prompt": graph, "client_id": clientID}, nil)
+	base := strings.TrimRight(host.Base, "/")
+	// The host pushes the run's execution events on /ws for the client_id the
+	// prompt registers. The stream opens first, so no event is missed, and
+	// it follows the run to its terminal event within the caller's deadline.
+	events, err := dialGraphEvents(ctx, client, base, clientID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return imageBackendFailure(wire.ReplyOutcomeCancelled, "caller")
+		}
+		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:events")
+	}
+	defer events.close()
+	resp, failed := jsonImageRequest(ctx, client, http.MethodPost, base+"/prompt", map[string]any{"prompt": graph, "client_id": clientID}, nil)
 	if resp == nil {
 		return failed
 	}
@@ -602,12 +598,8 @@ func runComfyGraph(ctx context.Context, client *http.Client, host *router.Host, 
 		resp.Body.Close()
 		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:response")
 	}
-	delay := retryDelay(resp)
 	//unchecked: closing a response body already fully read; a Close error here carries nothing actionable beyond what decoding already determined
 	resp.Body.Close()
-	callerCtx := ctx
-	ctx, stopPolling := imagePollContext(ctx)
-	defer stopPolling()
 	terminal := false
 	defer func() {
 		if terminal {
@@ -615,86 +607,95 @@ func runComfyGraph(ctx context.Context, client *http.Client, host *router.Host, 
 		}
 		cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		cancelResp, _ := jsonImageRequest(cancelCtx, client, http.MethodPost, strings.TrimRight(host.Base, "/")+"/queue", map[string]any{"delete": []string{accepted.PromptID}}, nil)
+		cancelResp, _ := jsonImageRequest(cancelCtx, client, http.MethodPost, base+"/queue", map[string]any{"delete": []string{accepted.PromptID}}, nil)
 		if cancelResp != nil {
 			//unchecked: best-effort close in a cleanup closure that itself is a best-effort cancel; no caller left to report the failure to
 			cancelResp.Body.Close()
 		}
 	}()
-	for {
-		if !waitImagePoll(ctx, delay) {
-			if callerCtx.Err() != nil {
+	for done := false; !done; {
+		event, err := events.next()
+		if err != nil {
+			if ctx.Err() != nil {
 				return imageBackendFailure(wire.ReplyOutcomeCancelled, "caller")
 			}
-			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:timeout")
+			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:events")
 		}
-		history, failed := imageRequest(ctx, client, http.MethodGet, strings.TrimRight(host.Base, "/")+"/history/"+url.PathEscape(accepted.PromptID), "", nil, nil)
-		if history == nil {
-			if ctx.Err() != nil {
-				if callerCtx.Err() != nil {
-					return imageBackendFailure(wire.ReplyOutcomeCancelled, "caller")
-				}
-				return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:timeout")
-			}
-			return failed
-		}
-		delay = retryDelay(history)
-		var records map[string]struct {
-			Status struct {
-				Completed bool   `json:"completed"`
-				Status    string `json:"status_str"`
-			} `json:"status"`
-			Outputs map[string]struct {
-				Images []struct{ Filename, Subfolder, Type string } `json:"images"`
-			} `json:"outputs"`
-		}
-		if json.NewDecoder(io.LimitReader(history.Body, 8<<20)).Decode(&records) != nil {
-			//unchecked: cleanup before returning the more specific decode-failure error
-			history.Body.Close()
-			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:response")
-		}
-		//unchecked: closing a response body already fully read; a Close error here carries nothing actionable beyond what decoding already determined
-		history.Body.Close()
-		record, ok := records[accepted.PromptID]
-		// The upstream records unsuccessful executions as completed=false, status=error
-		// after removing them from its running queue. Keep upstream details private.
-		if ok && record.Status.Status == "error" {
-			terminal = true
-			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:status")
-		}
-		if !ok || !record.Status.Completed {
-			progress(0, "processing")
+		if event.Data.PromptID != accepted.PromptID {
 			continue
 		}
-		terminal = true
-		var refs []struct{ Filename, Subfolder, Type string }
-		refs = append(refs, record.Outputs[outputNode].Images...)
-		if int64(len(refs)) != req.Count {
-			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:count")
+		switch event.Type {
+		case "execution_error":
+			terminal = true
+			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:status")
+		case "execution_interrupted":
+			terminal = true
+			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:interrupted")
+		case "execution_success":
+			done = true
+		case "executing":
+			done = event.Data.Node == nil
+		case "execution_start", "progress":
+			progress(0, "processing")
 		}
-		result := imageBackendReply{outcome: wire.ReplyOutcomeCompleted, images: make([]generatedImage, 0, len(refs))}
-		remaining := bounds.total
-		for _, ref := range refs {
-			limit := min(bounds.each, remaining)
-			if limit < 1 {
-				return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:image")
-			}
-			query := url.Values{"filename": {ref.Filename}, "subfolder": {ref.Subfolder}, "type": {ref.Type}}
-			view, failed := imageRequest(ctx, client, http.MethodGet, strings.TrimRight(host.Base, "/")+"/view?"+query.Encode(), "", nil, nil)
-			if view == nil {
-				return failed
-			}
-			data, ok := readBoundedImage(view.Body, limit)
-			//unchecked: closing a response body already fully read via readBoundedImage; whether the read was valid is reported through ok, not through Close
-			view.Body.Close()
-			if !ok {
-				return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:image")
-			}
-			result.images = append(result.images, generatedImage{data: data, mediaType: http.DetectContentType(data)})
-			remaining -= int64(len(data))
-		}
-		return result
 	}
+	history, failed := imageRequest(ctx, client, http.MethodGet, base+"/history/"+url.PathEscape(accepted.PromptID), "", nil, nil)
+	if history == nil {
+		if ctx.Err() != nil {
+			return imageBackendFailure(wire.ReplyOutcomeCancelled, "caller")
+		}
+		return failed
+	}
+	var records map[string]struct {
+		Status struct {
+			Completed bool   `json:"completed"`
+			Status    string `json:"status_str"`
+		} `json:"status"`
+		Outputs map[string]struct {
+			Images []struct{ Filename, Subfolder, Type string } `json:"images"`
+		} `json:"outputs"`
+	}
+	if json.NewDecoder(io.LimitReader(history.Body, 8<<20)).Decode(&records) != nil {
+		//unchecked: cleanup before returning the more specific decode-failure error
+		history.Body.Close()
+		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:response")
+	}
+	//unchecked: closing a response body already fully read; a Close error here carries nothing actionable beyond what decoding already determined
+	history.Body.Close()
+	terminal = true
+	record, ok := records[accepted.PromptID]
+	// The upstream records unsuccessful executions as status=error. Keep
+	// upstream details private.
+	if !ok || record.Status.Status == "error" || !record.Status.Completed {
+		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:status")
+	}
+	var refs []struct{ Filename, Subfolder, Type string }
+	refs = append(refs, record.Outputs[outputNode].Images...)
+	if int64(len(refs)) != req.Count {
+		return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:count")
+	}
+	result := imageBackendReply{outcome: wire.ReplyOutcomeCompleted, images: make([]generatedImage, 0, len(refs))}
+	remaining := bounds.total
+	for _, ref := range refs {
+		limit := min(bounds.each, remaining)
+		if limit < 1 {
+			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:image")
+		}
+		query := url.Values{"filename": {ref.Filename}, "subfolder": {ref.Subfolder}, "type": {ref.Type}}
+		view, failed := imageRequest(ctx, client, http.MethodGet, base+"/view?"+query.Encode(), "", nil, nil)
+		if view == nil {
+			return failed
+		}
+		data, ok := readBoundedImage(view.Body, limit)
+		//unchecked: closing a response body already fully read via readBoundedImage; whether the read was valid is reported through ok, not through Close
+		view.Body.Close()
+		if !ok {
+			return imageBackendFailure(wire.ReplyOutcomeUnavailable, "upstream:image")
+		}
+		result.images = append(result.images, generatedImage{data: data, mediaType: http.DetectContentType(data)})
+		remaining -= int64(len(data))
+	}
+	return result
 }
 
 func runSwarmImage(ctx context.Context, client *http.Client, host *router.Host, model string, req wire.ImageRequest, bounds imageOutputBounds) imageBackendReply {

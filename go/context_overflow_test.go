@@ -205,7 +205,7 @@ func lemonadeProviderOn(t *testing.T, hosts []*router.Host, permitted ...string)
 	for _, host := range permitted {
 		f.policy.rules[caller.Program+" "+ActionComplete+" host:"+host] = "permitted"
 	}
-	p, err := New(Config{Router: r, Decide: f.policy.decide, Apply: f.applier.apply, SurveyAge: time.Hour, Idle: 2 * time.Second,
+	p, err := New(Config{Router: r, LocalHTTP: fixtureEngineHTTP(nil), Decide: f.policy.decide, Apply: f.applier.apply, SurveyAge: time.Hour, Idle: 2 * time.Second,
 		Record: func(rec Record) {
 			f.mu.Lock()
 			f.records = append(f.records, rec)

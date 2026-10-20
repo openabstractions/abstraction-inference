@@ -2,6 +2,7 @@ package inference
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -16,6 +17,62 @@ import (
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
 )
+
+func TestChat3AnthropicPreservesCacheMarkersAtTheProvider(t *testing.T) {
+	const oneHour = `{"type":"ephemeral","ttl":"1h"}`
+	const fiveMinutes = `{"type":"ephemeral"}`
+	f := setup(t, router.WireAnthropicMessages, nil)
+	client := wire.NewChatV3Client(&wire.ChatV3Dispatcher{Handler: chat3BoundFixture{f.provider, caller, t.Context()}})
+	request := chat3HostedRequest(t, client)
+	request.Content.Credential = "anthropic"
+	request.Content.Messages = []wire.ChatMessage{
+		{Role: wire.RoleSystem, Parts: []wire.ChatInputPart{{Kind: wire.PartKindText, Text: "system prefix"}}},
+		{Role: wire.RoleAssistant, Parts: []wire.ChatInputPart{{Kind: wire.PartKindText, Text: "prior answer"}},
+			Reasoning: []wire.ChatReplay{{Seal: wire.ReasoningSeal{Origin: router.WireAnthropicMessages,
+				Bytes: []byte(`{"type":"thinking","thinking":"prior private trace","signature":"fixture"}`)}}}},
+		{Role: wire.RoleUser, Parts: []wire.ChatInputPart{{Kind: wire.PartKindText, Text: "hi"}}},
+	}
+	request.Content.Tools = []wire.ChatTool{{Name: "lookup", Parameters: `{"type":"object"}`}}
+	request.Content.Extensions = map[string]string{
+		anthropicCacheExtension: `{"messages":{"0":{"0":` + oneHour + `},"1":{"0":` + fiveMinutes + `},"2":{"0":` + fiveMinutes + `}},"tools":{"0":` + oneHour + `}}`,
+	}
+	request.Content.RequiredExtensions = []string{anthropicCacheExtension}
+	start, err := client.Start(request)
+	if err != nil || start.Outcome != wire.ChatStartOutcomeAccepted {
+		t.Fatalf("admission %+v %v", start, err)
+	}
+	select {
+	case <-f.provider.visible(caller, start.Request).finished:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+	posts := f.up.posts()
+	if len(posts) != 1 {
+		t.Fatalf("expected one Anthropic request, got %d", len(posts))
+	}
+	type block struct {
+		Type  string
+		Text  string
+		Cache json.RawMessage `json:"cache_control"`
+	}
+	var body struct {
+		System   []block
+		Messages []struct{ Content []block }
+		Tools    []block
+	}
+	if err := json.Unmarshal([]byte(posts[0].body), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.System) != 1 || string(body.System[0].Cache) != oneHour || len(body.Tools) != 1 || string(body.Tools[0].Cache) != oneHour ||
+		len(body.Messages) != 2 || len(body.Messages[0].Content) != 2 || len(body.Messages[1].Content) != 1 {
+		t.Fatalf("cache projections: %+v", body)
+	}
+	prior, reply := body.Messages[0].Content[0], body.Messages[0].Content[1]
+	if prior.Type != "thinking" || prior.Cache != nil || reply.Text != "prior answer" || string(reply.Cache) != fiveMinutes ||
+		string(body.Messages[1].Content[0].Cache) != fiveMinutes {
+		t.Fatalf("cache markers moved to the wrong block: %+v", body)
+	}
+}
 
 func TestChat3ProgramAccountingKeepsCredentialAndProvenSubjectTotals(t *testing.T) {
 	now := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
@@ -175,7 +232,7 @@ func (f chat3BoundFixture) Observe(id string, c, n, b, w int64) (wire.ChatPage, 
 	return f.p.ObserveV3(f.ctx, f.subject, id, c, n, b, w), nil
 }
 func (f chat3BoundFixture) Cancel(id string) (wire.ChatCancellation, error) {
-	return f.p.CancelV3(f.subject, id), nil
+	return f.p.CancelV3(context.Background(), f.subject, id), nil
 }
 
 func chat3HostedRequest(t *testing.T, client *wire.ChatV3Client) wire.RequestV3 {
@@ -286,7 +343,7 @@ func TestChat3GeneratedClientRunsOneAdmissionThroughReasoningAndAnswer(t *testin
 	if page := f.provider.Observe(context.Background(), caller, a.Request, 0, 256, 65536, 0); page.Outcome != wire.PageOutcomeUnknown {
 		t.Fatal("legacy receiver observed chat3 events")
 	}
-	if cancel := f.provider.Cancel(caller, a.Request); cancel.Outcome != wire.CancelOutcomeUnknown {
+	if cancel := f.provider.Cancel(context.Background(), caller, a.Request); cancel.Outcome != wire.CancelOutcomeUnknown {
 		t.Fatal("legacy receiver cancelled chat3 request")
 	}
 	records := f.logged()
@@ -383,22 +440,22 @@ func TestChat3HistoryRetainsRunningWorkBeyondMinimumHorizon(t *testing.T) {
 	h, now, subject := chat3HistoryFixture(t)
 	identity := chat3RequestFixture().Identity
 	identity.HistoryEpoch = h.window().HistoryEpoch
-	e, owner, _, _, _ := h.reserve(subject, identity, []byte("body"), now)
+	e, owner, _, _, _ := h.reserveHistory(subject, identity, []byte("body"), now)
 	if !owner {
 		t.Fatal("not admission owner")
 	}
 	h.begin(e)
 	h.complete(e, wire.ChatAdmission{Outcome: wire.ChatStartOutcomeAccepted, Request: "one"}, now)
-	got, owner, outcome, _, _ := h.reserve(subject, identity, []byte("body"), now.Add(10*time.Minute))
+	got, owner, outcome, _, _ := h.reserveHistory(subject, identity, []byte("body"), now.Add(10*time.Minute))
 	if owner || outcome != wire.ChatStartOutcomeAccepted || got != e {
 		t.Fatal("long accepted work lost replay identity")
 	}
 	h.finish(e, false, now.Add(10*time.Minute))
-	_, owner, outcome, _, _ = h.reserve(subject, identity, []byte("body"), now.Add(10*time.Minute+30*time.Second))
+	_, owner, outcome, _, _ = h.reserveHistory(subject, identity, []byte("body"), now.Add(10*time.Minute+30*time.Second))
 	if owner || outcome != wire.ChatStartOutcomeAccepted {
 		t.Fatal("terminal retention missing")
 	}
-	_, owner, outcome, _, _ = h.reserve(subject, identity, []byte("body"), now.Add(11*time.Minute))
+	_, owner, outcome, _, _ = h.reserveHistory(subject, identity, []byte("body"), now.Add(11*time.Minute))
 	if owner || outcome != wire.ChatStartOutcomeUnknown {
 		t.Fatal("expired work admitted")
 	}
@@ -648,7 +705,7 @@ func TestChat3PolicyLocalOnlyRunsAnAllowedLocalPolicy(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	p, err := New(Config{ChatLogicalOwner: "fixture-job-owner", Router: router.New(router.Ollama(server.URL)), ResolveSelectionV2: func(context.Context, Subject, string) (wire.SelectionPolicyV2, bool, error) {
+	p, err := New(Config{ChatLogicalOwner: "fixture-job-owner", Router: router.New(router.Ollama(server.URL)), LocalHTTP: fixtureEngineHTTP(server.Client()), ResolveSelectionV2: func(context.Context, Subject, string) (wire.SelectionPolicyV2, bool, error) {
 		return wire.SelectionPolicyV2{Name: "offline", Candidates: []wire.SelectionCandidateV2{{Model: "local-model", Placement: wire.CandidatePlacementLocal}}}, true, nil
 	}, Decide: func(context.Context, Subject, string, string) (string, error) { return "permitted", nil }, Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
 		t.Error("local credential")
@@ -672,14 +729,26 @@ func TestChat3PolicyLocalOnlyRunsAnAllowedLocalPolicy(t *testing.T) {
 	}
 }
 
-func TestChat3OriginActualTokenGapEndsFailedWithoutExtraInference(t *testing.T) {
+func TestChat3OriginKeepsQuietStreamUntilItsTerminalEvent(t *testing.T) {
 	var mu sync.Mutex
 	clock := time.Now()
-	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	readClock := make(chan struct{}, 2)
+	var advanced bool
+	now := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		if advanced {
+			select {
+			case readClock <- struct{}{}:
+			default:
+			}
+		}
+		return clock
+	}
 	f := setup(t, router.WireOpenAICompatible, func(cfg *Config) { cfg.Now = now; cfg.Idle = time.Hour })
 	f.up.release = make(chan struct{})
-	f.up.chunks = []string{"first"}
-	client := wire.NewChatV3Client(&wire.ChatV3Dispatcher{Handler: chat3BoundFixture{f.provider, caller, context.Background()}})
+	f.up.chunks = []string{"first", "after the quiet interval"}
+	client := wire.NewChatV3Client(&wire.ChatV3Dispatcher{Handler: chat3BoundFixture{f.provider, caller, t.Context()}})
 	a, err := client.Start(chat3HostedRequest(t, client))
 	if err != nil || a.Outcome != wire.ChatStartOutcomeAccepted {
 		t.Fatalf("start %+v %v", a, err)
@@ -690,19 +759,36 @@ func TestChat3OriginActualTokenGapEndsFailedWithoutExtraInference(t *testing.T) 
 	}
 	mu.Lock()
 	clock = clock.Add(180 * time.Second)
+	advanced = true
 	mu.Unlock()
+	// The watch sleeps until its next deadline; wake it to decide the quiet
+	// stream at the advanced clock.
+	f.provider.wakeWatch()
 	op := f.provider.visible(caller, a.Request)
+	for range cap(readClock) {
+		select {
+		case <-readClock:
+		case <-t.Context().Done():
+			t.Fatal(t.Context().Err())
+		}
+	}
 	select {
 	case <-op.finished:
-	case <-time.After(3 * time.Second):
-		t.Fatal("actual producer did not stop stalled source")
+		t.Fatal("quiet provider stream ended before its terminal event")
+	default:
+	}
+	close(f.up.release)
+	select {
+	case <-op.finished:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
 	}
 	page, err = client.Observe(a.Request, page.Next, 256, 65536, 0)
 	if err != nil || !page.AtEnd {
 		t.Fatalf("terminal %+v %v", page, err)
 	}
 	end := page.Events[len(page.Events)-1].End
-	if end == nil || end.Outcome != wire.ChatResultOutcomeFailed || end.Cause != "stalled" || len(f.up.posts()) != 1 {
+	if end == nil || end.Outcome != wire.ChatResultOutcomeCompleted || len(f.up.posts()) != 1 {
 		t.Fatalf("origin terminal %+v posts %d", end, len(f.up.posts()))
 	}
 }
@@ -738,5 +824,51 @@ func TestChat3OriginReportsActualLoadPhaseBeginningsWithoutCounts(t *testing.T) 
 	}
 	if strings.Join(phases, ",") != "metadata,tensors,context,graph" || len(f.up.posts()) != 1 {
 		t.Fatalf("phases %v posts %d", phases, len(f.up.posts()))
+	}
+}
+
+// A fixture holder delays its yield: a chat@3 observer reads a queued
+// progress record naming the card wait, then a queued record without it
+// once the grant lands (ruling 2026-12-05 u-4; ChatProgress.waiting).
+func TestChat3ObserverReadsTheCardWaitWordUntilTheGrant(t *testing.T) {
+	const word = "card:held_by:another-app"
+	yielded := make(chan struct{})
+	f := setup(t, router.WireOpenAICompatible, func(cfg *Config) {
+		cfg.WaitExecution = func(ctx context.Context, _ *router.Host, _ string) ExecutionPreparation {
+			ReportExecutionWaiting(ctx, word)
+			ReportExecutionWaiting(ctx, word)
+			select {
+			case <-yielded:
+			case <-ctx.Done():
+				return ExecutionPreparation{Reason: "canceled"}
+			}
+			ReportExecutionWaiting(ctx, "")
+			return ExecutionPreparation{Ready: true}
+		}
+	})
+	client := wire.NewChatV3Client(&wire.ChatV3Dispatcher{Handler: chat3BoundFixture{f.provider, caller, context.Background()}})
+	a, err := client.Start(chat3HostedRequest(t, client))
+	if err != nil || a.Outcome != wire.ChatStartOutcomeAccepted {
+		t.Fatalf("start %+v %v", a, err)
+	}
+	waiting, err := client.Observe(a.Request, 0, 256, 65536, 20000)
+	if err != nil || len(waiting.Events) != 1 || waiting.Events[0].Progress == nil ||
+		waiting.Events[0].Progress.Phase != wire.ChatProgressPhaseQueued || waiting.Events[0].Progress.Waiting != word {
+		t.Fatalf("the observer did not read the wait word: %+v %v", waiting, err)
+	}
+	close(yielded)
+	<-f.provider.visible(caller, a.Request).finished
+	page, err := client.Observe(a.Request, waiting.Next, 256, 65536, 0)
+	if err != nil || !page.AtEnd || len(page.Events) == 0 {
+		t.Fatalf("events %+v %v", page, err)
+	}
+	cleared := page.Events[0].Progress
+	if cleared == nil || cleared.Phase != wire.ChatProgressPhaseQueued || cleared.Waiting != "" {
+		t.Fatalf("the grant did not clear the word: %+v", page.Events[0])
+	}
+	for _, event := range page.Events[1:] {
+		if event.Progress != nil && event.Progress.Waiting != "" {
+			t.Fatalf("the word came back after the grant: %+v", event)
+		}
 	}
 }

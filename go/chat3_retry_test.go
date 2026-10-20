@@ -125,3 +125,84 @@ func TestChat3RetryObserverLeavesLegacyPostReplyUnchanged(t *testing.T) {
 		t.Fatalf("legacy result %+v calls %d", reply, calls.Load())
 	}
 }
+
+func TestChat3UpstreamDiagnosticReachesOnlyOwningCaller(t *testing.T) {
+	const (
+		opaque  = "fixtureOpaque"
+		version = "fixtureVersionValue"
+		proxy   = "fixtureProxyValue"
+	)
+	for _, origin := range []string{router.WireOpenAICompatible, router.WireAnthropicMessages} {
+		t.Run(origin, func(t *testing.T) {
+			f := setup(t, origin, func(cfg *Config) {
+				apply := cfg.Apply
+				cfg.Apply = func(ctx context.Context, subject Subject, consumer, name, target string) (map[string]string, string) {
+					headers, outcome := apply(ctx, subject, consumer, name, target)
+					if outcome == "applied" {
+						headers["X-Fixture"] = opaque
+						headers["X-Fixture-Words"] = "fixture\twords"
+						headers["anthropic-version"] = version
+						headers["Proxy-Authorization"] = "  Basic\t  " + proxy
+					}
+					return headers, outcome
+				}
+			})
+			f.up.chatStatus = http.StatusBadRequest
+			f.up.chatBody = `{"error":{"message":"Provider declined this input. Echoed ` + secret + `, ` + opaque +
+				`, fixture\u200bOpaque, fixture  words, ` + version + ` and ` + proxy + `","internal":"private metadata"}}`
+			client := wire.NewChatV3Client(&wire.ChatV3Dispatcher{Handler: chat3BoundFixture{f.provider, caller, t.Context()}})
+			request := chat3HostedRequest(t, client)
+			if origin == router.WireAnthropicMessages {
+				request.Content.Credential = "anthropic"
+			}
+			start, err := client.Start(request)
+			if err != nil || start.Outcome != wire.ChatStartOutcomeAccepted {
+				t.Fatalf("admission %+v %v", start, err)
+			}
+			select {
+			case <-f.provider.visible(caller, start.Request).finished:
+			case <-t.Context().Done():
+				t.Fatal(t.Context().Err())
+			}
+			page, err := client.Observe(start.Request, 0, 256, 65536, 0)
+			if err != nil || !page.AtEnd || len(page.Events) == 0 {
+				t.Fatalf("terminal page %+v %v", page, err)
+			}
+			end := page.Events[len(page.Events)-1].End
+			want := "upstream:400: Provider declined this input. Echoed [redacted], [redacted], [redacted], [redacted], [redacted] and [redacted]"
+			if end == nil || end.Outcome != wire.ChatResultOutcomeFailed || end.Cause != want {
+				t.Fatalf("caller diagnostic %+v", end)
+			}
+			posts := f.up.posts()
+			if len(posts) != 1 || posts[0].header.Get("anthropic-version") != version || posts[0].header.Get("Proxy-Authorization") != "Basic\t  "+proxy {
+				t.Fatal("the fixture did not apply both credentials to the upstream request")
+			}
+			foreign := caller
+			foreign.Program = `C:\apps\other.exe`
+			other := wire.NewChatV3Client(&wire.ChatV3Dispatcher{Handler: chat3BoundFixture{f.provider, foreign, t.Context()}})
+			denied, err := other.Observe(start.Request, 0, 256, 65536, 0)
+			if err != nil || denied.Outcome != wire.PageOutcomeUnknown || len(denied.Events) != 0 {
+				t.Fatalf("another caller observed the terminal page: %+v %v", denied, err)
+			}
+			records := f.waitLogged(t, 1)
+			if records[len(records)-1].Reason != "upstream:400" {
+				t.Fatalf("the caller's diagnostic entered the journal: %+v", records)
+			}
+		})
+	}
+}
+
+func TestChat3AnthropicStreamErrorRedactsOverlappingAppliedKeys(t *testing.T) {
+	const echo = `prefix-sensitive\u200b-tail`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"Saw %s in request\"}}\n\n", echo)
+	}))
+	defer server.Close()
+	headers := map[string]string{"x-api-key": "prefix-sensitive", "Authorization": "Bearer sensitive-tail"}
+	host := &router.Host{Base: server.URL, Chat: "/chat"}
+	result := runChat3Anthropic(t.Context(), server.Client(), host, "m", wire.Request{}, nil, nil, nil, headers, chat3Sink{})
+	if result.Cause != "upstream:error" || result.Diagnostic != "Saw [redacted] in request" {
+		t.Fatalf("caller reason did not redact overlapping credentials: %+v", result)
+	}
+}

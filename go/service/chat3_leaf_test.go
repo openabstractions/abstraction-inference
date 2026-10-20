@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -24,7 +23,7 @@ import (
 )
 
 func TestChat3LeafServedSetsAndCallerBoundaryOverIPC(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	self, err := os.Executable()
@@ -78,7 +77,7 @@ func TestChat3LeafServedSetsAndCallerBoundaryOverIPC(t *testing.T) {
 				if kind == "not-designated" {
 					designated = filepath.Join(t.TempDir(), "other.exe")
 				}
-				h, err = ListenDesignatedLeaf(endpoint, p, inference.ExecutionLocal, designated)
+				h, err = listenDesignatedAt(endpoint, p, inference.ExecutionLocal, designated)
 			}
 			if err != nil {
 				p.Close()
@@ -94,7 +93,7 @@ func TestChat3LeafServedSetsAndCallerBoundaryOverIPC(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			transport := listen.FrameClient{Endpoint: endpoint}.WithDefaults(5*time.Second, MaxFrameBytes)
+			transport := listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)}.WithDefaults(5*time.Second, MaxFrameBytes)
 			reply, err := transport.ExchangeFrame([]byte(`{"version":1,"service":"abstraction.facade/endpoint@2","method":"Describe","arguments":{}}`))
 			if err != nil {
 				t.Fatal(err)

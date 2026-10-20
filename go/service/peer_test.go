@@ -7,7 +7,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -74,7 +73,7 @@ func peerProvider(t *testing.T) (*inference.Provider, *router.Router, func() []d
 // peer it bound the subject from, the evidence a first-use question takes its
 // publisher from (ASK-A6).
 func TestNativeRouteDecidesWithTheBoundPeer(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	p, _, decided := peerProvider(t)
@@ -87,7 +86,7 @@ func TestNativeRouteDecidesWithTheBoundPeer(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- h.Serve(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	client := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint}.WithDefaults(35*time.Second, MaxFrameBytes))
+	client := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)}.WithDefaults(35*time.Second, MaxFrameBytes))
 	if a, err := client.Start(request()); err != nil || a.Outcome != wire.StartOutcomeNotPermitted {
 		t.Fatalf("start %+v %v", a, err)
 	}
@@ -115,7 +114,7 @@ func TestNativeRouteDecidesWithTheBoundPeer(t *testing.T) {
 // to a subject, with no local peer behind it. The remote route passes Decide
 // no peer, and drops one its transport context carried.
 func TestRemoteRouteDecidesWithoutAPeer(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	p, routes, decided := peerProvider(t)
@@ -129,7 +128,7 @@ func TestRemoteRouteDecidesWithoutAPeer(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- h.Serve(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	native := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint}.WithDefaults(35*time.Second, MaxFrameBytes))
+	native := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)}.WithDefaults(35*time.Second, MaxFrameBytes))
 	if _, err := native.Start(request()); err != nil {
 		t.Fatal(err)
 	}

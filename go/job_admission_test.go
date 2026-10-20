@@ -20,6 +20,15 @@ import (
 // which waited upstream:uncertain until it was cancelled
 // (research/live-runs/2026-10-02.md, phase 2 finding 1).
 func TestNativeVideoJobStartsAnOnDemandProviderThroughAdmission(t *testing.T) {
+	testNativeVideoJobWaitsForProvider(t, "activating:video-provider")
+}
+
+func TestNativeVideoJobWaitsAfterTheFirstLaunchExits(t *testing.T) {
+	testNativeVideoJobWaitsForProvider(t, "provider:closed")
+}
+
+func testNativeVideoJobWaitsForProvider(t *testing.T, waitingReason string) {
+	t.Helper()
 	fake := &fakeVideoProvider{script: []wire.VideoObservation{{Status: wire.VideoStateGenerating, Step: 1, Steps: 3}}}
 	endpoint := videoEndpoint(t)
 	start := fakeVideoProviderStarter(t, fake, endpoint)
@@ -37,7 +46,7 @@ func TestNativeVideoJobStartsAnOnDemandProviderThroughAdmission(t *testing.T) {
 				startErr = start()
 			}
 			if !allowAdmission {
-				return "activating:" + host.Name, false
+				return waitingReason, false
 			}
 			return "", startErr == nil
 		}
@@ -48,7 +57,7 @@ func TestNativeVideoJobStartsAnOnDemandProviderThroughAdmission(t *testing.T) {
 	}
 	v.run(t)
 	waitSnapshot(t, v, submission.Identity, func(s *acceptance.OperationSnapshot) bool {
-		return s.State == acceptance.WorkStateRunning && s.Waiting == "activating:video-provider"
+		return s.State == acceptance.WorkStateRunning && s.Waiting == waitingReason
 	})
 	if starts, _ := fake.counts(); starts != 0 {
 		t.Fatalf("the provider saw %d starts before its activation was admitted", starts)

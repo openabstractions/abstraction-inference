@@ -45,14 +45,22 @@ func (e *heldImageEngine) Run(ctx context.Context, _ string, _ wire.ImageRequest
 	}
 }
 
-// leafClock is a provider clock a test moves forward.
+// leafClock is a provider clock a test moves forward. The provider's watch
+// sleeps until its next deadline on the real clock, so a skip wakes it to
+// decide at the moved clock.
 type leafClock struct {
 	start  time.Time
 	offset atomic.Int64
+	wake   func()
 }
 
-func (c *leafClock) now() time.Time        { return c.start.Add(time.Duration(c.offset.Load())) }
-func (c *leafClock) skip(by time.Duration) { c.offset.Add(int64(by)) }
+func (c *leafClock) now() time.Time { return c.start.Add(time.Duration(c.offset.Load())) }
+func (c *leafClock) skip(by time.Duration) {
+	c.offset.Add(int64(by))
+	if c.wake != nil {
+		c.wake()
+	}
+}
 
 // imageLeaf is a native image provider built from the provider kit, as
 // pytorch-image is: one engine host, its outputs in store.
@@ -93,6 +101,7 @@ func imageLeaf(t *testing.T, engine ImageEngine, clock *leafClock, store *storag
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
+	clock.wake = p.wakeWatch
 	return p
 }
 
@@ -161,7 +170,7 @@ func (s leafImageService) Observe(operation string, cursor, maxDeltas, maxBytes,
 }
 
 func (s leafImageService) Cancel(operation string) (wire.Cancellation, error) {
-	return s.p.CancelImage(caller, operation), nil
+	return s.p.CancelImage(context.Background(), caller, operation), nil
 }
 
 // A durable picture job whose runtime is gone for 15 s while the provider
@@ -213,7 +222,7 @@ func TestNativeImageJobOutlastsARuntimeGoneFifteenSeconds(t *testing.T) {
 	v.mu.Unlock()
 	<-done
 	clock.skip(15 * time.Second)
-	// The leaf's watchdog runs every 100 ms; give it several turns.
+	// The skip woke the leaf's watch; give it time to decide.
 	time.Sleep(500 * time.Millisecond)
 	if n := engine.cancelled.Load(); n != 0 {
 		t.Fatalf("provider cancelled %d runs while the runtime was gone", n)

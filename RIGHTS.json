@@ -14,7 +14,8 @@
         "action": "abstraction.inference/audit.read",
         "owner_contract": "abstraction.inference/operator@1",
         "operations": [
-          "abstraction.inference/operator@1#Audit"
+          "abstraction.inference/operator@1#Audit",
+          "abstraction.inference/operator@1#ObserveOperator"
         ],
         "resource_profile": "abstraction.rights/legacy-exact-string@1",
         "resource_type": "string (legacy exact resource)",
@@ -84,7 +85,10 @@
           "abstraction.inference/operator@1#AddHost",
           "abstraction.inference/operator@1#RemoveHost",
           "abstraction.inference/operator@1#Gateway",
-          "abstraction.inference/operator@1#SetGateway"
+          "abstraction.inference/operator@1#SetGateway",
+          "abstraction.inference/operator@1#Ollama",
+          "abstraction.inference/operator@1#SetOllama",
+          "abstraction.inference/operator@1#ObserveOperator"
         ],
         "resource_profile": "abstraction.rights/legacy-exact-string@1",
         "resource_type": "string (legacy exact resource)",
@@ -110,7 +114,8 @@
         "operations": [
           "abstraction.inference/operator@1#Keys",
           "abstraction.inference/operator@1#IssueKey",
-          "abstraction.inference/operator@1#RevokeKey"
+          "abstraction.inference/operator@1#RevokeKey",
+          "abstraction.inference/operator@1#ObserveOperator"
         ],
         "resource_profile": "abstraction.rights/legacy-exact-string@1",
         "resource_type": "string (legacy exact resource)",

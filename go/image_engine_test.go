@@ -26,13 +26,16 @@ func (e *testImageEngine) Run(ctx context.Context, _ string, _ wire.ImageRequest
 	}
 	if e.waitCancel {
 		<-ctx.Done()
+		if e.result.Outcome.Known() {
+			return e.result
+		}
 		return ImageEngineReply{Outcome: wire.ReplyOutcomeCancelled, Reason: "caller"}
 	}
 	progress(25, "running")
 	return e.result
 }
 
-func imageEngineFixture(t *testing.T, engine ImageEngine, decision string) (*Provider, *imageStore) {
+func imageEngineFixture(t *testing.T, engine ImageEngine, decision string, report ...func(error)) (*Provider, *imageStore) {
 	t.Helper()
 	host, err := router.NewImageEngine("fixture-engine", []string{"stability/sdxl"})
 	if err != nil {
@@ -41,7 +44,11 @@ func imageEngineFixture(t *testing.T, engine ImageEngine, decision string) (*Pro
 	routes := router.New(host)
 	routes.Survey()
 	store := &imageStore{}
-	p, err := New(Config{Router: routes, ImageEngine: engine, ImageEngineHost: host,
+	var onError func(error)
+	if len(report) != 0 {
+		onError = report[0]
+	}
+	p, err := New(Config{Router: routes, ImageEngine: engine, ImageEngineHost: host, OnError: onError,
 		Decide: func(context.Context, Subject, string, string) (string, error) { return decision, nil },
 		Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
 			return nil, "applied"
@@ -147,8 +154,50 @@ func TestLocalImageEngineCancellationStopsCallback(t *testing.T) {
 		t.Fatalf("admission %+v", a)
 	}
 	<-engine.started
-	result := p.CancelImage(caller, a.Operation)
+	result := p.CancelImage(context.Background(), caller, a.Operation)
 	if result.Outcome != wire.CancelOutcomeCancelled {
 		t.Fatalf("cancel %+v", result)
+	}
+}
+
+func TestLocalImageEngineCancellationKeepsUnconfirmedStop(t *testing.T) {
+	engine := &testImageEngine{started: make(chan struct{}), waitCancel: true,
+		result: ImageEngineReply{Outcome: wire.ReplyOutcomeUnavailable, StopUnconfirmed: true}}
+	p, store := imageEngineFixture(t, engine, "permitted")
+	a := p.StartImage(t.Context(), caller, imageEngineRequest())
+	if a.Outcome != wire.StartOutcomeAccepted {
+		t.Fatalf("admission %+v", a)
+	}
+	<-engine.started
+	for i := 0; i < 2; i++ {
+		result := p.CancelImage(t.Context(), caller, a.Operation)
+		if result.Outcome != wire.CancelOutcomeUnavailable || result.ReplyOutcome != nil {
+			t.Fatalf("cancel %d claimed a stop: %+v", i, result)
+		}
+	}
+	_, end := drainImage(t, p, caller, a.Operation)
+	if end.Outcome != wire.ReplyOutcomeUnavailable || end.Reason != engineStopUnconfirmed ||
+		len(end.Deliveries) != 0 || len(store.data) != 1 || store.data[0] != nil {
+		t.Fatalf("unconfirmed stop end %+v, saved %d", end, len(store.data))
+	}
+}
+
+func TestLocalImageEngineIgnoresInvalidUnconfirmedStopFlag(t *testing.T) {
+	for _, outcome := range []wire.ReplyOutcome{wire.ReplyOutcomeCompleted, wire.ReplyOutcomeUnavailable} {
+		t.Run(outcome.String(), func(t *testing.T) {
+			engine := &testImageEngine{result: ImageEngineReply{Outcome: outcome, StopUnconfirmed: true,
+				Images: []ImageOutput{{Data: pngOne, MediaType: "image/png"}}}}
+			var reported []error
+			p, _ := imageEngineFixture(t, engine, "permitted", func(err error) { reported = append(reported, err) })
+			a := p.StartImage(t.Context(), caller, imageEngineRequest())
+			if a.Outcome != wire.StartOutcomeAccepted {
+				t.Fatalf("admission %+v", a)
+			}
+			_, end := drainImage(t, p, caller, a.Operation)
+			if end.Outcome != outcome || end.Reason == engineStopUnconfirmed ||
+				len(reported) != 1 || !strings.Contains(reported[0].Error(), "StopUnconfirmed") {
+				t.Fatalf("invalid flag outcome %+v, diagnostics %v", end, reported)
+			}
+		})
 	}
 }

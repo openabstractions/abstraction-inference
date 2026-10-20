@@ -174,11 +174,11 @@ func (w *Window) openAITranscription(rw http.ResponseWriter, r *http.Request, b 
 	for cursor := int64(0); end == nil; {
 		page := transcriber.ObserveTranscription(r.Context(), b.Subject(), a.Operation, cursor, 256, 65536, 25000)
 		if r.Context().Err() != nil {
-			transcriber.CancelTranscription(b.Subject(), a.Operation)
+			transcriber.CancelTranscription(r.Context(), b.Subject(), a.Operation)
 			return
 		}
 		if page.Outcome != wire.PageOutcomePage {
-			transcriber.CancelTranscription(b.Subject(), a.Operation)
+			transcriber.CancelTranscription(r.Context(), b.Subject(), a.Operation)
 			writeError(rw, http.StatusServiceUnavailable, "unavailable", "observe: "+page.Outcome.String())
 			return
 		}

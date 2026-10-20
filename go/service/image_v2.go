@@ -32,5 +32,5 @@ func (r *imageV2Receiver) Observe(operation string, cursor, maxDeltas, maxBytes,
 }
 
 func (r *imageV2Receiver) Cancel(operation string) (wire.Cancellation, error) {
-	return r.host.provider.CancelImageV2(r.caller(), operation), nil
+	return r.host.provider.CancelImageV2(r.ctx, r.caller(), operation), nil
 }

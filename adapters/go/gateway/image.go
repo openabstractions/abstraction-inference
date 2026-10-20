@@ -70,21 +70,26 @@ func storeGatewayImage(w *Window, ctx context.Context, b Bound, data []byte) inf
 	return w.cfg.StoreContent(ctx, b.Subject(), gatewayDigest(data), data)
 }
 
-// imageWriteFailure answers an upload the store did not take. reason is the
-// refusal's reason for ContentForbidden: content:write:forbidden and the
-// questions still pending (INF-W11).
-func (w *Window) imageWriteFailure(rw http.ResponseWriter, b Bound, model string, outcome inference.ContentOutcome, reason string) {
+// uploadFailure answers an upload the store did not take (uploadRefusal).
+func (w *Window) uploadFailure(rw http.ResponseWriter, b Bound, profile, model string, outcome inference.ContentOutcome, reason string) {
+	w.uploadRefusal(b, profile, model, outcome, reason).write(rw)
+}
+
+// uploadRefusal records and returns the answer to an upload the store did not
+// take. reason is the refusal's reason for ContentForbidden:
+// content:write:forbidden and the questions still pending (INF-W11).
+func (w *Window) uploadRefusal(b Bound, profile, model string, outcome inference.ContentOutcome, reason string) refusal {
 	s := b.Subject()
 	switch outcome {
 	case inference.ContentForbidden:
-		w.record(inference.Record{Profile: "image", Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "forbidden", Reason: storeRefusedReason})
-		refusalOf("forbidden", reason).write(rw)
+		w.record(inference.Record{Profile: profile, Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "forbidden", Reason: storeRefusedReason})
+		return refusalOf("forbidden", reason)
 	case inference.ContentTooLarge, inference.ContentUnknown:
-		w.record(inference.Record{Profile: "image", Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "invalid", Reason: "content:invalid"})
-		writeError(rw, http.StatusBadRequest, "invalid", "image content is invalid or too large")
+		w.record(inference.Record{Profile: profile, Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "invalid", Reason: "content:invalid"})
+		return refusal{status: http.StatusBadRequest, code: "invalid", message: "image content is invalid or too large"}
 	default:
-		w.record(inference.Record{Profile: "image", Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "unavailable", Reason: "content:write"})
-		writeError(rw, http.StatusServiceUnavailable, "unavailable", "content store is unavailable")
+		w.record(inference.Record{Profile: profile, Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "unavailable", Reason: "content:write"})
+		return refusal{status: http.StatusServiceUnavailable, code: "unavailable", message: "content store is unavailable"}
 	}
 }
 
@@ -147,7 +152,7 @@ func (w *Window) openAIImageEdit(rw http.ResponseWriter, r *http.Request, b Boun
 	}
 	imageMedia := gatewayImageMedia(image)
 	if imageMedia == "" {
-		w.imageWriteFailure(rw, b, fields["model"], inference.ContentUnknown, "")
+		w.uploadFailure(rw, b, "image", fields["model"], inference.ContentUnknown, "")
 		return
 	}
 	req := imageDefaults(fields["model"], fields["prompt"], fields["size"], count, grant)
@@ -155,7 +160,7 @@ func (w *Window) openAIImageEdit(rw http.ResponseWriter, r *http.Request, b Boun
 	if len(mask) > 0 {
 		maskMedia := gatewayImageMedia(mask)
 		if maskMedia == "" {
-			w.imageWriteFailure(rw, b, fields["model"], inference.ContentUnknown, "")
+			w.uploadFailure(rw, b, "image", fields["model"], inference.ContentUnknown, "")
 			return
 		}
 		if maskMedia != "image/png" {
@@ -183,7 +188,7 @@ func (w *Window) finishOpenAIImage(rw http.ResponseWriter, r *http.Request, b Bo
 		return provider.StartImage(ctx, b.Subject(), req)
 	})
 	if stored != inference.ContentResolved {
-		w.imageWriteFailure(rw, b, req.Model, stored, admission.Reason)
+		w.uploadFailure(rw, b, "image", req.Model, stored, admission.Reason)
 		return
 	}
 	if admission.Outcome != wire.StartOutcomeAccepted {
@@ -195,11 +200,11 @@ func (w *Window) finishOpenAIImage(rw http.ResponseWriter, r *http.Request, b Bo
 	for cursor := int64(0); end == nil; {
 		page := provider.ObserveImage(r.Context(), b.Subject(), admission.Operation, cursor, 256, 65536, 25000)
 		if r.Context().Err() != nil {
-			provider.CancelImage(b.Subject(), admission.Operation)
+			provider.CancelImage(r.Context(), b.Subject(), admission.Operation)
 			return
 		}
 		if page.Outcome != wire.PageOutcomePage {
-			provider.CancelImage(b.Subject(), admission.Operation)
+			provider.CancelImage(r.Context(), b.Subject(), admission.Operation)
 			writeError(rw, http.StatusServiceUnavailable, "unavailable", "observe: "+page.Outcome.String())
 			return
 		}

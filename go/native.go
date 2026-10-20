@@ -2,8 +2,8 @@ package inference
 
 import (
 	"context"
+	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
@@ -90,10 +90,17 @@ func (nativeChat) run(ctx context.Context, _ *http.Client, host *router.Host, mo
 		return failed(outcome, "native:"+admission.Reason)
 	}
 	cancel := func() {
-		stop, done := context.WithTimeout(context.Background(), 5*time.Second)
+		stop, done := upstreamCleanup(ctx)
 		defer done()
-		//unchecked: best-effort cancel in a cleanup closure; the caller already has its own error and nothing left to receive a second one
-		_, _ = wire.NewChatClient(transport.WithContext(stop)).Cancel(admission.Operation)
+		// The leaf keeps running when its cancel fails; the provider's fault
+		// report hears it, since this run's caller has gone.
+		cancelled, err := wire.NewChatClient(transport.WithContext(stop)).Cancel(admission.Operation)
+		if err == nil && cancelled.Outcome != wire.CancelOutcomeCancelled && cancelled.Outcome != wire.CancelOutcomeEnded {
+			err = fmt.Errorf("outcome %s", cancelled.Outcome)
+		}
+		if err != nil {
+			s.fault(fmt.Errorf("inference: native cancel of %s: %w", admission.Operation, err))
+		}
 	}
 	cursor := int64(0)
 	for {
@@ -113,10 +120,6 @@ func (nativeChat) run(ctx context.Context, _ *http.Client, host *router.Host, mo
 		if !validateRelayChatPage(page, cursor) {
 			cancel()
 			return failed(wire.ReplyOutcomeUnavailable, "native:invalid_page")
-		}
-		if len(page.Deltas) == 0 && !idleRelay(ctx) {
-			cancel()
-			return failed(wire.ReplyOutcomeCancelled, "caller")
 		}
 		for _, delta := range page.Deltas {
 			switch delta.Kind {

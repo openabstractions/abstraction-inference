@@ -9,6 +9,8 @@ import (
 	contentdigest "github.com/openabstractions/abstraction-storage/go/digest"
 )
 
+const chatImageReadForbidden = "content:read:forbidden"
+
 // resolveImages resolves every distinct digest once. Request parts remain
 // references; only the private adapter input carries bytes.
 func (p *Provider) resolveImages(ctx context.Context, subject Subject, req wire.Request) (map[string][]byte, wire.StartOutcome, string) {
@@ -61,8 +63,7 @@ func (p *Provider) resolveImages(ctx context.Context, subject Subject, req wire.
 			case ContentUnknown:
 				return nil, wire.StartOutcomeInvalid, "content:unknown"
 			case ContentForbidden:
-				p.askInput(ctx, subject, InputImage)
-				return nil, wire.StartOutcomeForbidden, "content:read:forbidden"
+				return nil, wire.StartOutcomeForbidden, chatImageReadForbidden
 			case ContentTooLarge:
 				return nil, wire.StartOutcomeInvalid, "content:too-large"
 			case ContentUnavailable:

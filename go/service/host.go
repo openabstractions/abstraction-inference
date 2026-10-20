@@ -5,6 +5,8 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/user"
@@ -27,16 +29,29 @@ import (
 // MaxFrameBytes bounds one request frame; a Request fits one control frame.
 const MaxFrameBytes = 1 << 20
 
-// callBudget covers the longest Observe wait and its reply.
+// callBudget is this endpoint's own limit for one call, which clamps a
+// caller's timeout_ms (abstraction-ipc IPC-D2): the longest Observe wait and
+// its reply.
 const callBudget = 35 * time.Second
 
-// questionHold bounds how long one native admission holds for the person's
-// answer to the first-use questions its refusal raised. A frame carries no
-// client deadline, and every generated client's default call budget is
-// listen.DefaultFrameTimeout, so the hold ends with time left to deliver the
-// refusal that names each pending question (INF-W11). A longer wait is the
-// caller's, through asks permission@1 ObserveQuestion.
-const questionHold = listen.DefaultFrameTimeout - 1500*time.Millisecond
+// replyMargin is the part of the caller's remaining time a held call leaves
+// for its answer to reach the caller: an admission holding for the person's
+// answer (INF-W11), and a key for a script host (INF-K3).
+const replyMargin = 1500 * time.Millisecond
+
+// callerDeadline is when the caller of frame stops listening for its reply:
+// accepted plus the remaining time its envelope carries (timeout_ms, IPC-A1),
+// or plus the default call budget of a client that carries none
+// (listen.DefaultFrameTimeout, IPC-D1).
+func callerDeadline(frame []byte, accepted time.Time) time.Time {
+	now := time.Now()
+	ctx, done := wire.CallContext(context.Background(), frame)
+	defer done()
+	if deadline, ok := ctx.Deadline(); ok {
+		return accepted.Add(deadline.Sub(now))
+	}
+	return accepted.Add(listen.DefaultFrameTimeout)
+}
 
 // OperatorContract is the wire contract of the operator profile.
 const OperatorContract = "abstraction.inference/operator@1"
@@ -74,14 +89,14 @@ type Host struct {
 	// callerGone is set once a reply found its caller closed and was
 	// reported; later such replies go unreported until one is delivered.
 	callerGone atomic.Bool
-	admission sync.RWMutex
-	retired   bool
-	listener  listen.Listener
-	owner     string
-	provider  *inference.Provider
-	placement inference.ExecutionPlacement
-	binding   inference.ExecutionBinding
-	leaf      bool
+	admission  sync.RWMutex
+	retired    bool
+	listener   listen.Listener
+	owner      string
+	provider   *inference.Provider
+	placement  inference.ExecutionPlacement
+	binding    inference.ExecutionBinding
+	leaf       bool
 	// designated limits a leaf provider that delegates authorization to the
 	// runtime. An ordinary inference service leaves it empty.
 	designated []string
@@ -90,6 +105,9 @@ type Host struct {
 	once       sync.Once
 	workers    sync.WaitGroup
 	slots      listen.CallAdmission
+	// operatorEpoch names this host instance in ObserveOperator cursors; a
+	// cursor of another instance reads gap (INF-P6).
+	operatorEpoch string
 	// ApplicationChatV3, assigned before Serve, exposes chat@3 on an ordinary
 	// local application endpoint. Trusted composition binds its logical owner
 	// before advertising it. Leaf, designated, bound and other placements refuse.
@@ -99,6 +117,10 @@ type Host struct {
 	// that no-effect preflight within the same frame. Nil preserves immediate
 	// refusal. Accepted work, durable jobs and video never enter this callback.
 	AwaitQuestions func(context.Context, inference.Subject, []string) (bool, error)
+	// ConfirmAllowedQuestions may verify a settled Allow when the ordinary
+	// hold ended during its save. It receives only this preflight's gathered
+	// questions, under the original frame's remaining reply deadline.
+	ConfirmAllowedQuestions func(context.Context, inference.Subject, []string, string) (bool, error)
 	// PendingQuestions, assigned before Serve, returns which of the gathered
 	// questions are still pending about the caller once AwaitQuestions
 	// released no retry. The refusal names each as rights:question_pending:<id>
@@ -132,11 +154,25 @@ type Host struct {
 	// the resident names (router.ResidentContextCapabilities), and the
 	// router reports it as the model's effective context. Nil states none.
 	ResidentContexts func() map[string]int64
+	// ResidentModels, assigned before Serve, details each resident model:
+	// the cards it occupies, its bytes, its last use and when it unloads if
+	// nothing uses it. Describe states them beside the resident names
+	// (router.ResidentModelCapabilities), and the router reports them as the
+	// host's residents. Nil states none.
+	ResidentModels func() []router.ResidentModel
 	// ModelCapabilities, assigned before Serve, names each served model's
 	// capabilities in order. Describe states them on chat@3 as display
 	// facts (router.CapabilityFacts), which the runtime's router reports as
 	// each alias's capabilities. Nil states none.
 	ModelCapabilities func() ([]string, map[string]*router.ModelCapabilities)
+	// EngineBindings, assigned before Serve, names each engine the provider
+	// launches on this machine with its binding kind and reason (ID, Binding
+	// and BindingReason). Describe states them on every service this
+	// endpoint serves (router.EngineBindingCapabilities), ahead of the
+	// residency and model-capability facts, whether the engine runs or not.
+	// The runtime shows them on the router Engine with each id. Nil states
+	// none.
+	EngineBindings func() []router.Engine
 }
 
 // VideoServer is a native provider's video@1 (INF-G5). The host binds every
@@ -170,9 +206,40 @@ func ListenLeaf(endpoint string, provider *inference.Provider, placement inferen
 }
 
 // ListenDesignatedLeaf serves a one-hop provider that trusts only the named
-// runtime executables to have authorized the original application. A missing
-// designation refuses construction before opening the endpoint.
-func ListenDesignatedLeaf(endpoint string, provider *inference.Provider, placement inference.ExecutionPlacement, programs ...string) (*Host, error) {
+// runtime executables to have authorized the original application, on the
+// runtime leaf its starting runtime handed it (listen.ListenRuntimeLeaf;
+// architect ruling 2026-11-28, engines off TCP, point H). The leaf admits
+// only that runtime's process, and the host admits it only when its program
+// is designated. A missing designation refuses construction; a provider
+// started without a runtime leaf reads identity.ErrNoRuntimeLeaf and serves
+// no designated runtime channel.
+func ListenDesignatedLeaf(provider *inference.Provider, placement inference.ExecutionPlacement, programs ...string) (*Host, error) {
+	allowed, err := designatedPrograms(programs)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkHost(provider, placement); err != nil {
+		return nil, err
+	}
+	var h *Host
+	l, err := listen.ListenRuntimeLeaf(func(err error) {
+		if h != nil && h.OnError != nil {
+			h.OnError(fmt.Errorf("inference service: runtime leaf: %w", err))
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("inference service: %w", err)
+	}
+	h, err = newHost(l, provider, placement, inference.ExecutionBinding{}, true)
+	if err != nil {
+		return nil, err
+	}
+	h.designated = allowed
+	return h, nil
+}
+
+// designatedPrograms is programs canonical, each an absolute executable.
+func designatedPrograms(programs []string) ([]string, error) {
 	if len(programs) == 0 {
 		return nil, errors.New("inference service: runtime program required")
 	}
@@ -183,12 +250,7 @@ func ListenDesignatedLeaf(endpoint string, provider *inference.Provider, placeme
 		}
 		allowed = append(allowed, identity.CanonicalProgramPath(program))
 	}
-	h, err := listenForPlacement(endpoint, provider, placement, inference.ExecutionBinding{}, true)
-	if err != nil {
-		return nil, err
-	}
-	h.designated = allowed
-	return h, nil
+	return allowed, nil
 }
 
 // ListenMediated serves one declaration generation selected by resolution.
@@ -201,25 +263,43 @@ func ListenMediated(endpoint string, provider *inference.Provider, placement inf
 }
 
 func listenForPlacement(endpoint string, provider *inference.Provider, placement inference.ExecutionPlacement, binding inference.ExecutionBinding, leaf bool) (*Host, error) {
-	if provider == nil {
-		return nil, errors.New("inference service: provider required")
-	}
-	if placement != inference.ExecutionAny && placement != inference.ExecutionLocal && placement != inference.ExecutionRemote {
-		return nil, errors.New("inference service: invalid execution placement")
-	}
-	owner, err := user.Current()
-	if err != nil {
+	if err := checkHost(provider, placement); err != nil {
 		return nil, err
-	}
-	if owner.Uid == "" {
-		return nil, errors.New("inference service: service principal unavailable")
 	}
 	l, err := listen.ListenFramed(endpoint, listen.Program)
 	if err != nil {
 		return nil, err
 	}
+	return newHost(l, provider, placement, binding, leaf)
+}
+
+func checkHost(provider *inference.Provider, placement inference.ExecutionPlacement) error {
+	if provider == nil {
+		return errors.New("inference service: provider required")
+	}
+	if placement != inference.ExecutionAny && placement != inference.ExecutionLocal && placement != inference.ExecutionRemote {
+		return errors.New("inference service: invalid execution placement")
+	}
+	return nil
+}
+
+// newHost serves l, which it closes on failure.
+func newHost(l listen.Listener, provider *inference.Provider, placement inference.ExecutionPlacement, binding inference.ExecutionBinding, leaf bool) (*Host, error) {
+	owner, err := user.Current()
+	if err == nil && owner.Uid == "" {
+		err = errors.New("inference service: service principal unavailable")
+	}
+	if err != nil {
+		_ = l.Close()
+		return nil, err
+	}
+	var epoch [16]byte
+	if _, err := rand.Read(epoch[:]); err != nil {
+		_ = l.Close()
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Host{listener: listen.Sessions(l, listen.SessionOptions{MaxSessions: 64}), owner: owner.Uid, provider: provider, placement: placement, binding: binding, leaf: leaf, ctx: ctx, cancel: cancel, slots: listen.NewCallAdmission(64)}, nil
+	return &Host{listener: listen.Sessions(l, listen.SessionOptions{MaxSessions: 64, Capabilities: listen.CapabilityTimeout}), owner: owner.Uid, provider: provider, placement: placement, binding: binding, leaf: leaf, ctx: ctx, cancel: cancel, slots: listen.NewCallAdmission(64), operatorEpoch: hex.EncodeToString(epoch[:])}, nil
 }
 
 func (h *Host) Close() error {
@@ -298,7 +378,17 @@ func (h *Host) Serve(ctx context.Context) error {
 				defer call.Close()
 			}
 			if err == nil {
-				base := &receiver{host: h, call: call, ctx: callCtx, accepted: accepted}
+				// Handlers run until the caller's timeout_ms when the frame
+				// carries one, within this endpoint's own callBudget.
+				handlerCtx, done := wire.CallContext(callCtx, call.Frame)
+				defer done()
+				// Every handler's decisions carry the peer the call bound,
+				// so a decision about its subject can tell which process
+				// asked (inference.PeerFromContext).
+				if peer, err := call.Peer(); err == nil {
+					handlerCtx = inference.WithPeer(handlerCtx, peer)
+				}
+				base := &receiver{host: h, call: call, ctx: handlerCtx, replyBy: callerDeadline(call.Frame, accepted)}
 				services := []wire.ServedService{&wire.ChatDispatcher{Handler: chatReceiver{base}}, &wire.ChatV2Dispatcher{Handler: &chatV2Receiver{base}}, &wire.EmbedderDispatcher{Handler: base}, &wire.PreloaderDispatcher{Handler: base}, &wire.TranscriptionDispatcher{Handler: &transcriptionReceiver{base}}, &wire.SpeechDispatcher{Handler: &speechReceiver{base}}, &wire.ImageDispatcher{Handler: &imageReceiver{base}}, &wire.ImageV2Dispatcher{Handler: &imageV2Receiver{base}}}
 				if h.leaf || h.ApplicationChatV3 {
 					services = append(services, &wire.ChatV3Dispatcher{Handler: &chatV3Receiver{base}})
@@ -326,7 +416,10 @@ func (h *Host) Serve(ctx context.Context) error {
 				var reply []byte
 				reply, err = h.serveEndpoint(call.Frame, services...)
 				if err == nil {
-					err = call.Reply(reply)
+					// A caller past its timeout_ms reads no reply.
+					if err = handlerCtx.Err(); err == nil {
+						err = call.Reply(reply)
+					}
 				}
 			}
 			h.reportCall(err)
@@ -381,27 +474,49 @@ type receiver struct {
 	host *Host
 	call *listen.FramedCall
 	ctx  context.Context
-	// accepted is when the connection was accepted; the caller's default
-	// call budget runs from about then.
-	accepted time.Time
+	// replyBy is when the caller stops listening (callerDeadline).
+	replyBy time.Time
 }
 
 // chatReceiver is chat@1's handler: the receiver, and the provider's
 // resident models on Describe.
 type chatReceiver struct{ *receiver }
 
-// DescribeMetadata states the provider's resident models for Describe; it
-// grants nothing and changes no admission.
+// engines is the provider's engine bindings, or none.
+func (r *receiver) engines() []router.Engine {
+	if r == nil || r.host == nil || r.host.EngineBindings == nil {
+		return nil
+	}
+	return r.host.EngineBindings()
+}
+
+// DescribeMetadata states the provider's engine bindings for Describe on
+// every service whose handler has no description of its own; it grants
+// nothing and changes no admission.
+func (r *receiver) DescribeMetadata() ([]string, map[string]string) {
+	facts := router.EngineBindingCapabilities(r.engines())
+	if len(facts) == 0 {
+		return nil, nil
+	}
+	return nil, facts
+}
+
+// DescribeMetadata states the provider's engine bindings and resident models
+// for Describe; it grants nothing and changes no admission.
 func (r chatReceiver) DescribeMetadata() ([]string, map[string]string) {
 	if r.host == nil || r.host.Residents == nil {
-		return nil, nil
+		return r.receiver.DescribeMetadata()
 	}
 	residents := r.host.Residents()
 	var contexts map[string]int64
 	if r.host.ResidentContexts != nil {
 		contexts = r.host.ResidentContexts()
 	}
-	return nil, router.ResidentContextCapabilities(residents, contexts)
+	var models []router.ResidentModel
+	if r.host.ResidentModels != nil {
+		models = r.host.ResidentModels()
+	}
+	return nil, router.ResidentModelCapabilities(residents, contexts, models, r.engines()...)
 }
 
 // admittingContext carries the endpoint's fixed policy and the bound peer
@@ -412,16 +527,18 @@ func (r chatReceiver) DescribeMetadata() ([]string, map[string]string) {
 func (r *receiver) admittingContext(subject inference.Subject, rung string, peer *identity.Peer) context.Context {
 	call := r.ctx
 	if r.call != nil {
-		// Pending admission has no durable operation yet. Reuse the framed
-		// call's deadline and caller-close cancellation, as Observe does.
+		// Pending admission has no durable operation yet. It runs in the
+		// framed call's own wait lifetime, as Observe does: that lifetime ends
+		// when the caller closes at its timeout_ms, and a runtime collector
+		// recognizes the exact lifetime as this admission's (INF-W11).
+		// replyBy below tells admission when the caller stops listening.
 		call = r.call.WaitContext()
 	}
 	ctx := inference.WithExecutionPlacement(inference.WithRoute(call, inference.RouteNative, rung), r.host.placement)
 	ctx = inference.WithPeer(ctx, peer)
-	if r.call != nil && !r.accepted.IsZero() {
-		// The frame carries no client deadline; the caller's default call
-		// budget, the one questionHold also keeps within, bounds admission.
-		ctx = inference.WithReplyDeadline(ctx, r.accepted.Add(listen.DefaultFrameTimeout))
+	if r.call != nil && !r.replyBy.IsZero() {
+		// Admission answers by the time the caller stops listening.
+		ctx = inference.WithReplyDeadline(ctx, r.replyBy)
 	}
 	if r.call != nil && (r.host.AwaitQuestions != nil || r.host.PendingQuestions != nil) {
 		// Private native/runtime composition: this collector belongs to this
@@ -453,10 +570,14 @@ func (r *receiver) admittingContext(subject inference.Subject, rung string, peer
 // awaitAdmission re-enters only a locally questioned permission refusal.
 // These refusal words are produced before provider admission or upstream work;
 // an accepted, unavailable, unknown or other result is never replayed. The
-// hold for the person ends after questionHold in all; the refusal then names
-// each question still pending about the caller (INF-W11).
+// hold for the person ends replyMargin before the caller stops listening; the
+// refusal then names each question still pending about the caller (INF-W11).
+// A longer wait is the caller's, through asks permission@1 ObserveQuestion.
 func (r *receiver) awaitAdmission(subject inference.Subject, rung string, peer *identity.Peer, attempt func(context.Context) (string, *string)) error {
-	holdUntil := time.Now().Add(questionHold)
+	holdUntil := r.replyBy.Add(-replyMargin)
+	// Split the existing reply margin between settling the exact save and
+	// delivering the response. Neither can take over the caller's frame budget.
+	settleUntil := r.replyBy.Add(-replyMargin / 2)
 	for {
 		ctx := r.admittingContext(subject, rung, peer)
 		outcome, reason := attempt(ctx)
@@ -474,7 +595,7 @@ func (r *receiver) awaitAdmission(subject inference.Subject, rung string, peer *
 			return err
 		}
 		if r.host.AwaitQuestions == nil {
-			return r.namePending(ctx, subject, asked.IDs(), reason)
+			return r.namePending(ctx, settleUntil, subject, asked.IDs(), reason)
 		}
 		hold, release := context.WithDeadline(context.WithValue(ctx, admissionKey{}, ctx), holdUntil)
 		retry, err := r.host.AwaitQuestions(hold, subject, asked.IDs())
@@ -486,13 +607,45 @@ func (r *receiver) awaitAdmission(subject inference.Subject, rung string, peer *
 		if err != nil && !held {
 			return err
 		}
+		if held && !retry && r.host.ConfirmAllowedQuestions != nil {
+			return r.settleAdmission(ctx, settleUntil, subject, rung, peer, asked.IDs(), reason, attempt)
+		}
 		if !retry || err != nil {
-			return r.namePending(ctx, subject, asked.IDs(), reason)
+			return r.namePending(ctx, settleUntil, subject, asked.IDs(), reason)
 		}
 		if err := r.call.Recheck(); err != nil {
 			return err
 		}
 	}
+}
+
+func (r *receiver) settleAdmission(ctx context.Context, until time.Time, subject inference.Subject, rung string, peer *identity.Peer, ids []string, reason *string, attempt func(context.Context) (string, *string)) error {
+	settle, cancel := context.WithDeadline(context.WithValue(ctx, admissionKey{}, ctx), until)
+	defer cancel()
+	confirmed, err := r.host.ConfirmAllowedQuestions(settle, subject, ids, *reason)
+	if settle.Err() != nil || !time.Now().Before(until) {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		return r.namePending(ctx, until, subject, ids, reason)
+	}
+	if err := r.call.Recheck(); err != nil {
+		return err
+	}
+	if settle.Err() != nil || !time.Now().Before(until) {
+		return ctx.Err()
+	}
+	admitting := r.admittingContext(subject, rung, peer)
+	retry, done := context.WithDeadline(admitting, until)
+	defer done()
+	outcome, refusal := attempt(retry)
+	if refusal == nil || !pendingPermissionRefusal(outcome, *refusal) {
+		return nil
+	}
+	return r.namePending(admitting, until, subject, inference.AskedFrom(admitting).IDs(), refusal)
 }
 
 // admissionKey carries the admitting context into the bounded hold, whose
@@ -511,11 +664,16 @@ func AdmissionContext(ctx context.Context) context.Context {
 
 // namePending appends one rights:question_pending:<id> word for each gathered
 // question still pending about subject.
-func (r *receiver) namePending(ctx context.Context, subject inference.Subject, ids []string, reason *string) error {
-	if r.host.PendingQuestions == nil {
+func (r *receiver) namePending(ctx context.Context, until time.Time, subject inference.Subject, ids []string, reason *string) error {
+	if r.host.PendingQuestions == nil || len(ids) == 0 {
 		return nil
 	}
-	pending, err := r.host.PendingQuestions(ctx, subject, ids)
+	lookup, cancel := context.WithDeadline(context.WithValue(ctx, admissionKey{}, ctx), until)
+	defer cancel()
+	pending, err := r.host.PendingQuestions(lookup, subject, ids)
+	if lookup.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		return err
 	}
@@ -618,7 +776,7 @@ func (r *receiver) Observe(operation string, cursor, maxDeltas, maxBytes, waitMS
 }
 
 func (r *receiver) Cancel(operation string) (wire.Cancellation, error) {
-	return r.host.provider.Cancel(r.caller(), operation), nil
+	return r.host.provider.Cancel(r.ctx, r.caller(), operation), nil
 }
 
 type chatV2Receiver struct{ *receiver }
@@ -698,7 +856,37 @@ func (r *transcriptionReceiver) Start(request wire.TranscriptionRequest) (wire.A
 	return result, nil
 }
 
+// StartByPolicy admits a transcription on the model the caller's stored
+// policy for its declared chooser selection picks.
+func (r *transcriptionReceiver) StartByPolicy(selection string, request wire.TranscriptionRequest) (wire.Admission, error) {
+	subject, rung, peer := r.bound()
+	var result wire.Admission
+	err := r.awaitAdmission(subject, rung, peer, func(ctx context.Context) (string, *string) {
+		result = r.host.provider.StartTranscriptionByPolicy(ctx, subject, selection, request)
+		return result.Outcome.String(), &result.Reason
+	})
+	if err != nil {
+		return wire.Admission{Outcome: wire.StartOutcomeUnavailable, Reason: "admission:unavailable"}, nil
+	}
+	return result, nil
+}
+
 type speechReceiver struct{ *receiver }
+
+// StartByPolicy admits speech on the model the caller's stored policy for
+// its declared chooser selection picks.
+func (r *speechReceiver) StartByPolicy(selection string, request wire.SpeechRequest) (wire.Admission, error) {
+	subject, rung, peer := r.bound()
+	var result wire.Admission
+	err := r.awaitAdmission(subject, rung, peer, func(ctx context.Context) (string, *string) {
+		result = r.host.provider.StartSpeechByPolicy(ctx, subject, selection, request)
+		return result.Outcome.String(), &result.Reason
+	})
+	if err != nil {
+		return wire.Admission{Outcome: wire.StartOutcomeUnavailable, Reason: "admission:unavailable"}, nil
+	}
+	return result, nil
+}
 
 // videoReceiver hands each video@1 call to the host's VideoServer with the
 // bound caller. A retired endpoint admits no new video, as it admits no
@@ -769,7 +957,7 @@ func (r *imageReceiver) Observe(operation string, cursor, maxDeltas, maxBytes, w
 	return r.host.provider.ObserveImage(r.call.WaitContext(), r.caller(), operation, cursor, maxDeltas, maxBytes, waitMS), nil
 }
 func (r *imageReceiver) Cancel(operation string) (wire.Cancellation, error) {
-	return r.host.provider.CancelImage(r.caller(), operation), nil
+	return r.host.provider.CancelImage(r.ctx, r.caller(), operation), nil
 }
 
 func (r *speechReceiver) Start(request wire.SpeechRequest) (wire.Admission, error) {
@@ -788,7 +976,7 @@ func (r *speechReceiver) Observe(operation string, cursor, maxDeltas, maxBytes, 
 	return r.host.provider.ObserveSpeech(r.call.WaitContext(), r.caller(), operation, cursor, maxDeltas, maxBytes, waitMS), nil
 }
 func (r *speechReceiver) Cancel(operation string) (wire.Cancellation, error) {
-	return r.host.provider.CancelSpeech(r.caller(), operation), nil
+	return r.host.provider.CancelSpeech(r.ctx, r.caller(), operation), nil
 }
 
 func (r *transcriptionReceiver) Observe(operation string, cursor, maxDeltas, maxBytes, waitMS int64) (wire.DeltaPage, error) {
@@ -796,7 +984,7 @@ func (r *transcriptionReceiver) Observe(operation string, cursor, maxDeltas, max
 }
 
 func (r *transcriptionReceiver) Cancel(operation string) (wire.Cancellation, error) {
-	return r.host.provider.CancelTranscription(r.caller(), operation), nil
+	return r.host.provider.CancelTranscription(r.ctx, r.caller(), operation), nil
 }
 
 type operatorReceiver struct{ *receiver }
@@ -848,7 +1036,20 @@ func (r *operatorReceiver) Keys() (wire.KeyList, error) {
 }
 
 func (r *operatorReceiver) IssueKey(program, credential string) (wire.KeyIssued, error) {
-	return r.host.Operator.IssueKey(r.ctx, r.caller(), program, credential), nil
+	// The bound peer rides along, as for AddHost: a key for a script host
+	// from a program other than the person's own window waits for the
+	// person's answer (INF-K3), and the runtime reads the peer to tell them
+	// apart. That wait answers replyMargin before the caller stops
+	// listening. A key for any other program keeps the call's own budget.
+	subject, _, peer := r.bound()
+	ctx := inference.WithPeer(r.ctx, peer)
+	scriptHost := identity.ScriptHostProgram(identity.NormalizeSubjectProgram(program), identity.Code{})
+	if scriptHost && r.call != nil && !r.replyBy.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, r.replyBy.Add(-replyMargin))
+		defer cancel()
+	}
+	return r.host.Operator.IssueKey(ctx, subject, program, credential), nil
 }
 
 func (r *operatorReceiver) RevokeKey(program string) (wire.KeyRevoked, error) {

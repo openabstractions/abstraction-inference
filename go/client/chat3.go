@@ -89,9 +89,6 @@ type FinishReason = wire.FinishReason
 type ServedBy = wire.ServedBy
 type ServedPlace = wire.ServedPlace
 
-func NewChatV3(endpoint string) *ChatV3 {
-	return NewChatV3WithTransport(listen.FrameClient{Endpoint: endpoint})
-}
 func NewChatV3WithTransport(t listen.FrameClient) *ChatV3 {
 	return &ChatV3{t.WithDefaults(callMargin, 1<<20)}
 }
@@ -120,12 +117,7 @@ func (c *ChatV3) Observe(ctx context.Context, id string, cursor, count, bytes, w
 	if cursor < 0 || count < 1 || count > 256 || bytes < 1 || bytes > 65536 || wait < 0 || wait > 30000 {
 		return wire.ChatPage{}, ErrInconsistent
 	}
-	t := c.transport
-	budget := time.Duration(wait) * time.Millisecond
-	if t.Timeout > time.Duration(math.MaxInt64)-budget {
-		return wire.ChatPage{}, ErrInconsistent
-	}
-	t.Timeout += budget
+	t := c.transport.WithWait(time.Duration(wait) * time.Millisecond)
 	p, e := wire.NewChatV3Client(t.WithContext(ctx)).Observe(id, cursor, count, bytes, wait)
 	if e != nil {
 		return p, e
@@ -405,9 +397,11 @@ func ParseChatStartOutcome(word string) (ChatStartOutcome, bool) {
 }
 
 const (
-	ChatProgressPhaseQueued  = wire.ChatProgressPhaseQueued
-	ChatProgressPhaseLoading = wire.ChatProgressPhaseLoading
-	ChatProgressPhaseWarming = wire.ChatProgressPhaseWarming
+	ChatProgressPhaseActivating  = wire.ChatProgressPhaseActivating
+	ChatProgressPhaseAuthorizing = wire.ChatProgressPhaseAuthorizing
+	ChatProgressPhaseQueued      = wire.ChatProgressPhaseQueued
+	ChatProgressPhaseLoading     = wire.ChatProgressPhaseLoading
+	ChatProgressPhaseWarming     = wire.ChatProgressPhaseWarming
 )
 
 func ChatProgressPhaseValues() []ChatProgressPhase { return wire.ChatProgressPhaseValues() }

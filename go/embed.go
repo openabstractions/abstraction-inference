@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	rightsclient "github.com/openabstractions/abstraction-rights/go/client"
+	"github.com/openabstractions/abstraction-rights/go/service/enforce"
 	"io"
 	"math"
 	"net/http"
@@ -98,6 +99,10 @@ func (p *Provider) Embed(ctx context.Context, subject Subject, req wire.EmbedReq
 	if host == nil {
 		return refuse(wire.EmbedOutcomeNoHost, reason)
 	}
+	upstream, reason := p.admittedHTTP(ctx, host, false)
+	if reason != "" {
+		return refuse(wire.EmbedOutcomeNoHost, reason)
+	}
 	remote := host.Wire == router.WireRemote
 	native := host.Wire == router.WireNative
 	address := ""
@@ -109,7 +114,7 @@ func (p *Provider) Embed(ctx context.Context, subject Subject, req wire.EmbedReq
 			return refuse(wire.EmbedOutcomeUnsupportedFeature, "wire:"+host.Wire)
 		}
 	}
-	word, err := p.cfg.Decide(ctx, subject, ActionComplete, ResourceHost(host.Name))
+	word, err := p.decideSelectedHost(ctx, subject, host)
 	if err != nil || ctx.Err() != nil {
 		p.report(err)
 		return refuse(wire.EmbedOutcomeUnavailable, "rights:unavailable")
@@ -117,7 +122,7 @@ func (p *Provider) Embed(ctx context.Context, subject Subject, req wire.EmbedReq
 	outcome, _ := rightsclient.ParseDecisionOutcome(word)
 	switch {
 	case outcome == rightsclient.DecisionOutcomePermitted:
-	case rightsclient.Evaluated(outcome):
+	case enforce.Evaluated(outcome):
 		return refuse(wire.EmbedOutcomeNotPermitted, "rights:"+word)
 	default:
 		return refuse(wire.EmbedOutcomeUnavailable, "rights:unavailable")
@@ -142,7 +147,7 @@ func (p *Provider) Embed(ctx context.Context, subject Subject, req wire.EmbedReq
 			return refuse(wire.EmbedOutcomeNotPermitted, "credential:"+outcome+":"+credential)
 		}
 	}
-	activity, admissionOutcome, admitReason := p.admitModel(ctx, host, router.ProfileEmbed, model, nil, subject, credential)
+	activity, admissionOutcome, admitReason := p.admitModel(ctx, host, router.ProfileEmbed, model, subject, credential, nil)
 	if admissionOutcome != wire.StartOutcomeAccepted {
 		clear(headers)
 		outcome := wire.EmbedOutcomeUnavailable
@@ -159,7 +164,7 @@ func (p *Provider) Embed(ctx context.Context, subject Subject, req wire.EmbedReq
 	case native:
 		result = nativeEmbed(ctx, host, model, req, subject)
 	default:
-		result = embedOpenAI(ctx, p.cfg.HTTP, address, model, req, headers)
+		result = embedOpenAI(ctx, upstream, address, model, req, headers)
 		clear(headers)
 	}
 	if credential != "" && p.cfg.Ceilings != nil && !remote {

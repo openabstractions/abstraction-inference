@@ -47,8 +47,8 @@ func (u *embedUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // An embed leaf served to a designated runtime records the runtime's bound
 // original caller, and an application's forged claim never becomes it.
 func TestDesignatedEmbedLeafRecordsOriginalBoundCaller(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil {
-		t.Skip(err)
+	if programProofUnavailable() {
+		t.Skip("Program proof unavailable")
 	}
 	upstream := &embedUpstream{}
 	server := httptest.NewServer(upstream)
@@ -57,7 +57,8 @@ func TestDesignatedEmbedLeafRecordsOriginalBoundCaller(t *testing.T) {
 	backend.Profiles = []string{router.ProfileEmbed}
 	leafRecords := &recordLog{}
 	leaf, err := inference.New(inference.Config{Router: router.New(backend), Record: leafRecords.add,
-		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
+		LocalHTTP: fixtureLocalEngine(t, server),
+		Decide:    func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
 		Apply: func(context.Context, inference.Subject, string, string, string) (map[string]string, string) {
 			return nil, "not_permitted"
 		},
@@ -71,7 +72,7 @@ func TestDesignatedEmbedLeafRecordsOriginalBoundCaller(t *testing.T) {
 	}
 	program := identity.CanonicalProgramPath(filepath.Clean(exe))
 	endpoint := endpointFor(t)
-	h, err := ListenDesignatedLeaf(endpoint, leaf, inference.ExecutionLocal, exe)
+	h, err := listenDesignatedAt(endpoint, leaf, inference.ExecutionLocal, exe)
 	if err != nil {
 		leaf.Close()
 		t.Fatal(err)

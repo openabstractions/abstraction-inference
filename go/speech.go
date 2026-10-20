@@ -142,12 +142,21 @@ func speechAdapterFor(host *router.Host) string {
 }
 
 func (p *Provider) StartSpeech(ctx context.Context, subject Subject, req wire.SpeechRequest) wire.Admission {
+	return p.startSpeech(ctx, subject, req, nil)
+}
+
+// startSpeech accepts a route chosen by a stored selection policy
+// (StartSpeechByPolicy). The selected route enters the same admission and
+// operation path as Start. An empty voice on a route marked hostVoice asks
+// the host for its default voice.
+func (p *Provider) startSpeech(ctx context.Context, subject Subject, req wire.SpeechRequest, selected *selectedRoute) wire.Admission {
 	started, via := p.cfg.Now(), routeOf(ctx)
 	extensions := separateExtensions(ctx, req.Extensions, nil)
 	via.claim = extensions.claim
 	refuse := func(outcome wire.StartOutcome, reason string, host *router.Host, model string) wire.Admission {
 		r := Record{Profile: router.ProfileSpeech, Route: via.name, Rung: via.rung, Account: subject.Account, Program: subject.Program, Model: req.Model,
 			Family: familyOf(req.Model), Credential: req.Credential, Outcome: outcome.String(), Reason: reason, WallMS: p.cfg.Now().Sub(started).Milliseconds(), Domain: via.domain, Claim: via.claim}
+		noteOf(selected).apply(&r)
 		if host != nil {
 			r.Host, r.Model, r.Placement = host.Name, model, servedPlace(host)
 			if host.Wire == router.WireRemote {
@@ -163,22 +172,36 @@ func (p *Provider) StartSpeech(ctx context.Context, subject Subject, req wire.Sp
 	if subject.Account == "" || subject.Program == "" {
 		return refuse(wire.StartOutcomeForbidden, "caller", nil, "")
 	}
-	characters, reason := validateSpeech(req)
+	hostVoice := selected != nil && selected.hostVoice && req.Voice == ""
+	check := req
+	if hostVoice {
+		check.Voice = hostDefaultVoice
+	}
+	characters, reason := validateSpeech(check)
 	if reason != "" {
 		return refuse(wire.StartOutcomeInvalid, reason, nil, "")
 	}
 	req.Extensions = extensions.vendor
-	host, model, reason := p.pick(ctx, req.Model, requestGuaranteeWords(req.Guarantees), req.Credential, router.ProfileSpeech)
+	host, model, reason := p.selectedOrPicked(ctx, selected, req.Model, requestGuaranteeWords(req.Guarantees), req.Credential, router.ProfileSpeech)
 	if host == nil {
 		return refuse(wire.StartOutcomeNoHost, reason, nil, "")
 	}
 	kind := speechAdapterFor(host)
 	engine := p.speechEngineFor(host)
+	upstream, reason := p.admittedHTTP(ctx, host, engine != nil)
+	if reason != "" {
+		return refuse(wire.StartOutcomeNoHost, reason, host, model)
+	}
 	if engine != nil {
 		kind = "engine"
 	}
 	if kind == "" || host.SpeechURL() == "" {
 		return refuse(wire.StartOutcomeUnsupportedFeature, "wire:"+host.Wire, host, model)
+	}
+	// Only a wire whose voice member is optional lets its server pick the
+	// default voice.
+	if hostVoice && kind != "openai" && kind != "piper" {
+		return refuse(wire.StartOutcomeUnsupportedFeature, "voice", host, model)
 	}
 	if reason := speechOptionsUnsupported(kind, req); reason != "" {
 		return refuse(wire.StartOutcomeUnsupportedFeature, reason, host, model)
@@ -233,10 +256,11 @@ func (p *Provider) StartSpeech(ctx context.Context, subject Subject, req wire.Sp
 	if p.active(subject) >= p.cfg.MaxOperations {
 		return refuse(wire.StartOutcomeExhausted, "capacity", host, model)
 	}
-	var headers map[string]string
+	var start startAdmission
+	defer p.releaseStart(&start)
 	var word string
 	if credential != "" && !remote {
-		headers, word = p.cfg.Apply(ctx, subject, SpeechContract, credential, router.Target(host.Base))
+		start.headers, word = p.cfg.Apply(ctx, subject, SpeechContract, credential, router.Target(host.Base))
 		switch word {
 		case "applied":
 		case "unavailable", "":
@@ -247,26 +271,20 @@ func (p *Provider) StartSpeech(ctx context.Context, subject Subject, req wire.Sp
 	}
 	id, err := operationID()
 	if err != nil {
-		clear(headers)
 		return refuse(wire.StartOutcomeUnavailable, "capacity", host, model)
 	}
-	activity, admissionOutcome, admitReason := p.admitModel(ctx, host, router.ProfileSpeech, model, &subject, subject, credential)
-	if admissionOutcome != wire.StartOutcomeAccepted {
-		clear(headers)
-		return refuse(admissionOutcome, admitReason, host, model)
-	}
-	defer p.releaseModelActivity(activity)
 	op := newOperation(id, subject, host, model, credential, p.cfg.RetainedDeltas, started)
-	op.profile, op.route, op.remote = router.ProfileSpeech, via, remote
-	p.bindOperation(ctx, op)
-	runCtx, cancel := context.WithCancel(p.ctx)
-	op.cancel = cancel
-	if outcome, admitReason := p.admitOperationWithActivity(ctx, op, activity); outcome != wire.StartOutcomeAccepted {
-		cancel()
-		clear(headers)
+	op.http = upstream
+	op.profile, op.route, op.remote, op.selection = router.ProfileSpeech, via, remote, noteOf(selected)
+	runCtx := p.prepareStart(ctx, &start, op)
+	if outcome, reason := p.admitStart(ctx, &start); outcome != wire.StartOutcomeAccepted {
+		return refuse(outcome, reason, host, model)
+	}
+	if outcome, admitReason := p.admitOperationWithActivity(ctx, op, start.activity); outcome != wire.StartOutcomeAccepted {
 		return refuse(outcome, admitReason, host, model)
 	}
-	go p.runSpeech(runCtx, op, kind, req, characters, headers, commit)
+	start.accepted = true
+	go p.runSpeech(runCtx, op, kind, req, characters, start.headers, commit)
 	a := wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: id, Host: host.Name, Model: model}
 	p.bounds(&a)
 	return a
@@ -275,14 +293,21 @@ func (p *Provider) StartSpeech(ctx context.Context, subject Subject, req wire.Sp
 func (p *Provider) ObserveSpeech(ctx context.Context, subject Subject, id string, cursor, maxDeltas, maxBytes, waitMS int64) wire.DeltaPage {
 	return p.observeProfile(ctx, subject, id, router.ProfileSpeech, cursor, maxDeltas, maxBytes, waitMS)
 }
-func (p *Provider) CancelSpeech(subject Subject, id string) wire.Cancellation {
-	return p.cancelProfile(subject, id, router.ProfileSpeech)
+func (p *Provider) CancelSpeech(ctx context.Context, subject Subject, id string) wire.Cancellation {
+	return p.cancelProfile(ctx, subject, id, router.ProfileSpeech)
 }
 
 func (p *Provider) runSpeech(ctx context.Context, op *operation, kind string, req wire.SpeechRequest, characters int64, headers map[string]string, commit ContentCommitter) {
 	defer p.runs.Done()
 	defer close(op.finished)
 	defer op.cancel()
+	// Publication rechecks the admitted caller under the operation's lifetime.
+	if commit != nil {
+		publish := commit
+		commit = func(ctx context.Context, digest string, audio []byte) ContentOutcome {
+			return publish(op.standingContext(ctx), digest, audio)
+		}
+	}
 	index := int64(0)
 	emit := func(chunk []byte) {
 		copied := append([]byte(nil), chunk...)
@@ -298,10 +323,10 @@ func (p *Provider) runSpeech(ctx context.Context, op *operation, kind string, re
 	case "native":
 		end = p.runNativeSpeech(ctx, op, req, commit, emit)
 	default:
-		end = runSpeechHTTP(ctx, p.cfg.HTTP, op.host, op.model, kind, req, headers, p.cfg.MaxSpeechBytes, commit, op.beginCompletion, emit)
+		end = runSpeechHTTP(ctx, op.http, op.host, op.model, kind, req, headers, p.cfg.MaxSpeechBytes, commit, op.beginCompletion, emit)
 	}
 	clear(headers)
-	uncertain := remoteExecutionUncertain(op, end.Outcome, end.Reason)
+	uncertain := executionUncertain(op, end.Outcome, end.Reason)
 	if reason := op.stopped(); reason != "" && !uncertain {
 		end.Outcome, end.Reason = wire.ReplyOutcomeCancelled, reason
 	} else if !uncertain && (p.ctx.Err() != nil || ctx.Err() != nil && end.Outcome == wire.ReplyOutcomeUnavailable) {
@@ -341,6 +366,10 @@ func runSpeechHTTP(ctx context.Context, client *http.Client, host *router.Host, 
 	body := map[string]any{"text": input.Text}
 	if kind == "openai" {
 		body = map[string]any{"model": model, "voice": input.Voice, "input": input.Text, "response_format": speechFormatWord(input.Format)}
+		if input.Voice == "" {
+			// The server speaks its default voice.
+			delete(body, "voice")
+		}
 		if speed, named, _ := SpeechSpeed(input); named {
 			body["speed"] = speed
 		}
@@ -348,7 +377,7 @@ func runSpeechHTTP(ctx context.Context, client *http.Client, host *router.Host, 
 			body["instructions"] = instructions
 		}
 	}
-	if kind == "piper" {
+	if kind == "piper" && input.Voice != "" {
 		body["voice"] = input.Voice
 	}
 	if kind == "elevenlabs" {

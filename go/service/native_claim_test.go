@@ -125,8 +125,8 @@ type claimLeaf struct {
 // names this test executable as the leaf's designated runtime.
 func startClaimLeaf(t *testing.T, designated bool) claimLeaf {
 	t.Helper()
-	if err := identity.CanEver(listen.Program); err != nil {
-		t.Skip(err)
+	if programProofUnavailable() {
+		t.Skip("Program proof unavailable")
 	}
 	store, err := storage.NewContentStore("engine", t.TempDir())
 	if err != nil {
@@ -152,6 +152,10 @@ func startClaimLeaf(t *testing.T, designated bool) claimLeaf {
 		},
 		PrepareContentWrite: func(context.Context, inference.Subject, string, string, int64) (inference.ContentCommitter, inference.ContentOutcome) {
 			return func(_ context.Context, digest string, data []byte) inference.ContentOutcome {
+				// Held bytes resolve as the runtime's committer answers them.
+				if _, held := store.Find(digest); held {
+					return inference.ContentResolved
+				}
 				ref, err := store.Place(digest, int64(len(data)))
 				if err != nil {
 					return inference.ContentUnavailable
@@ -177,7 +181,7 @@ func startClaimLeaf(t *testing.T, designated bool) claimLeaf {
 	endpoint := endpointFor(t)
 	var h *Host
 	if designated {
-		h, err = ListenDesignatedLeaf(endpoint, leaf, inference.ExecutionLocal, exe)
+		h, err = listenDesignatedAt(endpoint, leaf, inference.ExecutionLocal, exe)
 	} else {
 		h, err = ListenLeaf(endpoint, leaf, inference.ExecutionLocal)
 	}
@@ -338,7 +342,7 @@ func TestForgedApplicationClaimIsNotRecordedAsCaller(t *testing.T) {
 // removed before the engine and never recorded.
 func TestUndesignatedLeafDiscardsCallerClaim(t *testing.T) {
 	leaf := startClaimLeaf(t, false)
-	client := wire.NewImageClient(listen.FrameClient{Endpoint: leaf.endpoint, Timeout: 35 * time.Second, MaxFrame: 1 << 20, Sessions: true})
+	client := wire.NewImageClient(listen.FrameClient{Endpoint: leaf.endpoint, Server: fixtureServer(leaf.endpoint), Timeout: 35 * time.Second, MaxFrame: 1 << 20, Sessions: true})
 	a, err := client.Start(claimRequest(map[string]string{"fixture/steps": "4", inference.ClaimExtension: "forged-app"}))
 	if err != nil || a.Outcome != wire.StartOutcomeAccepted {
 		t.Fatalf("admission %+v, %v", a, err)

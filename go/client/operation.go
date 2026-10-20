@@ -26,12 +26,7 @@ func observeOperation(ctx context.Context, transport listen.FrameClient, cursor,
 	if cursor < 0 || maxDeltas < 1 || maxDeltas > 256 || maxBytes < 1 || maxBytes > 65536 || waitMS < 0 || waitMS > 30000 {
 		return DeltaPage{}, errors.New("inference client: invalid cursor or page bounds")
 	}
-	wait := time.Duration(waitMS) * time.Millisecond
-	if transport.Timeout > time.Duration(math.MaxInt64)-wait {
-		return DeltaPage{}, errors.New("inference client: wait budget overflow")
-	}
-	transport.Timeout += wait
-	page, err := call(transport)
+	page, err := call(transport.WithWait(time.Duration(waitMS) * time.Millisecond))
 	if err != nil {
 		return page, err
 	}

@@ -132,6 +132,7 @@ func TestImageV2CallerLocalOnlyAcceptsLocalPolicy(t *testing.T) {
 	host := router.OpenAICompatible("local-image", f.server.URL, "/v1", []string{"gpt-image-1"})
 	host.Profiles = []string{router.ProfileImage}
 	f.provider.cfg.Router = router.New(host)
+	f.provider.cfg.LocalHTTP = fixtureEngineHTTP(f.server.Client())
 	f.provider.cfg.ResolveSelectionV2 = func(context.Context, Subject, string) (wire.SelectionPolicyV2, bool, error) {
 		return wire.SelectionPolicyV2{Name: "images", Candidates: []wire.SelectionCandidateV2{{Model: "gpt-image-1", Placement: wire.CandidatePlacementLocal}}}, true, nil
 	}

@@ -381,7 +381,7 @@ func TestImageOperationIsProfileIsolated(t *testing.T) {
 	if got := f.provider.Observe(context.Background(), caller, a.Operation, 0, 1, 65536, 0); got.Outcome != wire.PageOutcomeUnknown {
 		t.Fatalf("cross observe %+v", got)
 	}
-	if got := f.provider.Cancel(caller, a.Operation); got.Outcome != wire.CancelOutcomeUnknown {
+	if got := f.provider.Cancel(context.Background(), caller, a.Operation); got.Outcome != wire.CancelOutcomeUnknown {
 		t.Fatalf("cross cancel %+v", got)
 	}
 	_, end := drainImage(t, f.provider, caller, a.Operation)
@@ -443,16 +443,6 @@ func TestImagePollingClampsZeroRetryAfter(t *testing.T) {
 	}
 }
 
-func TestImagePollingHasTotalBudget(t *testing.T) {
-	ctx, cancel := imagePollContext(context.Background())
-	defer cancel()
-	deadline, ok := ctx.Deadline()
-	remaining := time.Until(deadline)
-	if !ok || remaining <= maximumImagePollTime-time.Second || remaining > maximumImagePollTime {
-		t.Fatalf("poll budget deadline ok=%v remaining=%v", ok, remaining)
-	}
-}
-
 func TestQueuedImagePollFailureCancelsKnownJob(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -504,6 +494,8 @@ func TestQueuedImagePollFailureCancelsKnownJob(t *testing.T) {
 			},
 			roundTrip: func(r *http.Request, cancels *int) *http.Response {
 				switch r.URL.Path {
+				case "/ws":
+					return upgradeResponse(r)
 				case "/prompt":
 					return imageResponse(http.StatusOK, `{"prompt_id":"p1"}`, map[string]string{"Retry-After": "0"})
 				case "/queue":
@@ -578,7 +570,7 @@ func TestQueuedImagesStopBeforeAggregateLimitDownload(t *testing.T) {
 func TestComfyWorkflowRunsPromptHistoryAndView(t *testing.T) {
 	var mu sync.Mutex
 	var paths []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withComfyEvents(newComfyStream(), func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		paths = append(paths, r.URL.Path)
 		mu.Unlock()
@@ -615,7 +607,7 @@ func TestComfyTerminalErrorDoesNotPollOrExposeDetails(t *testing.T) {
 	for _, completed := range []bool{false, true} {
 		t.Run(fmt.Sprint(completed), func(t *testing.T) {
 			var polls, views, deletes int
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewServer(withComfyEvents(newComfyStream(), func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Retry-After", "0")
 				switch r.URL.Path {
 				case "/prompt":
@@ -645,33 +637,30 @@ func TestComfyTerminalErrorDoesNotPollOrExposeDetails(t *testing.T) {
 	}
 }
 
-func TestComfyPendingHistoryWaitsForSuccessfulOutput(t *testing.T) {
+// The run reads /history once, after ComfyUI's terminal event.
+func TestComfyFinishedRunReadsHistoryOnce(t *testing.T) {
 	var polls int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withComfyEvents(newComfyStream(), func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "0")
 		switch r.URL.Path {
 		case "/prompt":
 			io.WriteString(w, `{"prompt_id":"p1"}`)
 		case "/history/p1":
 			polls++
-			if polls == 1 {
-				io.WriteString(w, `{"p1":{"status":{"completed":false},"outputs":{}}}`)
-			} else {
-				io.WriteString(w, `{"p1":{"status":{"completed":true,"status_str":"success"},"outputs":{"7":{"images":[{"filename":"out.png"}]}}}}`)
-			}
+			io.WriteString(w, `{"p1":{"status":{"completed":true,"status_str":"success"},"outputs":{"7":{"images":[{"filename":"out.png"}]}}}}`)
 		case "/view":
 			w.Write(pngOne)
 		}
 	}))
 	defer server.Close()
 	reply := runComfyImage(context.Background(), server.Client(), router.ComfyUI(server.URL), "model.safetensors", wire.ImageRequest{Prompt: "test", Size: "512x512", Count: 1, Extensions: map[string]string{}}, imageTestBounds(), func(int64, string) {})
-	if reply.outcome != wire.ReplyOutcomeCompleted || len(reply.images) != 1 || polls != 2 {
+	if reply.outcome != wire.ReplyOutcomeCompleted || len(reply.images) != 1 || polls != 1 {
 		t.Fatalf("reply=%+v polls=%d", reply, polls)
 	}
 }
 
 func TestComfyMalformedHistoryRefused(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withComfyEvents(newComfyStream(), func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "0")
 		switch r.URL.Path {
 		case "/prompt":
@@ -692,7 +681,7 @@ func TestComfyMalformedHistoryRefused(t *testing.T) {
 func TestComfyCancellationDeletesQueuedPrompt(t *testing.T) {
 	historyStarted := make(chan struct{})
 	deleted := make(chan []string, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withComfyEvents(newComfyStream(), func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/prompt":
 			w.Header().Set("Retry-After", "0")

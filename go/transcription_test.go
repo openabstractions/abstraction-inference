@@ -89,7 +89,7 @@ func TestTranscriptionOrdersThirtySecondSegmentsAndResumesCursor(t *testing.T) {
 	if got := f.provider.Observe(context.Background(), caller, a.Operation, 0, 1, 65536, 0); got.Outcome != wire.PageOutcomeUnknown {
 		t.Fatalf("cross-profile observe %+v", got)
 	}
-	if got := f.provider.Cancel(caller, a.Operation); got.Outcome != wire.CancelOutcomeUnknown {
+	if got := f.provider.Cancel(context.Background(), caller, a.Operation); got.Outcome != wire.CancelOutcomeUnknown {
 		t.Fatalf("cross-profile cancel %+v", got)
 	}
 
@@ -232,7 +232,7 @@ func TestTranscriptionCannotObserveOrCancelChatOperation(t *testing.T) {
 	if got := f.provider.ObserveTranscription(context.Background(), caller, a.Operation, 0, 1, 65536, 0); got.Outcome != wire.PageOutcomeUnknown {
 		t.Fatalf("cross-profile observe %+v", got)
 	}
-	if got := f.provider.CancelTranscription(caller, a.Operation); got.Outcome != wire.CancelOutcomeUnknown {
+	if got := f.provider.CancelTranscription(context.Background(), caller, a.Operation); got.Outcome != wire.CancelOutcomeUnknown {
 		t.Fatalf("cross-profile cancel %+v", got)
 	}
 	_, end, _ := drain(t, f.provider, caller, a.Operation)
@@ -285,6 +285,7 @@ func TestWhisperCPPRefusesNonWAVBeforeContent(t *testing.T) {
 	r.Survey()
 	contentCalls := 0
 	p, err := New(Config{Router: r, Decide: func(context.Context, Subject, string, string) (string, error) { return "permitted", nil },
+		LocalHTTP: fixtureEngineHTTP(nil),
 		Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
 			return nil, "applied"
 		},

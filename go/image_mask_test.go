@@ -90,6 +90,7 @@ func newMaskRoute(t *testing.T, wireName string, inputs map[string][]byte) *mask
 	routes.Survey()
 	store := &imageStore{}
 	p, err := New(Config{Router: routes, Decide: func(context.Context, Subject, string, string) (string, error) { return "permitted", nil },
+		LocalHTTP: fixtureEngineHTTP(server.Client()),
 		Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
 			return map[string]string{"Authorization": "Bearer fixture"}, "applied"
 		},

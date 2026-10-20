@@ -11,15 +11,11 @@ import (
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 )
 
-type fakeSpeech struct{ request wire.SpeechRequest }
+type fakeSpeech struct {
+	nopChat
+	request wire.SpeechRequest
+}
 
-func (*fakeSpeech) Start(context.Context, inference.Subject, wire.Request) wire.Admission {
-	return wire.Admission{}
-}
-func (*fakeSpeech) Observe(context.Context, inference.Subject, string, int64, int64, int64, int64) wire.DeltaPage {
-	return wire.DeltaPage{}
-}
-func (*fakeSpeech) Cancel(inference.Subject, string) wire.Cancellation { return wire.Cancellation{} }
 func (f *fakeSpeech) StartSpeech(_ context.Context, _ inference.Subject, request wire.SpeechRequest) wire.Admission {
 	f.request = request
 	return wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: "op"}
@@ -30,7 +26,7 @@ func (*fakeSpeech) ObserveSpeech(_ context.Context, _ inference.Subject, _ strin
 	}
 	return wire.DeltaPage{Outcome: wire.PageOutcomePage, Deltas: []wire.Delta{{Sequence: 1, Kind: wire.DeltaKindEnd, SpeechEnd: &wire.SpeechReply{Outcome: wire.ReplyOutcomeCompleted}}}, Next: 2, AtEnd: true}
 }
-func (*fakeSpeech) CancelSpeech(inference.Subject, string) wire.Cancellation {
+func (*fakeSpeech) CancelSpeech(context.Context, inference.Subject, string) wire.Cancellation {
 	return wire.Cancellation{Outcome: wire.CancelOutcomeCancelled}
 }
 

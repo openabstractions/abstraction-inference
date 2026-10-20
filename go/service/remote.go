@@ -96,7 +96,7 @@ func (r *remoteChat) Observe(operation string, cursor, maxDeltas, maxBytes, wait
 }
 
 func (r *remoteChat) Cancel(operation string) (wire.Cancellation, error) {
-	return r.provider.Cancel(r.subject, operation), nil
+	return r.provider.Cancel(r.ctx, r.subject, operation), nil
 }
 
 func (r *remoteChat) Embed(request wire.EmbedRequest) (wire.Embeddings, error) {
@@ -109,7 +109,18 @@ func (r *remoteTranscription) Start(request wire.TranscriptionRequest) (wire.Adm
 	return r.provider.StartTranscription(r.ctx, r.subject, request), nil
 }
 
+// StartByPolicy refuses on a remote route: a delegating runtime resolves its
+// caller's policy itself and asks Start for the chosen model.
+func (r *remoteTranscription) StartByPolicy(string, wire.TranscriptionRequest) (wire.Admission, error) {
+	return wire.Admission{Outcome: wire.StartOutcomeUnavailable, Reason: "selection:unavailable"}, nil
+}
+
 type remoteSpeech struct{ *remoteChat }
+
+// StartByPolicy refuses on a remote route, as transcription's does.
+func (r *remoteSpeech) StartByPolicy(string, wire.SpeechRequest) (wire.Admission, error) {
+	return wire.Admission{Outcome: wire.StartOutcomeUnavailable, Reason: "selection:unavailable"}, nil
+}
 
 type remoteImage struct{ *remoteChat }
 
@@ -120,7 +131,7 @@ func (r *remoteImage) Observe(operation string, cursor, maxDeltas, maxBytes, wai
 	return r.provider.ObserveImage(r.ctx, r.subject, operation, cursor, maxDeltas, maxBytes, waitMS), nil
 }
 func (r *remoteImage) Cancel(operation string) (wire.Cancellation, error) {
-	return r.provider.CancelImage(r.subject, operation), nil
+	return r.provider.CancelImage(r.ctx, r.subject, operation), nil
 }
 
 func (r *remoteSpeech) Start(request wire.SpeechRequest) (wire.Admission, error) {
@@ -130,7 +141,7 @@ func (r *remoteSpeech) Observe(operation string, cursor, maxDeltas, maxBytes, wa
 	return r.provider.ObserveSpeech(r.ctx, r.subject, operation, cursor, maxDeltas, maxBytes, waitMS), nil
 }
 func (r *remoteSpeech) Cancel(operation string) (wire.Cancellation, error) {
-	return r.provider.CancelSpeech(r.subject, operation), nil
+	return r.provider.CancelSpeech(r.ctx, r.subject, operation), nil
 }
 
 func (r *remoteTranscription) Observe(operation string, cursor, maxDeltas, maxBytes, waitMS int64) (wire.DeltaPage, error) {
@@ -138,5 +149,5 @@ func (r *remoteTranscription) Observe(operation string, cursor, maxDeltas, maxBy
 }
 
 func (r *remoteTranscription) Cancel(operation string) (wire.Cancellation, error) {
-	return r.provider.CancelTranscription(r.subject, operation), nil
+	return r.provider.CancelTranscription(r.ctx, r.subject, operation), nil
 }

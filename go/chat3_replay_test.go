@@ -17,7 +17,7 @@ import (
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
-func TestChat3OpaqueReplaySilentOriginEndsStalled(t *testing.T) {
+func TestChat3OpaqueReplayPingOnlyStreamFollowsCallerCancellation(t *testing.T) {
 	var mu sync.Mutex
 	clock := time.Now()
 	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
@@ -36,6 +36,7 @@ func TestChat3OpaqueReplaySilentOriginEndsStalled(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, ": ping\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n")
 		w.(http.Flusher).Flush()
 		close(opened)
 		<-r.Context().Done()
@@ -67,22 +68,30 @@ func TestChat3OpaqueReplaySilentOriginEndsStalled(t *testing.T) {
 	mu.Lock()
 	clock = clock.Add(180 * time.Second)
 	mu.Unlock()
-	select {
-	case <-f.provider.visible(caller, a.Request).finished:
-	case <-time.After(3 * time.Second):
-		t.Fatal("silent opaque replay did not stop at the origin stall bound")
+	page, err := client.Observe(a.Request, 0, 256, 65536, 0)
+	if err != nil || page.AtEnd {
+		t.Fatalf("ping-only request ended without a terminal event: %+v %v", page, err)
+	}
+	_, err = client.Cancel(a.Request)
+	if err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case <-cancelled:
 	case <-time.After(3 * time.Second):
-		t.Fatal("stalled replay did not cancel its upstream")
+		t.Fatal("caller cancellation did not reach the replay's upstream")
 	}
-	page, err := client.Observe(a.Request, 0, 256, 65536, 0)
+	select {
+	case <-f.provider.visible(caller, a.Request).finished:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+	page, err = client.Observe(a.Request, 0, 256, 65536, 0)
 	if err != nil || !page.AtEnd || len(page.Events) == 0 {
 		t.Fatalf("terminal %+v %v", page, err)
 	}
 	end := page.Events[len(page.Events)-1].End
-	if end == nil || end.Outcome != wire.ChatResultOutcomeFailed || end.Cause != "stalled" || posts.Load() != 1 {
+	if end == nil || end.Outcome != wire.ChatResultOutcomeCancelled || posts.Load() != 1 {
 		t.Fatalf("terminal %+v posts %d", end, posts.Load())
 	}
 }
@@ -200,7 +209,7 @@ func TestChat3ReplayRedactedBytesAndNoVisibleHistory(t *testing.T) {
 	ctx := withChat3Replay(context.Background(), []wire.ChatMessage{{Role: wire.RoleAssistant, Reasoning: []wire.ChatReplay{{Seal: wire.ReasoningSeal{Origin: router.WireAnthropicMessages, Bytes: seal}}}}}, nil)
 	req := wire.Request{Messages: []wire.Message{{Role: wire.RoleAssistant, Parts: []wire.Part{{Kind: wire.PartKindText, Text: "answer"}}}}}
 	body := chat3AnthropicBody("m", req, nil, nil, nil)
-	chat3ApplyReplay(ctx, router.WireAnthropicMessages, req, body, nil)
+	chat3ApplyReplay(ctx, router.WireAnthropicMessages, req, body, nil, anthropicCacheControls{})
 	raw, opaque, err := chat3ReplayEncoding(body)
 	if err != nil || !opaque || !bytes.Contains(raw, seal) || !json.Valid(raw) {
 		t.Fatalf("encoding %s opaque %v err %v", raw, opaque, err)

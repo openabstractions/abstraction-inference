@@ -43,8 +43,9 @@ func TestExecutionObservationBodyClosePrecedesOwnedFinalRecord(t *testing.T) {
 				}}
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: body}, nil
 			})}
-			p := &Provider{ctx: context.Background(), cfg: Config{HTTP: client, Now: func() time.Time { return now }, Record: func(record Record) { records = append(records, record) }}}
+			p := &Provider{ctx: context.Background(), cfg: Config{Now: func() time.Time { return now }, Record: func(record Record) { records = append(records, record) }}}
 			op := newOperation("observed", caller, &router.Host{Name: "fixture", Base: "http://fixture.invalid", Wire: router.WireOpenAICompatible}, "model", "", 16, base)
+			op.http = client
 			op.cancel = func() {}
 			p.runs.Add(1)
 			p.run(t.Context(), op, openAI{}, wire.Request{Messages: []wire.Message{{Role: wire.RoleUser, Parts: []wire.Part{{Kind: wire.PartKindText, Text: "prompt"}}}}}, nil, nil)

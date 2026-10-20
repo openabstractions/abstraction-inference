@@ -194,33 +194,33 @@ const windowCheckFloor = 1024
 // run of white space counted as one byte. Tokenizers spend at least that.
 func promptTokensAtLeast(req wire.Request) int64 {
 	var bytes int64
-	count := func(text string) {
-		space := false
-		for _, r := range text {
-			if unicode.IsSpace(r) {
-				if !space {
-					bytes++
-				}
-				space = true
-				continue
-			}
-			space = false
-			bytes += int64(utf8.RuneLen(r))
-		}
-	}
 	for _, m := range req.Messages {
 		for _, part := range m.Parts {
-			count(part.Text)
-			count(part.Name)
-			count(part.Arguments)
+			bytes += promptTextWeight(part.Text) + promptTextWeight(part.Name) + promptTextWeight(part.Arguments)
 		}
 	}
 	for _, t := range req.Tools {
-		count(t.Name)
-		count(t.Description)
-		count(t.Parameters)
+		bytes += promptTextWeight(t.Name) + promptTextWeight(t.Description) + promptTextWeight(t.Parameters)
 	}
-	return bytes / 6
+	return bytes / promptBytesPerEstimatedToken
+}
+
+const promptBytesPerEstimatedToken = 6
+
+// promptTextWeight counts UTF-8 bytes with each run of whitespace weighted as one byte.
+func promptTextWeight(text string) int64 {
+	var bytes int64
+	space := false
+	for _, r := range text {
+		if !unicode.IsSpace(r) {
+			bytes += int64(utf8.RuneLen(r))
+			space = false
+		} else if !space {
+			bytes++
+			space = true
+		}
+	}
+	return bytes
 }
 
 // cachedWindow is the router's latest survey observation of the window host

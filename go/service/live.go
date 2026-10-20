@@ -28,7 +28,7 @@ func (r *liveReceiver) Commit(id string) (wire.LiveInputResult, error) {
 	return r.host.provider.CommitLive(r.ctx, r.caller(), id), nil
 }
 func (r *liveReceiver) Cancel(id string) (wire.Cancellation, error) {
-	return r.host.provider.CancelLive(r.caller(), id), nil
+	return r.host.provider.CancelLive(r.ctx, r.caller(), id), nil
 }
 
 type remoteLive struct{ *remoteChat }
@@ -46,5 +46,5 @@ func (r *remoteLive) Commit(id string) (wire.LiveInputResult, error) {
 	return r.provider.CommitLive(r.ctx, r.subject, id), nil
 }
 func (r *remoteLive) Cancel(id string) (wire.Cancellation, error) {
-	return r.provider.CancelLive(r.subject, id), nil
+	return r.provider.CancelLive(r.ctx, r.subject, id), nil
 }

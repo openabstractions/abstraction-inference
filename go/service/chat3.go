@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 
+	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
 )
@@ -10,6 +11,22 @@ import (
 // chatV3Receiver uses the same attested boundary and first-use wait owner.
 // Registration stays explicit in host.go; this receiver alone offers no profile.
 type chatV3Receiver struct{ *receiver }
+
+type nativeChatFrameContext struct {
+	context.Context
+	frame *listen.FramedCall
+}
+
+func (c nativeChatFrameContext) ChatOperationFrame() *listen.FramedCall { return c.frame }
+
+func (r *chatV3Receiver) chatFrameContext(ctx context.Context) context.Context {
+	// ApplicationChatV3's owner is an ordinary unbound local service. A
+	// leaf, mediated or paired service keeps its own admission boundary.
+	if r.host.ApplicationChatV3 && r.call != nil {
+		return nativeChatFrameContext{ctx, r.call}
+	}
+	return ctx
+}
 
 func (r *chatV3Receiver) GetHistoryWindow() (wire.ChatHistoryRead, error) {
 	return r.host.provider.GetChatHistoryWindow(r.caller()), nil
@@ -24,7 +41,7 @@ func (r *chatV3Receiver) Start(request wire.RequestV3) (wire.ChatAdmission, erro
 	subject, rung, peer := r.bound()
 	var result wire.ChatAdmission
 	err := r.awaitAdmission(subject, rung, peer, func(ctx context.Context) (string, *string) {
-		result = r.host.provider.StartV3(ctx, subject, request)
+		result = r.host.provider.StartV3(r.chatFrameContext(ctx), subject, request)
 		return result.Outcome.String(), &result.Reason
 	})
 	if err != nil {
@@ -34,11 +51,11 @@ func (r *chatV3Receiver) Start(request wire.RequestV3) (wire.ChatAdmission, erro
 }
 
 func (r *chatV3Receiver) Observe(request string, cursor, maxEvents, maxBytes, waitMs int64) (wire.ChatPage, error) {
-	return r.host.provider.ObserveV3(r.call.WaitContext(), r.caller(), request, cursor, maxEvents, maxBytes, waitMs), nil
+	return r.host.provider.ObserveV3(r.chatFrameContext(r.call.WaitContext()), r.caller(), request, cursor, maxEvents, maxBytes, waitMs), nil
 }
 
 func (r *chatV3Receiver) Cancel(request string) (wire.ChatCancellation, error) {
-	return r.host.provider.CancelV3(r.caller(), request), nil
+	return r.host.provider.CancelV3(r.chatFrameContext(r.ctx), r.caller(), request), nil
 }
 
 type remoteChatV3 struct{ *remoteChat }
@@ -53,15 +70,15 @@ func (r *remoteChatV3) Observe(request string, cursor, maxEvents, maxBytes, wait
 	return r.provider.ObserveV3(r.ctx, r.subject, request, cursor, maxEvents, maxBytes, waitMs), nil
 }
 func (r *remoteChatV3) Cancel(request string) (wire.ChatCancellation, error) {
-	return r.provider.CancelV3(r.subject, request), nil
+	return r.provider.CancelV3(r.ctx, r.subject, request), nil
 }
 
 // DescribeMetadata states the provider's model capabilities for Describe; it
 // grants nothing and changes no admission.
 func (r *chatV3Receiver) DescribeMetadata() ([]string, map[string]string) {
 	if r.host == nil || r.host.ModelCapabilities == nil {
-		return nil, nil
+		return r.receiver.DescribeMetadata()
 	}
 	names, caps := r.host.ModelCapabilities()
-	return nil, router.CapabilityFacts(names, caps)
+	return nil, router.CapabilityFacts(names, caps, r.engines()...)
 }

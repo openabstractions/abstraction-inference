@@ -198,7 +198,7 @@ func (p *Provider) pickCandidate(ctx context.Context, candidate wire.SelectionCa
 		return nil, "", "selection:no_eligible_host", nil
 	}
 	p.survey.Lock()
-	decision, observedAt, err := p.cfg.Router.RouteContext(ctx, router.Request{Model: candidate.Model, Fresh: fresh, Hosts: &allowed, Profile: profile})
+	decision, states, err := p.cfg.Router.RouteWithHostStates(ctx, router.Request{Model: candidate.Model, Fresh: fresh, Hosts: &allowed, Profile: profile})
 	p.survey.Unlock()
 	if err != nil {
 		return nil, "", "selection:unavailable", nil
@@ -208,10 +208,6 @@ func (p *Provider) pickCandidate(ctx context.Context, candidate wire.SelectionCa
 		if host := byName[decision.Host]; host != nil {
 			return host, decision.Model, "", nil
 		}
-	}
-	states, _, _, _, statesAt := p.cfg.Router.Residency(false)
-	if !statesAt.Equal(observedAt) {
-		return nil, "", "router:" + decision.Verdict, nil
 	}
 	if reason := unverifiedEngineReason(decision, states, byName, profile); reason != "" {
 		// Missing native proof never grants the transport-outage fallback.

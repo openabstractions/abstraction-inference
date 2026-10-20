@@ -8,6 +8,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	identity "github.com/openabstractions/abstraction-identity"
+	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	rights "github.com/openabstractions/abstraction-rights/go/abstraction/rights/api"
 	router "github.com/openabstractions/abstraction-router/go"
@@ -16,13 +18,29 @@ import (
 
 type chat3RunKey struct{}
 type chat3Run struct {
-	request   wire.RequestV3
-	history   *chat3HistoryEntry
-	events    []wire.ChatEvent // operation.mu owns the retained window
-	result    chat3UpstreamResult
-	body      []byte
-	admission *wire.ChatAdmission
-	relayEnd  *wire.ChatResult
+	request            wire.RequestV3
+	history            *chat3HistoryEntry
+	accepted           bool             // the Start transferred this reservation to a run
+	events             []wire.ChatEvent // operation.mu owns the retained window
+	result             chat3UpstreamResult
+	body               []byte
+	admission          *wire.ChatAdmission
+	relayEnd           *wire.ChatResult
+	operationCaller    chatOperationCaller
+	startFrame         *listen.FramedCall
+	nativeCaller       *nativeChatCaller
+	windowCaller       *windowChatCaller // operation.mu owns the pending Window reference
+	measureNativeInput bool              // The ordinary native ingress attested the exact subject.
+	authorizingRefusal *rights.RefusalDetail
+
+	// The accepted worker owns activation and its pinned transport. The
+	// operation lock protects the last published waiting phase.
+	activation          *chatActivation
+	activationTransport *listen.FrameClient
+	waitPhase           wire.ChatProgressPhase
+	// nativeStartError is the in-process code from the authenticated native
+	// Start reply. operation.mu owns it. The wire terminal retains its cause.
+	nativeStartError wire.ServiceErrorCode
 	// reasoning and dropped are what this provider's own upstream attempt
 	// reports in the terminal: the reasoning the answer ran with and the
 	// request extensions the model does not take (chat3_reasoning.go).
@@ -112,6 +130,36 @@ func (p *Provider) StartV3(ctx context.Context, subject Subject, request wire.Re
 		}
 	}
 	state := &chat3Run{request: request, body: body}
+	if routeOf(ctx).name == RouteWindow {
+		if _, extension := ExtensionFromContext(ctx); !extension {
+			switch caller := ctx.(type) {
+			case interface {
+				ChatOperationCaller() (func() *identity.Peer, func(*identity.Peer, func()) bool)
+			}:
+				state.operationCaller.read, state.operationCaller.commit = caller.ChatOperationCaller()
+			case interface{ ChatOperationCaller() func() *identity.Peer }:
+				state.operationCaller.read = caller.ChatOperationCaller()
+			}
+			if owner, ok := ctx.(interface {
+				ChatPermissionProofOwner() (func(*identity.Peer) bool, func(*identity.Peer) (*identity.Binding, error), func(context.Context) bool, <-chan struct{})
+			}); ok {
+				state.operationCaller.generationCurrent, state.operationCaller.retain, state.operationCaller.matchesObservation, state.operationCaller.done = owner.ChatPermissionProofOwner()
+			}
+		}
+	}
+	if caller, ok := ctx.(chatOperationFrame); ok && routeOf(ctx).name == RouteNative {
+		state.startFrame = caller.ChatOperationFrame()
+		if state.startFrame != nil {
+			bound, err := identity.SubjectOf(PeerFromContext(ctx), listen.Program)
+			state.measureNativeInput = err == nil && bound.Account == subject.Account && bound.Program == subject.Program
+		}
+	}
+	settled := false
+	defer func() {
+		if !settled && !state.accepted && state.history != nil {
+			p.chat3History.abort(state.history, wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable, Reason: "history:unavailable"})
+		}
+	}()
 	ctx = context.WithValue(ctx, chat3RunKey{}, state)
 	var old wire.AdmissionV2
 	if request.Target.SelectionPolicy != "" && chat3HasGuarantee(request, wire.ChatGuaranteeLocalOnly) {
@@ -141,34 +189,56 @@ func (p *Provider) StartV3(ctx context.Context, subject Subject, request wire.Re
 		} else {
 			p.chat3History.abort(state.history, a)
 		}
+		settled = true
 	}
 	return a
 }
 
 // commitChat3 arbitrates concurrent fresh preflights at the operation commit.
 // A duplicate recovers the original admission and can never start another run.
-func (p *Provider) commitChat3(ctx context.Context, subject Subject, state *chat3Run) bool {
-	e, owner, outcome, retry, err := p.chat3History.reserve(subject, state.request.Identity, state.body, p.cfg.Now())
-	if err != nil {
-		p.report(err)
-		outcome = wire.ChatStartOutcomeUnavailable
-	}
-	if owner {
-		state.history = e
-		p.chat3History.begin(e)
-		return true
-	}
-	a := wire.ChatAdmission{Outcome: outcome, Reason: "history:" + outcome.String(), RetryAfterMs: chat3RetryHint(outcome, retry)}
-	if e != nil {
-		select {
-		case <-e.done:
-			a = e.admission
-		case <-ctx.Done():
-			a = wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable, Reason: "history:wait"}
+func (p *Provider) commitChat3(ctx context.Context, start *startAdmission, state *chat3Run) (bool, wire.StartOutcome, string) {
+	h := p.chat3History
+	a := wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable, Reason: "history:unavailable"}
+	var next *chat3Epoch
+	// A stale rotation plan gets one return to ordinary history admission.
+	for attempt := 0; attempt < 2; attempt++ {
+		e, owner, outcome, retry, plan := h.reserve(start.op.subject, state.request.Identity, state.body, p.cfg.Now())
+		if owner {
+			state.history = e
+			h.begin(e)
+			return true, wire.StartOutcomeAccepted, ""
+		}
+		if plan == nil {
+			a = wire.ChatAdmission{Outcome: outcome, Reason: "history:" + outcome.String(), RetryAfterMs: chat3RetryHint(outcome, retry)}
+			if e != nil {
+				select {
+				case <-e.done:
+					a = e.admission
+				case <-ctx.Done():
+					a = wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable, Reason: "history:wait"}
+				}
+			}
+			break
+		}
+		if next == nil {
+			id, err := freshChat3Epoch()
+			if err != nil {
+				p.report(err)
+				break
+			}
+			next = &chat3Epoch{id: id, entries: map[chat3HistoryKey]*chat3HistoryEntry{}}
+		}
+		if settled, startOutcome, reason := p.finishChat3Rotation(ctx, start, plan, next); settled {
+			if startOutcome == wire.StartOutcomeAccepted {
+				// The supplied old epoch is fenced. No Start uses the new ID.
+				state.admission = &wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnknown, Reason: "history:unknown"}
+			}
+			return false, startOutcome, reason
 		}
 	}
 	state.admission = &a
-	return false
+	outcome, reason := p.finishDuplicateStart(ctx, start)
+	return false, outcome, reason
 }
 
 func chat3Authority(reason string) *rights.RefusalDetail {
@@ -227,6 +297,19 @@ func validateChat3Request(request wire.RequestV3) string {
 		}
 		guarantees[guarantee] = true
 	}
+	for key, value := range request.Content.Extensions {
+		if _, sampling := samplingExtensions[key]; sampling {
+			if _, ok := samplingValue(key, value); !ok {
+				return "extension:" + key
+			}
+		}
+		if key == anthropicCacheExtension {
+			cache, ok := readAnthropicCacheControls(value)
+			if !ok || !cache.valid(request.Content) {
+				return "extension:" + key
+			}
+		}
+	}
 	if request.Target.SelectionPolicy != "" {
 		g := request.Content.Guarantees
 		if request.Content.Credential != "" || len(g) > 2 {
@@ -272,22 +355,33 @@ func validateChat3Request(request wire.RequestV3) string {
 	return ""
 }
 
-func chat3Supported(host *router.Host, request wire.RequestV3) string {
+func chat3Supported(host *router.Host, caps *router.ModelCapabilities, request wire.RequestV3) string {
 	if host.Wire != router.WireOpenAICompatible && host.Wire != router.WireAnthropicMessages && host.Wire != "" && host.Wire != router.WireNative && host.Wire != router.WireRemote {
 		return "wire:chat3"
 	}
-	// These controls require a router-owned per-model declaration. No current
-	// declaration attests them; refusing is safer than approximating a requirement.
+	if _, marked := request.Content.Extensions[anthropicCacheExtension]; marked &&
+		host.Wire != router.WireAnthropicMessages && host.Wire != router.WireNative && host.Wire != router.WireRemote {
+		return "extension:" + anthropicCacheExtension
+	}
+	// A strict tool, a required or named tool choice and parallel tool calls
+	// pass only to a model that declares the matching tool feature (architect
+	// ruling 2026-11-22 review, ruling 4); refusing is safer than
+	// approximating a requirement the model does not honour.
+	if caps == nil {
+		caps = &router.ModelCapabilities{}
+	}
+	declared := func(feature *bool) bool { return feature != nil && *feature }
 	for _, tool := range request.Content.Tools {
-		if tool.Strict != nil && *tool.Strict {
+		if tool.Strict != nil && *tool.Strict && !declared(caps.ToolsStrict) {
 			return "feature:strict-tools"
 		}
 	}
 	if o := request.Content.Options; o != nil {
-		if o.ToolChoice != nil && (o.ToolChoice.Kind == wire.ChatToolChoiceKindRequired || o.ToolChoice.Kind == wire.ChatToolChoiceKindNamed) {
+		if o.ToolChoice != nil && (o.ToolChoice.Kind == wire.ChatToolChoiceKindRequired || o.ToolChoice.Kind == wire.ChatToolChoiceKindNamed) &&
+			!declared(caps.ToolsRequired) {
 			return "feature:tool-choice"
 		}
-		if o.ParallelTools != nil && *o.ParallelTools {
+		if o.ParallelTools != nil && *o.ParallelTools && !declared(caps.ToolsParallel) {
 			return "feature:parallel-tools"
 		}
 	}
@@ -318,7 +412,7 @@ func (op *operation) emitChat3(event wire.ChatEvent, now time.Time) error {
 	}
 	if event.Part != nil && (event.Part.Text != "" || event.Part.Arguments != "" || event.Part.Name != "") {
 		op.timing.token(now)
-		op.generation.progress(now, true, false)
+		op.generation.output = true
 	}
 	op.appendChat3Locked(event)
 	return nil
@@ -328,6 +422,9 @@ func (op *operation) endChat3Locked(end wire.Reply, now time.Time) {
 	result := wire.ChatResult{Outcome: wire.ChatResultOutcomeFailed, Cause: end.Reason, Usage: op.chat3.result.Usage, Cost: op.chat3.result.Cost, Timing: op.timing.chatTiming()}
 	if end.Outcome == wire.ReplyOutcomeUnavailable {
 		result.RetryAfterMs = op.chat3.result.RetryAfterMs
+		if diagnostic := op.chat3.result.Diagnostic; diagnostic != "" && end.Reason == op.chat3.result.Cause {
+			result.Cause += ": " + diagnostic
+		}
 	}
 	if end.Outcome == wire.ReplyOutcomeCompleted {
 		result.Outcome = wire.ChatResultOutcomeCompleted
@@ -338,11 +435,25 @@ func (op *operation) endChat3Locked(end wire.Reply, now time.Time) {
 		}
 	} else if end.Outcome == wire.ReplyOutcomeCancelled {
 		result.Outcome = wire.ChatResultOutcomeCancelled
+	} else if op.authorizing && end.Outcome == wire.ReplyOutcomeRefused {
+		result.Refusal = op.chat3.authorizingRefusal
+		if result.Refusal == nil || result.Refusal.Decision.String() != strings.TrimPrefix(end.Reason, "rights:") {
+			result.Refusal = chat3Authority(end.Reason)
+		}
 	}
-	result.ServedBy = &wire.ServedBy{Place: op.placement, Server: op.host.Name, Machine: op.host.Domain}
+	if !op.authorizing {
+		result.ServedBy = &wire.ServedBy{Place: op.placement, Server: op.host.Name, Machine: op.host.Domain}
+	}
 	result.ReasoningApplied, result.DroppedExtensions = op.chat3.reasoning, op.chat3.dropped
 	if op.chat3.relayEnd != nil && ((end.Outcome == wire.ReplyOutcomeCompleted && op.chat3.relayEnd.Outcome == wire.ChatResultOutcomeCompleted) || (end.Outcome == wire.ReplyOutcomeCancelled && op.chat3.relayEnd.Outcome == wire.ChatResultOutcomeCancelled) || (end.Outcome == wire.ReplyOutcomeUnavailable && op.chat3.relayEnd.Outcome == wire.ChatResultOutcomeFailed)) {
+		served := result.ServedBy
 		result = *op.chat3.relayEnd
+		// A relayed remote terminal passes through unchanged; for a native
+		// provider served_by stays this runtime's own observation of its
+		// router decision (inference.thrift ServedBy).
+		if op.host.Wire != router.WireRemote {
+			result.ServedBy = served
+		}
 		op.chat3.relayed = true
 	}
 	op.chat3.terminal = &result
@@ -442,9 +553,9 @@ func (p *Provider) runChat3(ctx context.Context, op *operation, req wire.Request
 	attempt := withChat3Reasoning(ctx, plan)
 	var result chat3UpstreamResult
 	if op.host.Wire == router.WireAnthropicMessages {
-		result = runChat3Anthropic(attempt, p.cfg.HTTP, op.host, op.model, req, op.chat3.request.Content.Options, op.chat3.request.Content.Tools, images, headers, sink)
+		result = runChat3Anthropic(attempt, op.http, op.host, op.model, req, op.chat3.request.Content.Options, op.chat3.request.Content.Tools, images, headers, sink)
 	} else {
-		result = runChat3OpenAI(attempt, p.cfg.HTTP, op.host, op.model, req, op.chat3.request.Content.Options, op.chat3.request.Content.Tools, images, headers, sink)
+		result = runChat3OpenAI(attempt, op.http, op.host, op.model, req, op.chat3.request.Content.Options, op.chat3.request.Content.Tools, images, headers, sink)
 		if again, ok := withoutReasoning(op.host, req); ok && !chat3NamesReasoning(op.chat3.request) && result.Err == nil && result.Cause == "" && reasoning && !text && !called {
 			result = p.retryChat3WithoutReasoning(ctx, op, again, images, headers, sink, kinds, result)
 		}
@@ -498,7 +609,7 @@ func (p *Provider) retryChat3WithoutReasoning(ctx context.Context, op *operation
 	shifted.Usage = func(usage wire.ChatUsage) error { return sink.Usage(addChatUsage(first.Usage, usage)) }
 	// The second attempt asks for no reasoning through its extension alone;
 	// the first attempt's planned fields stay off it.
-	second := runChat3OpenAI(withChat3Reasoning(ctx, chat3Reasoning{}), p.cfg.HTTP, op.host, op.model, req, op.chat3.request.Content.Options, op.chat3.request.Content.Tools, images, headers, shifted)
+	second := runChat3OpenAI(withChat3Reasoning(ctx, chat3Reasoning{}), op.http, op.host, op.model, req, op.chat3.request.Content.Options, op.chat3.request.Content.Tools, images, headers, shifted)
 	none := wire.ChatReasoningEffortNone
 	op.mu.Lock()
 	op.chat3.reasoning = &wire.ChatReasoningApplied{Effort: &none, Support: wire.ChatReasoningSupportApplied}
@@ -507,27 +618,38 @@ func (p *Provider) retryChat3WithoutReasoning(ctx context.Context, op *operation
 	return second
 }
 
-func (p *Provider) ObserveV3(ctx context.Context, subject Subject, id string, cursor, maxEvents, maxBytes, waitMs int64) (page wire.ChatPage) {
+func (p *Provider) ObserveV3(ctx context.Context, subject Subject, id string, cursor, maxEvents, maxBytes, waitMs int64) wire.ChatPage {
+	page, _ := p.ObserveV3WithServiceError(ctx, subject, id, cursor, maxEvents, maxBytes, waitMs)
+	return page
+}
+
+// ObserveV3WithServiceError observes the page and, for an in-process caller,
+// the native Start service error code when that page contains the operation's
+// terminal failure. The code belongs to the same caller and operation as the page.
+func (p *Provider) ObserveV3WithServiceError(ctx context.Context, subject Subject, id string, cursor, maxEvents, maxBytes, waitMs int64) (page wire.ChatPage, nativeError wire.ServiceErrorCode) {
 	refuse := func(outcome wire.PageOutcome) wire.ChatPage {
 		return wire.ChatPage{Outcome: outcome, Events: []wire.ChatEvent{}, Next: cursor}
 	}
 	if subject.Account == "" || subject.Program == "" {
-		return refuse(wire.PageOutcomeForbidden)
+		return refuse(wire.PageOutcomeForbidden), ""
 	}
 	if cursor < 0 || maxEvents < 1 || maxEvents > 256 || maxBytes < 1 || maxBytes > 65536 || waitMs < 0 || waitMs > 30000 || id == "" || len(id) > 128 {
-		return refuse(wire.PageOutcomeInvalid)
+		return refuse(wire.PageOutcomeInvalid), ""
 	}
 	op := p.visible(subject, id)
 	if op == nil || op.chat3 == nil {
-		return refuse(wire.PageOutcomeUnknown)
+		return refuse(wire.PageOutcomeUnknown), ""
 	}
+	p.refreshNativeChatCaller(ctx, op)
+	op.observeWindowChatCaller(ctx)
 	op.observeBegin()
-	defer func() { op.observeEnd(p.cfg.Now(), ctx.Err() == nil && !page.AtEnd) }()
+	defer func() { p.observeEnd(op, ctx.Err() == nil && !page.AtEnd) }()
 	out := refuse(wire.PageOutcomePage)
 	status, err := op.observe.Wait(ctx, time.Duration(waitMs)*time.Millisecond, watch.Probe{Read: func() (bool, error) {
 		op.mu.Lock()
 		defer op.mu.Unlock()
 		out = refuse(wire.PageOutcomePage)
+		nativeError = ""
 		if cursor < op.base {
 			out.Outcome = wire.PageOutcomeGap
 			out.Next = op.base
@@ -550,6 +672,9 @@ func (p *Provider) ObserveV3(ctx context.Context, subject Subject, id string, cu
 			used += int64(len(raw))
 			out.Events = append(out.Events, event)
 			out.Next = event.Sequence + 1
+			if event.Kind == wire.ChatEventKindEnd && event.End != nil && event.End.Outcome == wire.ChatResultOutcomeFailed {
+				nativeError = op.chat3.nativeStartError
+			}
 		}
 		out.AtEnd = op.ended && out.Next == op.next
 		return cursor < op.next || op.ended, nil
@@ -560,22 +685,25 @@ func (p *Provider) ObserveV3(ctx context.Context, subject Subject, id string, cu
 		return nil
 	}})
 	if ctx.Err() != nil {
-		return refuse(wire.PageOutcomePage)
+		return refuse(wire.PageOutcomePage), ""
 	}
 	if err != nil || status == watch.Busy {
-		return refuse(wire.PageOutcomeUnavailable)
+		return refuse(wire.PageOutcomeUnavailable), ""
 	}
 	if _, err := wire.ToJSON(out); err != nil {
-		return refuse(wire.PageOutcomeUnavailable)
+		return refuse(wire.PageOutcomeUnavailable), ""
 	}
-	return out
+	if nativeError != "" && (!out.AtEnd || ctx.Err() != nil || p.visible(subject, id) != op) {
+		nativeError = ""
+	}
+	return out, nativeError
 }
 
-func (p *Provider) CancelV3(subject Subject, id string) wire.ChatCancellation {
+func (p *Provider) CancelV3(ctx context.Context, subject Subject, id string) wire.ChatCancellation {
 	if op := p.visible(subject, id); op != nil && op.chat3 == nil {
 		return wire.ChatCancellation{Outcome: wire.CancelOutcomeUnknown}
 	}
-	old := p.cancelProfile(subject, id, router.ProfileChat)
+	old := p.cancelProfile(ctx, subject, id, router.ProfileChat)
 	out := wire.ChatCancellation{Outcome: old.Outcome}
 	if old.ReplyOutcome != nil {
 		value := wire.ChatResultOutcomeFailed
@@ -587,4 +715,10 @@ func (p *Provider) CancelV3(subject Subject, id string) wire.ChatCancellation {
 		out.ResultOutcome = &value
 	}
 	return out
+}
+
+func (p *Provider) refreshNativeChatCaller(ctx context.Context, op *operation) {
+	if frame, ok := ctx.(chatOperationFrame); ok && op.chat3.nativeCaller != nil && ctx.Err() == nil {
+		op.chat3.nativeCaller.refresh(frame.ChatOperationFrame(), p.cfg.Now)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	rightsclient "github.com/openabstractions/abstraction-rights/go/client"
+	"github.com/openabstractions/abstraction-rights/go/service/enforce"
 	"io"
 	"math"
 	"mime/multipart"
@@ -133,11 +134,19 @@ func transcriptionAdapterFor(host *router.Host) string {
 }
 
 func (p *Provider) StartTranscription(ctx context.Context, subject Subject, req wire.TranscriptionRequest) wire.Admission {
+	return p.startTranscription(ctx, subject, req, nil)
+}
+
+// startTranscription accepts a route chosen by a stored selection policy
+// (StartTranscriptionByPolicy). The selected route enters the same admission
+// and operation path as Start.
+func (p *Provider) startTranscription(ctx context.Context, subject Subject, req wire.TranscriptionRequest, selected *selectedRoute) wire.Admission {
 	started, via := p.cfg.Now(), routeOf(ctx)
 	extensions := separateExtensions(ctx, req.Extensions, nil)
 	via.claim = extensions.claim
 	refuse := func(outcome wire.StartOutcome, reason string, host *router.Host, model string) wire.Admission {
 		r := Record{Profile: router.ProfileTranscription, Route: via.name, Rung: via.rung, Account: subject.Account, Program: subject.Program, Model: req.Model, Family: familyOf(req.Model), Credential: req.Credential, Outcome: outcome.String(), Reason: reason, WallMS: p.cfg.Now().Sub(started).Milliseconds(), Domain: via.domain, Claim: via.claim}
+		noteOf(selected).apply(&r)
 		if host != nil {
 			r.Host, r.Model, r.Placement = host.Name, model, servedPlace(host)
 			if host.Wire == router.WireRemote {
@@ -157,12 +166,16 @@ func (p *Provider) StartTranscription(ctx context.Context, subject Subject, req 
 		return refuse(wire.StartOutcomeInvalid, reason, nil, "")
 	}
 	req.Extensions = extensions.vendor
-	host, model, reason := p.pick(ctx, req.Model, requestGuaranteeWords(req.Guarantees), req.Credential, router.ProfileTranscription)
+	host, model, reason := p.selectedOrPicked(ctx, selected, req.Model, requestGuaranteeWords(req.Guarantees), req.Credential, router.ProfileTranscription)
 	if host == nil {
 		return refuse(wire.StartOutcomeNoHost, reason, nil, "")
 	}
 	kind := transcriptionAdapterFor(host)
 	engine := p.transcriptionEngineFor(host)
+	upstream, reason := p.admittedHTTP(ctx, host, engine != nil)
+	if reason != "" {
+		return refuse(wire.StartOutcomeNoHost, reason, host, model)
+	}
 	if engine != nil {
 		kind = "engine"
 	}
@@ -177,7 +190,7 @@ func (p *Provider) StartTranscription(ctx context.Context, subject Subject, req 
 			return refuse(wire.StartOutcomeUnsupportedFeature, reason, host, model)
 		}
 	}
-	word, err := p.cfg.Decide(ctx, subject, ActionComplete, ResourceHost(host.Name))
+	word, err := p.decideSelectedHost(ctx, subject, host)
 	if err != nil || ctx.Err() != nil {
 		p.report(err)
 		return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
@@ -185,7 +198,7 @@ func (p *Provider) StartTranscription(ctx context.Context, subject Subject, req 
 	outcome, _ := rightsclient.ParseDecisionOutcome(word)
 	switch {
 	case outcome == rightsclient.DecisionOutcomePermitted:
-	case rightsclient.Evaluated(outcome):
+	case enforce.Evaluated(outcome):
 		if outcome == rightsclient.DecisionOutcomeNotGranted {
 			p.askInput(ctx, subject, InputAudio)
 		}
@@ -214,9 +227,10 @@ func (p *Provider) StartTranscription(ctx context.Context, subject Subject, req 
 	if p.active(subject) >= p.cfg.MaxOperations {
 		return refuse(wire.StartOutcomeExhausted, "capacity", host, model)
 	}
-	var headers map[string]string
+	var start startAdmission
+	defer p.releaseStart(&start)
 	if credential != "" && !remote {
-		headers, word = p.cfg.Apply(ctx, subject, TranscriptionContract, credential, router.Target(host.Base))
+		start.headers, word = p.cfg.Apply(ctx, subject, TranscriptionContract, credential, router.Target(host.Base))
 		switch word {
 		case "applied":
 		case "unavailable", "":
@@ -227,27 +241,21 @@ func (p *Provider) StartTranscription(ctx context.Context, subject Subject, req 
 	}
 	id, err := operationID()
 	if err != nil {
-		clear(headers)
 		return refuse(wire.StartOutcomeUnavailable, "capacity", host, model)
 	}
-	activity, admissionOutcome, admitReason := p.admitModel(ctx, host, router.ProfileTranscription, model, &subject, subject, credential)
-	if admissionOutcome != wire.StartOutcomeAccepted {
-		clear(headers)
-		return refuse(admissionOutcome, admitReason, host, model)
-	}
-	defer p.releaseModelActivity(activity)
 	op := newOperation(id, subject, host, model, credential, p.cfg.RetainedDeltas, started)
-	op.profile, op.route, op.remote = router.ProfileTranscription, via, remote
+	op.http = upstream
+	op.profile, op.route, op.remote, op.selection = router.ProfileTranscription, via, remote, noteOf(selected)
 	op.inputs = namedInputs(req.AudioDigest)
-	p.bindOperation(ctx, op)
-	runCtx, cancel := context.WithCancel(p.ctx)
-	op.cancel = cancel
-	if outcome, admitReason := p.admitOperationWithActivity(ctx, op, activity); outcome != wire.StartOutcomeAccepted {
-		cancel()
-		clear(headers)
+	runCtx := p.prepareStart(ctx, &start, op)
+	if outcome, reason := p.admitStart(ctx, &start); outcome != wire.StartOutcomeAccepted {
+		return refuse(outcome, reason, host, model)
+	}
+	if outcome, admitReason := p.admitOperationWithActivity(ctx, op, start.activity); outcome != wire.StartOutcomeAccepted {
 		return refuse(outcome, admitReason, host, model)
 	}
-	go p.runTranscription(runCtx, op, kind, req, audio, headers)
+	start.accepted = true
+	go p.runTranscription(runCtx, op, kind, req, audio, start.headers)
 	a := wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: id, Host: host.Name, Model: model}
 	p.bounds(&a)
 	return a
@@ -256,8 +264,8 @@ func (p *Provider) StartTranscription(ctx context.Context, subject Subject, req 
 func (p *Provider) ObserveTranscription(ctx context.Context, subject Subject, id string, cursor, maxDeltas, maxBytes, waitMS int64) wire.DeltaPage {
 	return p.observeProfile(ctx, subject, id, router.ProfileTranscription, cursor, maxDeltas, maxBytes, waitMS)
 }
-func (p *Provider) CancelTranscription(subject Subject, id string) wire.Cancellation {
-	return p.cancelProfile(subject, id, router.ProfileTranscription)
+func (p *Provider) CancelTranscription(ctx context.Context, subject Subject, id string) wire.Cancellation {
+	return p.cancelProfile(ctx, subject, id, router.ProfileTranscription)
 }
 
 func (p *Provider) runTranscription(ctx context.Context, op *operation, kind string, req wire.TranscriptionRequest, audio []byte, headers map[string]string) {
@@ -276,10 +284,10 @@ func (p *Provider) runTranscription(ctx context.Context, op *operation, kind str
 	case "native":
 		end = p.runNativeTranscription(ctx, op, req, audio, emit)
 	default:
-		end = runTranscriptionHTTP(ctx, p.cfg.HTTP, op.host, op.model, kind, req, audio, headers, emit)
+		end = runTranscriptionHTTP(ctx, op.http, op.host, op.model, kind, req, audio, headers, emit)
 	}
 	clear(headers)
-	uncertain := remoteExecutionUncertain(op, end.Outcome, end.Reason)
+	uncertain := executionUncertain(op, end.Outcome, end.Reason)
 	if reason := op.stopped(); reason != "" && !uncertain {
 		end.Outcome, end.Reason = wire.ReplyOutcomeCancelled, reason
 	} else if !uncertain && (p.ctx.Err() != nil || ctx.Err() != nil && end.Outcome == wire.ReplyOutcomeUnavailable) {

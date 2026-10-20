@@ -200,7 +200,7 @@ func TestChatAdmissionKeepsModelActivityUntilOperationRegistered(t *testing.T) {
 	if a.Outcome != wire.StartOutcomeAccepted || !f.provider.ActiveForModel("anthropic/claude-sonnet-5") {
 		t.Fatalf("admission %+v lost model activity", a)
 	}
-	if result := f.provider.Cancel(caller, a.Operation); result.Outcome != wire.CancelOutcomeCancelled && result.Outcome != wire.CancelOutcomeEnded {
+	if result := f.provider.Cancel(context.Background(), caller, a.Operation); result.Outcome != wire.CancelOutcomeCancelled && result.Outcome != wire.CancelOutcomeEnded {
 		t.Fatalf("cancel %+v", result)
 	}
 }
@@ -216,7 +216,7 @@ func TestImageAdmissionRetainsBoundGenerationAfterCancellation(t *testing.T) {
 	if a.Outcome != wire.StartOutcomeAccepted || !f.provider.HasBindingOperations(host.BindingID) {
 		t.Fatalf("admission %+v did not retain bound generation", a)
 	}
-	_ = f.provider.CancelImage(caller, a.Operation)
+	_ = f.provider.CancelImage(context.Background(), caller, a.Operation)
 	if !f.provider.HasBindingOperations(host.BindingID) {
 		t.Fatal("cancel discarded retained generation before operation expiry")
 	}

@@ -70,6 +70,9 @@ func (claimSpeech) Observe(string, int64, int64, int64, int64) (wire.DeltaPage, 
 	return wire.DeltaPage{}, nil
 }
 func (claimSpeech) Cancel(string) (wire.Cancellation, error) { return wire.Cancellation{}, nil }
+func (c claimSpeech) StartByPolicy(_ string, r wire.SpeechRequest) (wire.Admission, error) {
+	return c.record(r.Extensions)
+}
 
 type claimTranscription struct{ claimUpstream }
 
@@ -80,6 +83,9 @@ func (claimTranscription) Observe(string, int64, int64, int64, int64) (wire.Delt
 	return wire.DeltaPage{}, nil
 }
 func (claimTranscription) Cancel(string) (wire.Cancellation, error) { return wire.Cancellation{}, nil }
+func (c claimTranscription) StartByPolicy(_ string, r wire.TranscriptionRequest) (wire.Admission, error) {
+	return c.record(r.Extensions)
+}
 
 type claimLive struct{ claimUpstream }
 
@@ -113,6 +119,9 @@ func (claimInventory) Offer(routerwire.OfferRequest) (routerwire.OfferSnapshot, 
 }
 func (claimInventory) ObserveOffer(routerwire.OfferRequest, string, int64) (routerwire.OfferObservation, error) {
 	return routerwire.OfferObservation{}, nil
+}
+func (claimInventory) ObserveHosts(string, int64) (routerwire.HostsObservation, error) {
+	return routerwire.HostsObservation{Outcome: routerwire.HostsObservationOutcomeUnavailable}, nil
 }
 
 type claimFixture struct {

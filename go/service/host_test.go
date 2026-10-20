@@ -64,8 +64,31 @@ func TestNativeAdmissionRetriesOnlyPermissionPreflights(t *testing.T) {
 	}
 }
 
+func TestNativeAdmissionRefusesAllowAfterSettlementDeadline(t *testing.T) {
+	r := &receiver{host: &Host{
+		ConfirmAllowedQuestions: func(ctx context.Context, _ inference.Subject, _ []string, _ string) (bool, error) {
+			<-ctx.Done()
+			return true, nil
+		},
+		PendingQuestions: func(context.Context, inference.Subject, []string) ([]string, error) {
+			t.Fatal("finished settlement reentered the Book to name a refusal")
+			return nil, nil
+		},
+	}}
+	reason := "credential:not_permitted:fixture"
+	const settleTestMargin = 20 * time.Millisecond
+	until := time.Now().Add(settleTestMargin)
+	err := r.settleAdmission(t.Context(), until, inference.Subject{}, "", nil, []string{"exact"}, &reason, func(context.Context) (string, *string) {
+		t.Fatal("Allow after the settlement deadline retried the admission")
+		return "", nil
+	})
+	if err != nil || reason != "credential:not_permitted:fixture" {
+		t.Fatal(reason, err)
+	}
+}
+
 func TestNativeQuestionHookFailureIsUnavailable(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	upstream, auth, mu := fakeUpstream(t, false)
@@ -100,7 +123,7 @@ func TestNativeQuestionHookFailureIsUnavailable(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- host.Serve(ctx) }()
 	defer func() { stop(); <-done; provider.Close() }()
-	v, err := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Timeout: 3 * time.Second}).Start(request())
+	v, err := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint), Timeout: 3 * time.Second}).Start(request())
 	if err != nil || v.Outcome != wire.StartOutcomeUnavailable || v.Reason != "admission:unavailable" || len(waits) != 1 {
 		t.Fatalf("failed wait: %+v %v waits=%d", v, err, len(waits))
 	}
@@ -113,6 +136,9 @@ func TestNativeQuestionHookFailureIsUnavailable(t *testing.T) {
 
 func endpointFor(t *testing.T) string {
 	t.Helper()
+	if endpoint, ok := xpcFixtureEndpoint(t); ok {
+		return endpoint
+	}
 	if runtime.GOOS == "windows" {
 		return fmt.Sprintf(`\\.\pipe\inference-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
 	}
@@ -161,9 +187,22 @@ type served struct {
 	program  string
 }
 
+// eventWait bounds a wait for an event the test itself caused: a second
+// before the test's deadline, and at most a minute. Under load a goroutine
+// or a pipe can take seconds to run, so a fixed short bound fails a correct
+// host.
+func eventWait(t *testing.T) time.Duration {
+	t.Helper()
+	bound := time.Minute
+	if deadline, ok := t.Deadline(); ok {
+		bound = min(bound, time.Until(deadline)-time.Second)
+	}
+	return bound
+}
+
 func (s *served) waitRecords(t *testing.T, count int) []inference.Record {
 	t.Helper()
-	timer := time.NewTimer(time.Second)
+	timer := time.NewTimer(eventWait(t))
 	defer timer.Stop()
 	for {
 		if records := s.records(); len(records) >= count {
@@ -183,7 +222,7 @@ func (s *served) waitRecords(t *testing.T, count int) []inference.Record {
 
 func serve(t *testing.T, hold bool) (*served, *[]string, *sync.Mutex) {
 	t.Helper()
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	up, auth, mu := fakeUpstream(t, hold)
@@ -234,7 +273,7 @@ func serve(t *testing.T, hold bool) (*served, *[]string, *sync.Mutex) {
 	done := make(chan error, 1)
 	go func() { done <- h.Serve(ctx) }()
 	t.Cleanup(func() { cancel(); <-done; p.Close() })
-	transport := listen.FrameClient{Endpoint: endpoint}.WithDefaults(35*time.Second, MaxFrameBytes)
+	transport := listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)}.WithDefaults(35*time.Second, MaxFrameBytes)
 	return &served{client: wire.NewChatClient(transport), endpoint: endpoint, host: h, program: program, recorded: recorded, records: func() []inference.Record {
 		recMu.Lock()
 		defer recMu.Unlock()
@@ -249,7 +288,7 @@ func request() wire.Request {
 
 func TestChatV2SharesCallerBoundOperationRegistry(t *testing.T) {
 	s, _, _ := serve(t, false)
-	transport := listen.FrameClient{Endpoint: s.endpoint}.WithDefaults(35*time.Second, MaxFrameBytes)
+	transport := listen.FrameClient{Endpoint: s.endpoint, Server: fixtureServer(s.endpoint)}.WithDefaults(35*time.Second, MaxFrameBytes)
 	v2 := wire.NewChatV2Client(transport)
 	legacy := request()
 	a, err := v2.Start(wire.RequestV2{Target: wire.Target{Model: legacy.Model}, Content: wire.RequestContent{
@@ -268,7 +307,7 @@ func TestChatV2SharesCallerBoundOperationRegistry(t *testing.T) {
 }
 
 func TestCallerGuaranteesOverNativeIPC(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	cloud := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("hosted effect") }))
@@ -306,7 +345,7 @@ func TestCallerGuaranteesOverNativeIPC(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- h.Serve(ctx) }()
 	defer func() { stop(); <-done }()
-	transport := listen.FrameClient{Endpoint: endpoint, Timeout: 3 * time.Second}
+	transport := listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint), Timeout: 3 * time.Second}
 	chat := wire.NewChatV2Client(transport)
 	image := wire.NewImageV2Client(transport)
 	q := wire.RequestV2{Target: wire.Target{SelectionPolicy: "default"}, Content: wire.RequestContent{Messages: request().Messages, Guarantees: []wire.RequestGuarantee{}}}
@@ -374,7 +413,7 @@ func TestStartObserveOverIPCBindsTheCallingProgram(t *testing.T) {
 }
 
 func TestNativeAdmissionCancellationEndsItsDecision(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	upstream, _, _ := fakeUpstream(t, false)
@@ -412,27 +451,27 @@ func TestNativeAdmissionCancellationEndsItsDecision(t *testing.T) {
 	defer func() { close(release); stop(); <-done; provider.Close() }()
 	call, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	client := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Timeout: 5 * time.Second}.WithContext(call))
+	client := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint), Timeout: 5 * time.Second}.WithContext(call))
 	returned := make(chan error, 1)
 	go func() { _, err := client.Start(request()); returned <- err }()
 	select {
 	case <-entered:
 	case err := <-returned:
 		t.Fatalf("Start missed its decision: %v", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(eventWait(t)):
 		t.Fatal("Start did not enter its decision")
 	}
 	cancel()
 	<-returned
 	select {
 	case <-ended:
-	case <-time.After(time.Second):
+	case <-time.After(eventWait(t)):
 		t.Fatal("caller cancellation left native admission deciding")
 	}
 }
 
 func TestNativeProviderIsMediatedAndForcedToLocalExecution(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	exe, err := os.Executable()
@@ -472,6 +511,7 @@ func TestNativeProviderIsMediatedAndForcedToLocalExecution(t *testing.T) {
 
 	downstreamRouter := router.New(router.Ollama(local.URL), router.NewHosted("hosted", hosted.URL+"/v1", router.WireOpenAICompatible, "fixture"))
 	downstream, err := inference.New(inference.Config{Router: downstreamRouter,
+		LocalHTTP: fixtureLocalEngine(t, local),
 		Decide: func(_ context.Context, subject inference.Subject, _, _ string) (string, error) {
 			if strings.EqualFold(subject.Program, program) {
 				return "permitted", nil
@@ -486,7 +526,7 @@ func TestNativeProviderIsMediatedAndForcedToLocalExecution(t *testing.T) {
 	downstreamEndpoint := endpointFor(t)
 	// A production leaf designates its runtime, which forwards the caller's
 	// cache partition.
-	downstreamHost, err := ListenDesignatedLeaf(downstreamEndpoint, downstream, inference.ExecutionAny, program)
+	downstreamHost, err := listenDesignatedAt(downstreamEndpoint, downstream, inference.ExecutionAny, program)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +558,7 @@ func TestNativeProviderIsMediatedAndForcedToLocalExecution(t *testing.T) {
 	go func() { upstreamDone <- upstreamHost.Serve(upstreamCtx) }()
 	defer func() { stopUpstream(); <-upstreamDone; upstream.Close() }()
 
-	client := wire.NewChatClient(listen.FrameClient{Endpoint: upstreamEndpoint}.WithDefaults(35*time.Second, MaxFrameBytes))
+	client := wire.NewChatClient(listen.FrameClient{Endpoint: upstreamEndpoint, Server: fixtureServer(upstreamEndpoint)}.WithDefaults(35*time.Second, MaxFrameBytes))
 	admission, err := client.Start(wire.Request{Model: "fixture-model", Guarantees: []wire.RequestGuarantee{wire.RequestGuaranteeHostedAllowed}, Credential: "fixture",
 		Messages: []wire.Message{{Role: wire.RoleUser, Parts: []wire.Part{{Kind: wire.PartKindText, Text: "hello"}}}}})
 	if err != nil || admission.Outcome != wire.StartOutcomeAccepted {
@@ -540,7 +580,7 @@ func TestNativeProviderIsMediatedAndForcedToLocalExecution(t *testing.T) {
 }
 
 func TestTwoRuntimeNativeCycleStopsAtTheLeafBeforeCallingBack(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	exe, err := os.Executable()
@@ -558,6 +598,9 @@ func TestTwoRuntimeNativeCycleStopsAtTheLeafBeforeCallingBack(t *testing.T) {
 	}
 	aEndpoint := endpointFor(t)
 	bEndpoint := aEndpoint + "-b"
+	if xpc, ok := xpcFixtureEndpoint(t); ok {
+		bEndpoint = xpc
+	}
 	aToB, err := router.NewNative("runtime-b", bEndpoint, listen.ServerExpectation{Principal: principal, Program: program}, []string{"cycle-model"}, []string{router.ProfileChat})
 	if err != nil {
 		t.Fatal(err)
@@ -591,7 +634,7 @@ func TestTwoRuntimeNativeCycleStopsAtTheLeafBeforeCallingBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bHost, err := ListenDesignatedLeaf(bEndpoint, bProvider, inference.ExecutionLocal, program)
+	bHost, err := listenDesignatedAt(bEndpoint, bProvider, inference.ExecutionLocal, program)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -607,7 +650,7 @@ func TestTwoRuntimeNativeCycleStopsAtTheLeafBeforeCallingBack(t *testing.T) {
 		bProvider.Close()
 	}()
 
-	client := wire.NewChatClient(listen.FrameClient{Endpoint: aEndpoint}.WithDefaults(5*time.Second, MaxFrameBytes))
+	client := wire.NewChatClient(listen.FrameClient{Endpoint: aEndpoint, Server: fixtureServer(aEndpoint)}.WithDefaults(5*time.Second, MaxFrameBytes))
 	admission, err := client.Start(wire.Request{Model: "cycle-model", Messages: []wire.Message{{Role: wire.RoleUser, Parts: []wire.Part{{Kind: wire.PartKindText, Text: "cycle"}}}}})
 	if err != nil || admission.Outcome != wire.StartOutcomeAccepted {
 		t.Fatalf("cycle admission %+v, %v", admission, err)
@@ -636,7 +679,7 @@ func TestTwoRuntimeNativeCycleStopsAtTheLeafBeforeCallingBack(t *testing.T) {
 }
 
 func TestRetireAdmissionsDrainsAnInFlightStartBeforeRefusingNewStarts(t *testing.T) {
-	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS == "darwin" {
+	if programProofUnavailable() {
 		t.Skip("Program proof unavailable")
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -657,6 +700,7 @@ func TestRetireAdmissionsDrainsAnInFlightStartBeforeRefusingNewStarts(t *testing
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	provider, err := inference.New(inference.Config{Router: router.New(route),
+		LocalHTTP: fixtureLocalEngine(t, upstream),
 		Decide: func(context.Context, inference.Subject, string, string) (string, error) {
 			once.Do(func() { close(entered) })
 			<-release
@@ -678,7 +722,7 @@ func TestRetireAdmissionsDrainsAnInFlightStartBeforeRefusingNewStarts(t *testing
 	done := make(chan error, 1)
 	go func() { done <- host.Serve(ctx) }()
 	defer func() { cancel(); <-done; provider.Close() }()
-	client := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint}.WithDefaults(5*time.Second, MaxFrameBytes))
+	client := wire.NewChatClient(listen.FrameClient{Endpoint: endpoint, Server: fixtureServer(endpoint)}.WithDefaults(5*time.Second, MaxFrameBytes))
 	request := wire.Request{Model: "fixture-model", Messages: []wire.Message{{Role: wire.RoleUser, Parts: []wire.Part{{Kind: wire.PartKindText, Text: "admit"}}}}}
 	admitted := make(chan wire.Admission, 1)
 	failed := make(chan error, 1)
@@ -692,9 +736,11 @@ func TestRetireAdmissionsDrainsAnInFlightStartBeforeRefusingNewStarts(t *testing
 	}()
 	select {
 	case <-entered:
+	case early := <-admitted:
+		t.Fatalf("Start completed before entering admission: %+v", early)
 	case err := <-failed:
 		t.Fatal(err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(eventWait(t)):
 		t.Fatal("Start did not enter admission")
 	}
 	retired := make(chan struct{})
@@ -710,7 +756,7 @@ func TestRetireAdmissionsDrainsAnInFlightStartBeforeRefusingNewStarts(t *testing
 	case first = <-admitted:
 	case err := <-failed:
 		t.Fatal(err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(eventWait(t)):
 		t.Fatal("in-flight Start did not finish")
 	}
 	if first.Outcome != wire.StartOutcomeAccepted {
@@ -718,7 +764,7 @@ func TestRetireAdmissionsDrainsAnInFlightStartBeforeRefusingNewStarts(t *testing
 	}
 	select {
 	case <-retired:
-	case <-time.After(3 * time.Second):
+	case <-time.After(eventWait(t)):
 		t.Fatal("retirement did not finish after admission")
 	}
 	second, err := client.Start(request)
@@ -753,7 +799,7 @@ func TestADisconnectMidObserveStopsTheWaitAndIdleClosesTheUpstream(t *testing.T)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	abandoned := wire.NewChatClient(listen.FrameClient{Endpoint: s.endpoint}.WithDefaults(35*time.Second, MaxFrameBytes).WithContext(ctx))
+	abandoned := wire.NewChatClient(listen.FrameClient{Endpoint: s.endpoint, Server: fixtureServer(s.endpoint)}.WithDefaults(35*time.Second, MaxFrameBytes).WithContext(ctx))
 	if _, err := abandoned.Observe(a.Operation, first.Next, 256, 65536, 30000); err == nil {
 		t.Fatal("the abandoned observe returned a page")
 	}
@@ -762,8 +808,16 @@ func TestADisconnectMidObserveStopsTheWaitAndIdleClosesTheUpstream(t *testing.T)
 	}
 	// Nobody observes now: past idle_ms (1 s) the operation is cancelled, and
 	// a later read finds its end cancelled. A read that returned a page
-	// before that would hold the operation as a handle (INF-Q3).
-	time.Sleep(1500 * time.Millisecond)
+	// before that would hold the operation as a handle (INF-Q3), so the test
+	// reads only once the operation's own record says it ended.
+	for timeout := time.After(eventWait(t)); !endedIdle(s.records(), a.Operation); {
+		select {
+		case <-s.recorded:
+		case <-time.After(10 * time.Millisecond):
+		case <-timeout:
+			t.Fatalf("the unobserved operation was not cancelled as idle: %+v", s.records())
+		}
+	}
 	cursor := first.Next
 	for attempts := 0; attempts < 8; attempts++ {
 		page, err := s.client.Observe(a.Operation, cursor, 256, 65536, 2000)
@@ -782,7 +836,18 @@ func TestADisconnectMidObserveStopsTheWaitAndIdleClosesTheUpstream(t *testing.T)
 	t.Fatal("the unobserved operation did not end")
 }
 
+// endedIdle reports whether records hold operation's end, cancelled as idle.
+func endedIdle(records []inference.Record, operation string) bool {
+	for _, r := range records {
+		if r.Operation == operation && r.Outcome == wire.ReplyOutcomeCancelled.String() && r.Reason == "idle" {
+			return true
+		}
+	}
+	return false
+}
+
 func TestNativeHostBoundsConcurrentConnectionsAndRecovers(t *testing.T) {
+	skipOverXPC(t, "it holds connections open with a partial frame header, and an XPC connection carries whole messages")
 	s, _, _ := serve(t, false)
 	connections := make([]io.Closer, 0, 64)
 	defer func() {
@@ -802,7 +867,7 @@ func TestNativeHostBoundsConcurrentConnectionsAndRecovers(t *testing.T) {
 			t.Fatalf("start held call %d: %v", i, err)
 		}
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(eventWait(t))
 	for len(s.host.slots) != cap(s.host.slots) {
 		if time.Now().After(deadline) {
 			t.Fatalf("held calls occupy %d of %d slots", len(s.host.slots), cap(s.host.slots))
@@ -815,7 +880,7 @@ func TestNativeHostBoundsConcurrentConnectionsAndRecovers(t *testing.T) {
 	for _, connection := range connections {
 		connection.Close()
 	}
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(eventWait(t))
 	for {
 		admission, err := s.client.Start(request())
 		if err == nil {
