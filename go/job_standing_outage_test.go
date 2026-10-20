@@ -100,7 +100,7 @@ func (j *standingJob) polls() int {
 func (j *standingJob) waitPolls(t *testing.T, more int) {
 	t.Helper()
 	want := j.polls() + more
-	for deadline := time.Now().Add(5 * time.Second); j.polls() < want; time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(testWait(t)); j.polls() < want; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the upstream work was not polled %d more times", more)
 		}
@@ -130,6 +130,7 @@ func TestInferenceJobInitialClaimUsesKeeperLeaseDuration(t *testing.T) {
 	const ttl = 600 * time.Millisecond
 	e := &JobExecution{leaseTTL: ttl}
 	store := new(initialStandingClaim)
+	//unchecked: the claim's outcome is read from the store below
 	e.dispatch(t.Context(), store, &job.Record{ID: "standing-outage"}, new(sync.WaitGroup), nil)
 	if store.ttl != ttl {
 		t.Fatalf("initial claim TTL was %v, want keeper TTL %v", store.ttl, ttl)
@@ -144,14 +145,14 @@ func TestAShortStandingOutageEndsNoInferenceJob(t *testing.T) {
 	j := newStandingJob(t, 600*time.Millisecond)
 	before := j.epoch(t)
 	j.outage.Store(true)
-	// Longer than one renewal interval (a third of the lease), shorter
-	// than the lease.
-	time.Sleep(350 * time.Millisecond)
-	j.outage.Store(false)
-	// The outage is only shown harmless if renewals met it.
-	if n := j.unansweredRenewals.Load(); n == 0 {
-		t.Fatal("no lease renewal was decided during the outage")
+	// The outage ends once one lease renewal met it, which is within the
+	// lease's lifetime.
+	for deadline := time.Now().Add(testWait(t)); j.unansweredRenewals.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no lease renewal was decided during the outage")
+		}
 	}
+	j.outage.Store(false)
 	j.waitPolls(t, 3)
 	// A lost lease is claimed again under a new epoch before polling resumes.
 	if after := j.epoch(t); after != before {
@@ -179,7 +180,7 @@ func TestALongStandingOutageLapsesAnInferenceJobsLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(testWait(t)); ; time.Sleep(10 * time.Millisecond) {
 		r, err := store.Load(j.op)
 		if err == nil && !r.Lease.Held(time.Now()) {
 			break

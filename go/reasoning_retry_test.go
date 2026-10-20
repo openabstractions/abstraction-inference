@@ -16,8 +16,9 @@ import (
 )
 
 // localThinker is a model server on this machine, listed on Ollama's routes,
-// whose model spends any output limit on reasoning and answers "Paris" when
-// asked for reasoning_effort none. refuseNone answers that second ask 400.
+// whose model reasons as many tokens as the output limit and then ends by
+// itself with no answer, and answers "Paris" when asked for
+// reasoning_effort none. refuseNone answers that second ask 400.
 type localThinker struct {
 	mu         sync.Mutex
 	asks       []map[string]any
@@ -60,7 +61,7 @@ func (l *localThinker) serve(w http.ResponseWriter, r *http.Request) {
 	for range int(limit) {
 		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hmm \"}}]}\n\n")
 	}
-	fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n")
+	fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
 	fmt.Fprintf(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":%d}}\n\ndata: [DONE]\n\n", int(limit))
 }
 

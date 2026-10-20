@@ -269,7 +269,7 @@ func setupWith(t *testing.T, o fixtureOptions) *fixture {
 			}
 			return Grant{}, KeyVerified
 		},
-		Models: func(context.Context, inference.Subject) []string { return []string{model} },
+		Models: func(context.Context, inference.Subject) ([]string, error) { return []string{model}, nil },
 		Families: func(context.Context) []router.Family {
 			families, _ := r.Models(false)
 			return families

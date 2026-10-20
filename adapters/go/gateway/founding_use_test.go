@@ -224,7 +224,7 @@ func (f *foundingUse) open(t *testing.T) *foundingUse {
 		// The runtime's listing rule for a client with no rules is tested
 		// through its own decision point in serve's
 		// TestFoundingUseThroughTheRuntimesDecisionPoint.
-		Models: func(context.Context, inference.Subject) []string { return []string{deepseekModel} },
+		Models: func(context.Context, inference.Subject) ([]string, error) { return []string{deepseekModel}, nil },
 		// The presenter fixture answers the question: allow writes the rule
 		// and the held call is admitted again.
 		Await: func(ctx context.Context, _ inference.Subject, ids []string) bool {

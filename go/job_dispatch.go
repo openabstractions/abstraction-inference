@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	job "github.com/openabstractions/abstraction-job/go"
 	acceptance "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
@@ -265,23 +266,37 @@ func (e *JobExecution) noteChanges(records []*job.Record) {
 // Serve waits for at shutdown, and ended, when set, is signalled once the
 // execution has stopped. refused reports a claim the store failed for a
 // reason other than another holder; the job waits waitingRetryDelay.
-func (e *JobExecution) dispatch(ctx context.Context, store job.Store, record *job.Record, running *sync.WaitGroup, ended chan<- struct{}) (refused bool) {
+//
+// heldFor is how long another holder's lease, found by the claim, still
+// runs; the sweep wakes when it ends. The listing the claim followed can
+// show that lease ended or absent: a renewal that reached the store just
+// before its expiry, or a listing read before the holder's last write.
+func (e *JobExecution) dispatch(ctx context.Context, store job.Store, record *job.Record, running *sync.WaitGroup, ended chan<- struct{}) (refused bool, heldFor time.Duration, leased bool) {
 	if !e.startExecuting(record.ID) {
-		return false
+		return false, 0, false
 	}
-	held, err := store.Claim(record.ID, "inference-service-"+job.NewID(), e.leaseDuration())
+	claimed, err := store.Claim(record.ID, "inference-service-"+job.NewID(), e.leaseDuration())
 	if err != nil {
 		e.stopExecuting(record.ID)
 		if errors.Is(err, job.ErrLeaseHeld) {
 			// The holder's lease is the next sweep's deadline.
-			return false
+			// A claim refused with no live lease to wait for (a newer epoch,
+			// dependencies still running) is tried after the waiting delay.
+			if current, loadErr := store.Load(record.ID); loadErr == nil && !current.State.Terminal() {
+				if left := time.Until(current.Lease.ExpiresAt.Time); current.Lease.Held(time.Now()) && left > 0 {
+					return false, left, true
+				}
+			}
+			// Unread, the claim is tried again after the waiting delay.
+			return true, 0, false
 		}
 		if e.onError != nil {
 			e.onError(fmt.Errorf("inference job %s: claim: %w", record.ID, err))
 		}
 		e.noteWaiting(record.ID)
-		return true
+		return true, 0, false
 	}
+	held := claimed
 	running.Add(1)
 	go func() {
 		defer running.Done()
@@ -296,7 +311,7 @@ func (e *JobExecution) dispatch(ctx context.Context, store job.Store, record *jo
 			e.onError(fmt.Errorf("inference job %s: %w", record.ID, err))
 		}
 	}()
-	return false
+	return false, 0, false
 }
 
 func (e *JobExecution) startExecuting(id string) bool {

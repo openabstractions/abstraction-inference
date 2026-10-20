@@ -74,7 +74,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - name: locate public module
@@ -119,7 +119,10 @@ jobs:
           esac
           go build -mod=readonly ./...
           n=$(go list -mod=readonly -f '{{if or .TestGoFiles .XTestGoFiles}}x{{end}}' ./... | grep -c x || true)
-          go test -mod=readonly -count=1 -timeout=5m ./...
+          # A module whose tests start real engines names its own limit.
+          timeout=5m
+          if [ -f .go-test-timeout ]; then timeout=$(cat .go-test-timeout); fi
+          go test -mod=readonly -count=1 -timeout="$timeout" ./...
           printf '%s: public module built; %s packages have tests; GOWORK=off, pinned dependencies only\n' "$RUNNER_OS" "$n" >> "$GITHUB_STEP_SUMMARY"
           if [ "$n" -eq 0 ]; then
             echo 'No tests exist in this module; this result proves compilation only.' >> "$GITHUB_STEP_SUMMARY"

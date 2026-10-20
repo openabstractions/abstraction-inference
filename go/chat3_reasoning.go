@@ -109,18 +109,18 @@ func chat3SupportedExtensions(host *router.Host, caps *router.ModelCapabilities,
 }
 
 // planChat3Reasoning maps the caller's reasoning choice onto model's wire on
-// host (ruling §2):
-//   - a llama.cpp engine behind modelhost gets reasoning_effort, and
-//     reasoning_budget_tokens for a named budget; modelhost turns none into
-//     thinking off and bounds every other effort (reserveAnswer);
+// host:
+//   - a llama.cpp model behind modelhost has a switch: enable_thinking false
+//     for none and true for any other effort, a level word approximated,
+//     and reasoning_budget_tokens for a named budget;
 //   - a host whose catalogue entry names reasoning_effort gets its own word
-//     for the effort, approximated when that word differs;
+//     for the effort, approximated when that word differs; on is the
+//     model's own default level;
 //   - an Anthropic host gets a thinking budget from the catalogue table;
 //   - any other model gets nothing, reported not_supported.
 //
-// With nothing named, a model served on this machine reasons at its bounded
-// default, reported; a hosted model gets its provider's default and no
-// parameter. A native reasoning extension the model takes wins.
+// With nothing named, no reasoning parameter is sent and the model reasons
+// as it does by itself. A native reasoning extension the model takes wins.
 func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapabilities, options *wire.ChatOptions, extensions map[string]string) chat3Reasoning {
 	var asked *wire.ChatReasoning
 	if options != nil {
@@ -141,8 +141,7 @@ func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapab
 	if native {
 		plan.nativeExtensions(control, extensions)
 		if asked != nil {
-			effort := asked.Effort
-			plan.applied = &wire.ChatReasoningApplied{Effort: &effort, Support: wire.ChatReasoningSupportOverridden}
+			plan.applied = reasoningApplied(levelOf(asked.Effort), wire.ChatReasoningSupportOverridden)
 			if asked.Budget != nil {
 				overridden := wire.ChatReasoningSupportOverridden
 				plan.applied.BudgetSupport = &overridden
@@ -152,36 +151,38 @@ func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapab
 	}
 	if !known {
 		if asked != nil {
-			effort := asked.Effort
-			plan.applied = &wire.ChatReasoningApplied{Effort: &effort, Support: wire.ChatReasoningSupportNotSupported}
+			plan.applied = reasoningApplied(levelOf(asked.Effort), wire.ChatReasoningSupportNotSupported)
 			plan.budgetUnsupported(asked)
 		}
 		return plan
 	}
 	if asked == nil {
-		// The model's own default: bounded on this machine and reported;
-		// a hosted provider's default with no parameter sent.
-		if control.Kind == router.ReasoningLlamaCpp && control.Default != "" {
-			if effort, ok := wire.ParseChatReasoningEffort(control.Default); ok {
-				plan.applied = &wire.ChatReasoningApplied{Effort: &effort, Support: wire.ChatReasoningSupportApplied}
-			}
+		// Nothing is sent; the model's own default is reported.
+		if control.Default != "" {
+			plan.applied = reasoningApplied(wire.ChatReasoningLevel(control.Default), wire.ChatReasoningSupportApplied)
 		}
 		return plan
 	}
-	effort := asked.Effort
-	word := effort.String()
-	plan.applied = &wire.ChatReasoningApplied{Effort: &effort, Support: wire.ChatReasoningSupportApplied}
+	effort := levelOf(asked.Effort)
+	word := string(effort)
+	plan.applied = reasoningApplied(effort, wire.ChatReasoningSupportApplied)
 	switch control.Kind {
 	case router.ReasoningLlamaCpp:
-		plan.fields = map[string]any{"reasoning_effort": word}
-		if asked.Budget != nil && effort != wire.ChatReasoningEffortNone {
-			plan.fields["reasoning_budget_tokens"] = *asked.Budget
+		plan.kwargs = map[string]any{"enable_thinking": effort != wire.ChatReasoningLevelNone}
+		if effort != wire.ChatReasoningLevelNone && effort != wire.ChatReasoningLevelOn {
+			plan.applied.Support = wire.ChatReasoningSupportApproximated
+		}
+		if asked.Budget != nil && effort != wire.ChatReasoningLevelNone {
+			plan.fields = map[string]any{"reasoning_budget_tokens": *asked.Budget}
 			budget, applied := *asked.Budget, wire.ChatReasoningSupportApplied
 			plan.applied.Budget, plan.applied.BudgetSupport = &budget, &applied
 		} else {
 			plan.budgetUnsupported(asked)
 		}
 	case router.ReasoningEffortField:
+		if effort == wire.ChatReasoningLevelOn {
+			word = control.Default
+		}
 		value := control.Values[word]
 		if value == "" {
 			plan.applied.Support = wire.ChatReasoningSupportNotSupported
@@ -194,10 +195,13 @@ func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapab
 		}
 		plan.budgetUnsupported(asked)
 	case router.ReasoningThinkingBudget:
-		if effort == wire.ChatReasoningEffortNone {
+		if effort == wire.ChatReasoningLevelNone {
 			plan.fields = map[string]any{"thinking": map[string]any{"type": "disabled"}}
 			plan.budgetUnsupported(asked)
 			return plan
+		}
+		if effort == wire.ChatReasoningLevelOn {
+			word = control.Default
 		}
 		budget, budgetSupport := control.Budgets[word], wire.ChatReasoningSupportApplied
 		if asked.Budget != nil {
@@ -213,8 +217,7 @@ func planChat3Reasoning(host *router.Host, model string, caps *router.ModelCapab
 		if budget < 1024 {
 			plan.fields = map[string]any{"thinking": map[string]any{"type": "disabled"}}
 			plan.applied.Support = wire.ChatReasoningSupportApproximated
-			none := wire.ChatReasoningEffortNone
-			plan.applied.Effort = &none
+			plan.applied = reasoningApplied(wire.ChatReasoningLevelNone, plan.applied.Support)
 			plan.budgetUnsupported(asked)
 			return plan
 		}
@@ -299,4 +302,19 @@ func chat3NamesReasoning(request wire.RequestV3) bool {
 		}
 	}
 	return false
+}
+
+// levelOf maps chat@3's closed effort word one to one onto the open level.
+func levelOf(effort wire.ChatReasoningEffort) wire.ChatReasoningLevel {
+	return wire.ChatReasoningLevel(effort.String())
+}
+
+// reasoningApplied reports level, and repeats it as effort when the word is
+// one chat@3 publishes; a newer word leaves effort absent for older readers.
+func reasoningApplied(level wire.ChatReasoningLevel, support wire.ChatReasoningSupport) *wire.ChatReasoningApplied {
+	applied := &wire.ChatReasoningApplied{Level: &level, Support: support}
+	if effort, ok := wire.ParseChatReasoningEffort(string(level)); ok {
+		applied.Effort = &effort
+	}
+	return applied
 }

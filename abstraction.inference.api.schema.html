@@ -392,7 +392,7 @@
 <div class="wrap"><table>
 <thead><tr><th>kind</th><th>types</th></tr></thead>
 <tbody>
-<tr><td>built in</td><td><code>AuditOutcome</code> <code>AuditRoute</code> <code>CancelOutcome</code> <code>CandidatePlacement</code> <code>ChatEventKind</code> <code>ChatHistoryOutcome</code> <code>ChatLoad</code> <code>ChatLoadSource</code> <code>ChatPartKind</code> <code>ChatProgressPhase</code> <code>ChatReasoningEffort</code> <code>ChatReasoningSupport</code> <code>ChatResultOutcome</code> <code>ChatStartOutcome</code> <code>ChatToolChoiceKind</code> <code>ChatUse</code> <code>DeltaKind</code> <code>EditOutcome</code> <code>EmbedOutcome</code> <code>FinishReason</code> <code>ImageMode</code> <code>KeyState</code> <code>ListOutcome</code> <code>LiveFormat</code> <code>LiveInputOutcome</code> <code>OperatorObservationOutcome</code> <code>PageOutcome</code> <code>PartKind</code> <code>PreloadOutcome</code> <code>ProgramBudgetEditOutcome</code> <code>ProgramBudgetReadOutcome</code> <code>ReplyOutcome</code> <code>Role</code> <code>SealOmission</code> <code>SelectionReadOutcome</code> <code>SelectionReason</code> <code>ServedPlace</code> <code>SpeechFormat</code> <code>StartOutcome</code> <code>StopReason</code> <code>TimestampMode</code> <code>TranscriptUnitKind</code> <code>VideoState</code> <code>binary</code> <code>bool</code> <code>i64</code> <code>string</code></td></tr>
+<tr><td>built in</td><td><code>AuditOutcome</code> <code>AuditRoute</code> <code>CancelOutcome</code> <code>CandidatePlacement</code> <code>ChatEventKind</code> <code>ChatHistoryOutcome</code> <code>ChatLoad</code> <code>ChatLoadSource</code> <code>ChatPartKind</code> <code>ChatProgressPhase</code> <code>ChatReasoningEffort</code> <code>ChatReasoningLevel</code> <code>ChatReasoningSupport</code> <code>ChatResultOutcome</code> <code>ChatStartOutcome</code> <code>ChatToolChoiceKind</code> <code>ChatUse</code> <code>DeltaKind</code> <code>EditOutcome</code> <code>EmbedOutcome</code> <code>FinishReason</code> <code>ImageMode</code> <code>KeyState</code> <code>ListOutcome</code> <code>LiveFormat</code> <code>LiveInputOutcome</code> <code>OperatorObservationOutcome</code> <code>PageOutcome</code> <code>PartKind</code> <code>PreloadOutcome</code> <code>ProgramBudgetEditOutcome</code> <code>ProgramBudgetReadOutcome</code> <code>ReplyOutcome</code> <code>Role</code> <code>SealOmission</code> <code>SelectionReadOutcome</code> <code>SelectionReason</code> <code>ServedPlace</code> <code>SpeechFormat</code> <code>StartOutcome</code> <code>StopReason</code> <code>TimestampMode</code> <code>TranscriptUnitKind</code> <code>VideoState</code> <code>binary</code> <code>bool</code> <code>i64</code> <code>string</code></td></tr>
 <tr><td>declared below</td><td><code>AudioChunk</code> <code>AuditEntry</code> <code>CeilingLimit</code> <code>ChatBlockEnd</code> <code>ChatContent</code> <code>ChatOptions</code> <code>ChatPart</code> <code>ChatProgress</code> <code>ChatReasoning</code> <code>ChatReasoningApplied</code> <code>ChatResult</code> <code>ChatTarget</code> <code>ChatTiming</code> <code>ChatToolChoice</code> <code>ChatUsage</code> <code>Cost</code> <code>Delivery</code> <code>HostEntry</code> <code>ImageProgress</code> <code>ImageReply</code> <code>ImageRequestContent</code> <code>ImageResult</code> <code>LiveReply</code> <code>LiveTranscript</code> <code>LocalKey</code> <code>Message</code> <code>Options</code> <code>Part</code> <code>ProgramBudget</code> <code>ReasoningSeal</code> <code>Reply</code> <code>RequestContent</code> <code>SelectionPolicyV2</code> <code>ServedBy</code> <code>SpeechReply</code> <code>Spend</code> <code>Target</code> <code>Temperature</code> <code>TranscriptSegment</code> <code>TranscriptionReply</code> <code>Usage</code> <code>acceptance.HistoryWindow</code> <code>acceptance.RequestIdentity</code> <code>rights.RefusalDetail</code></td></tr>
 <tr><td>container <span class="tag">[DEF-T3]</span></td><td><code>list&lt;ChatGuarantee&gt;</code> <code>list&lt;RequestGuarantee&gt;</code> <code>list&lt;string&gt;</code></td></tr>
 <tr><td>repeated record <span class="tag">[DEF-A9]</span></td><td><code>list&lt;AuditEntry&gt;</code> <code>list&lt;ChatEvent&gt;</code> <code>list&lt;ChatInputPart&gt;</code> <code>list&lt;ChatMessage&gt;</code> <code>list&lt;ChatReplay&gt;</code> <code>list&lt;ChatTool&gt;</code> <code>list&lt;Delivery&gt;</code> <code>list&lt;Delta&gt;</code> <code>list&lt;HostState&gt;</code> <code>list&lt;LocalKey&gt;</code> <code>list&lt;Message&gt;</code> <code>list&lt;Part&gt;</code> <code>list&lt;ProgramBudgetEntry&gt;</code> <code>list&lt;RequestEntry&gt;</code> <code>list&lt;SelectionCandidateV2&gt;</code> <code>list&lt;Tool&gt;</code></td></tr>
@@ -792,6 +792,7 @@
 <tr><td>2</td><td><code>budget</code></td><td><code>i64</code></td><td>optional · omitted when absent; range 1..1048576; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>3</td><td><code>support</code></td><td><code>ChatReasoningSupport</code></td><td>required</td><td>—</td></tr>
 <tr><td>4</td><td><code>budget_support</code></td><td><code>ChatReasoningSupport</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>5</td><td><code>level</code></td><td><code>ChatReasoningLevel</code></td><td>optional · omitted when absent</td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-ChatResult"><code>ChatResult</code></h3>
 <p class="meta">unknown fields <code>grant</code> · compact value span at most 1048576 bytes; raw value span at most 1048576 bytes</p>
@@ -1628,6 +1629,18 @@
 <tr><td>2</td><td><code>low</code></td><td><code>low</code></td></tr>
 <tr><td>3</td><td><code>medium</code></td><td><code>medium</code></td></tr>
 <tr><td>4</td><td><code>high</code></td><td><code>high</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-ChatReasoningLevel"><code>ChatReasoningLevel</code></h3>
+<p class="meta">a member this reader does not know is <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>none</code></td><td><code>none</code></td></tr>
+<tr><td>2</td><td><code>low</code></td><td><code>low</code></td></tr>
+<tr><td>3</td><td><code>medium</code></td><td><code>medium</code></td></tr>
+<tr><td>4</td><td><code>high</code></td><td><code>high</code></td></tr>
+<tr><td>5</td><td><code>max</code></td><td><code>max</code></td></tr>
+<tr><td>6</td><td><code>on</code></td><td><code>on</code></td></tr>
 </tbody></table></div>
 <h3 id="enum-SealOmission"><code>SealOmission</code></h3>
 <p class="meta">a member this reader does not know is <code>grant</code></p>

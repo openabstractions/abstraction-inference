@@ -272,6 +272,15 @@ class ChatReasoningEffort(_StrEnum):
     HIGH = "high"
 
 
+class ChatReasoningLevel(_StrEnum):
+    NONE = "none"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    MAX = "max"
+    ON = "on"
+
+
 class SealOmission(_StrEnum):
     ENCODED_SIZE = "encoded_size"
     INCOMPATIBLE_ORIGIN = "incompatible_origin"
@@ -883,13 +892,12 @@ class ChatOptions:
     """chat@3 controls. max_output is the total generated-output token cap,
     including reasoning where the provider counts it; zero keeps the provider
     default. reasoning is the caller's reasoning effort and optional reasoning
-    budget; absent keeps the model's catalogue default, which is always bounded
-    on a model served on this machine, and a hosted provider's own default with
-    no parameter sent. stop retains the existing eight-sequence bound. JSON
-    Schema and stop payload ceilings derive from IPC-F1; the whole request must
-    fit one frame. Required tool/schema semantics are checked against
-    router-owned capabilities before upstream bytes. No option promises an
-    answer or increases a declared cost/resource/operation bound."""
+    budget; absent sends no reasoning parameter, and the model reasons as it
+    does by itself. stop retains the existing eight-sequence bound. JSON Schema
+    and stop payload ceilings derive from IPC-F1; the whole request must fit one
+    frame. Required tool/schema semantics are checked against router-owned
+    capabilities before upstream bytes. No option promises an answer or
+    increases a declared cost/resource/operation bound."""
 
     max_output: int = 0
     temperature: Temperature | None = None
@@ -1085,15 +1093,17 @@ class ChatTiming:
 
 @dataclasses.dataclass(kw_only=True)
 class ChatReasoningApplied:
-    """The reasoning a chat@3 answer ran with. effort and budget are what the model
-    was given, or the model's bounded default when the caller named none;
-    support says what became of the effort, and budget_support of a budget the
-    caller named. A display fact; it grants nothing."""
+    """The reasoning a chat@3 answer ran with. level and budget are what the model
+    was given, or the model's own default when the caller named none; effort
+    repeats level when it is none, low, medium or high, and is absent for max
+    and on. support says what became of the effort, and budget_support of a
+    budget the caller named. A display fact; it grants nothing."""
 
     effort: ChatReasoningEffort | None = None
     budget: int | None = None
     support: ChatReasoningSupport | str = ""
     budget_support: ChatReasoningSupport | None = None
+    level: ChatReasoningLevel | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -4421,6 +4431,9 @@ def _write_chat_reasoning_applied(out, v, depth):
     if v.budget_support is not None:
         if not isinstance(v.budget_support, str):
             raise Refusal("wrong_type", 0)
+    if v.level is not None:
+        if not isinstance(v.level, str):
+            raise Refusal("wrong_type", 0)
     out += b"{"
     first = True
     if v.effort is not None:
@@ -4453,6 +4466,13 @@ def _write_chat_reasoning_applied(out, v, depth):
         _esc(out, "budget_support")
         out += b": "
         _esc(out, v.budget_support)
+    if v.level is not None:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "level")
+        out += b": "
+        _esc(out, v.level)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
@@ -11620,6 +11640,11 @@ def _read_chat_reasoning_applied(r):
                     raise r.refuse("duplicate_field")
                 seen |= 8
                 v.budget_support = r.string()
+            elif key == "level":
+                if seen & 16:
+                    raise r.refuse("duplicate_field")
+                seen |= 16
+                v.level = r.string()
             else:
                 if key in unknown_keys:
                     raise r.refuse("duplicate_key")
@@ -11645,6 +11670,8 @@ def _read_chat_reasoning_applied(r):
     v.support = _open_enum(ChatReasoningSupport, v.support)
     if v.budget_support is not None:
         v.budget_support = _open_enum(ChatReasoningSupport, v.budget_support)
+    if v.level is not None:
+        v.level = _open_enum(ChatReasoningLevel, v.level)
     return v
 
 
@@ -20951,7 +20978,7 @@ _SERVICE_RECORDS = {
     "ChatContent": (ChatContent, [("messages", "list<ChatMessage>", "never"), ("tools", "list<ChatTool>", "zero"), ("options", "ChatOptions", "absent"), ("extensions", "map<string,string>", "zero"), ("required_extensions", "list<string>", "zero"), ("guarantees", "list<enum>", "never"), ("credential", "string", "zero"), ]),
     "RequestV3": (RequestV3, [("identity", "OAImported0", "never"), ("target", "ChatTarget", "never"), ("content", "ChatContent", "never"), ("model_ref", "string", "absent"), ("conversation", "string", "zero"), ("use", "enum", "absent"), ]),
     "ChatTiming": (ChatTiming, [("queue_ms", "i64", "absent"), ("load_ms", "i64", "absent"), ("restore_ms", "i64", "absent"), ("prefill_ms", "i64", "absent"), ("decode_ms", "i64", "absent"), ("prefill_tokens", "i64", "absent"), ("reused_tokens", "i64", "absent"), ("load", "enum", "absent"), ("load_source", "enum", "absent"), ]),
-    "ChatReasoningApplied": (ChatReasoningApplied, [("effort", "enum", "absent"), ("budget", "i64", "absent"), ("support", "enum", "never"), ("budget_support", "enum", "absent"), ]),
+    "ChatReasoningApplied": (ChatReasoningApplied, [("effort", "enum", "absent"), ("budget", "i64", "absent"), ("support", "enum", "never"), ("budget_support", "enum", "absent"), ("level", "enum", "absent"), ]),
     "ChatResult": (ChatResult, [("outcome", "enum", "never"), ("cause", "string", "never"), ("finish_reason", "enum", "absent"), ("stop_sequence", "string", "absent"), ("usage", "ChatUsage", "never"), ("served_by", "ServedBy", "absent"), ("cost", "Cost", "absent"), ("refusal", "OAImported1", "absent"), ("retry_after_ms", "i64", "absent"), ("timing", "ChatTiming", "absent"), ("reasoning_applied", "ChatReasoningApplied", "absent"), ("dropped_extensions", "list<string>", "zero"), ]),
     "ChatEvent": (ChatEvent, [("sequence", "i64", "never"), ("kind", "enum", "never"), ("progress", "ChatProgress", "absent"), ("part", "ChatPart", "absent"), ("block_end", "ChatBlockEnd", "absent"), ("usage", "ChatUsage", "absent"), ("end", "ChatResult", "absent"), ]),
     "ChatAdmission": (ChatAdmission, [("outcome", "enum", "never"), ("reason", "string", "never"), ("request", "string", "never"), ("server", "string", "never"), ("model", "string", "never"), ("retention_ms", "i64", "never"), ("idle_ms", "i64", "never"), ("retained_deltas", "i64", "never"), ("preferred_model", "string", "zero"), ("selection_reason", "enum", "absent"), ("refusal", "OAImported1", "absent"), ("retry_after_ms", "i64", "absent"), ]),
@@ -24224,7 +24251,7 @@ _NAMED_RECORDS = {
     "ChatContent": (ChatContent, [("messages", "list<ChatMessage>", "never"), ("tools", "list<ChatTool>", "zero"), ("options", "ChatOptions", "absent"), ("extensions", "map<string,string>", "zero"), ("required_extensions", "list<string>", "zero"), ("guarantees", "list<enum>", "never"), ("credential", "string", "zero"), ]),
     "RequestV3": (RequestV3, [("identity", "OAImported0", "never"), ("target", "ChatTarget", "never"), ("content", "ChatContent", "never"), ("model_ref", "string", "absent"), ("conversation", "string", "zero"), ("use", "enum", "absent"), ]),
     "ChatTiming": (ChatTiming, [("queue_ms", "i64", "absent"), ("load_ms", "i64", "absent"), ("restore_ms", "i64", "absent"), ("prefill_ms", "i64", "absent"), ("decode_ms", "i64", "absent"), ("prefill_tokens", "i64", "absent"), ("reused_tokens", "i64", "absent"), ("load", "enum", "absent"), ("load_source", "enum", "absent"), ]),
-    "ChatReasoningApplied": (ChatReasoningApplied, [("effort", "enum", "absent"), ("budget", "i64", "absent"), ("support", "enum", "never"), ("budget_support", "enum", "absent"), ]),
+    "ChatReasoningApplied": (ChatReasoningApplied, [("effort", "enum", "absent"), ("budget", "i64", "absent"), ("support", "enum", "never"), ("budget_support", "enum", "absent"), ("level", "enum", "absent"), ]),
     "ChatResult": (ChatResult, [("outcome", "enum", "never"), ("cause", "string", "never"), ("finish_reason", "enum", "absent"), ("stop_sequence", "string", "absent"), ("usage", "ChatUsage", "never"), ("served_by", "ServedBy", "absent"), ("cost", "Cost", "absent"), ("refusal", "OAImported1", "absent"), ("retry_after_ms", "i64", "absent"), ("timing", "ChatTiming", "absent"), ("reasoning_applied", "ChatReasoningApplied", "absent"), ("dropped_extensions", "list<string>", "zero"), ]),
     "ChatEvent": (ChatEvent, [("sequence", "i64", "never"), ("kind", "enum", "never"), ("progress", "ChatProgress", "absent"), ("part", "ChatPart", "absent"), ("block_end", "ChatBlockEnd", "absent"), ("usage", "ChatUsage", "absent"), ("end", "ChatResult", "absent"), ]),
     "ChatAdmission": (ChatAdmission, [("outcome", "enum", "never"), ("reason", "string", "never"), ("request", "string", "never"), ("server", "string", "never"), ("model", "string", "never"), ("retention_ms", "i64", "never"), ("idle_ms", "i64", "never"), ("retained_deltas", "i64", "never"), ("preferred_model", "string", "zero"), ("selection_reason", "enum", "absent"), ("refusal", "OAImported1", "absent"), ("retry_after_ms", "i64", "absent"), ]),

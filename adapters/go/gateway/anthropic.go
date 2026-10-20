@@ -374,9 +374,10 @@ func fromAnthropicInto(in antRequest, images *inlineImages) (wire.RequestV3, err
 	if t := in.Thinking; t != nil {
 		switch t.Type {
 		case "enabled":
-			// The budget caps the thinking where the model takes one; high
-			// is the effort elsewhere, as the client asked to think.
-			reasoning := &wire.ChatReasoning{Effort: wire.ChatReasoningEffortHigh}
+			// chat@3 has no word for thinking at the model's own depth;
+			// medium is the nearest. A named budget goes on as named where
+			// the model takes one.
+			reasoning := &wire.ChatReasoning{Effort: wire.ChatReasoningEffortMedium}
 			if t.BudgetTokens > 0 {
 				budget := t.BudgetTokens
 				reasoning.Budget = &budget

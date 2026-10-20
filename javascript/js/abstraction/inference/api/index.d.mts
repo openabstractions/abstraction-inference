@@ -284,13 +284,12 @@ export interface ChatMessage {
 // chat@3 controls. max_output is the total generated-output token cap,
 // including reasoning where the provider counts it; zero keeps the provider
 // default. reasoning is the caller's reasoning effort and optional reasoning
-// budget; absent keeps the model's catalogue default, which is always bounded
-// on a model served on this machine, and a hosted provider's own default with
-// no parameter sent. stop retains the existing eight-sequence bound. JSON
-// Schema and stop payload ceilings derive from IPC-F1; the whole request must
-// fit one frame. Required tool/schema semantics are checked against
-// router-owned capabilities before upstream bytes. No option promises an answer
-// or increases a declared cost/resource/operation bound.
+// budget; absent sends no reasoning parameter, and the model reasons as it does
+// by itself. stop retains the existing eight-sequence bound. JSON Schema and
+// stop payload ceilings derive from IPC-F1; the whole request must fit one
+// frame. Required tool/schema semantics are checked against router-owned
+// capabilities before upstream bytes. No option promises an answer or increases
+// a declared cost/resource/operation bound.
 export interface ChatOptions {
   maxOutput: bigint;
   temperature: Temperature | null;
@@ -364,19 +363,24 @@ export interface ChatReasoning {
   budget: bigint | undefined;
 }
 
-// The reasoning a chat@3 answer ran with. effort and budget are what the model
-// was given, or the model's bounded default when the caller named none; support
-// says what became of the effort, and budget_support of a budget the caller
-// named. A display fact; it grants nothing.
+// The reasoning a chat@3 answer ran with. level and budget are what the model
+// was given, or the model's own default when the caller named none; effort
+// repeats level when it is none, low, medium or high, and is absent for max and
+// on. support says what became of the effort, and budget_support of a budget
+// the caller named. A display fact; it grants nothing.
 export interface ChatReasoningApplied {
   effort: ChatReasoningEffort | null;
   budget: bigint | undefined;
   support: ChatReasoningSupport | (string & {});
   budgetSupport: ChatReasoningSupport | (string & {}) | null;
+  level: ChatReasoningLevel | (string & {}) | null;
 }
 
 export type ChatReasoningEffort = (typeof ChatReasoningEffort)[keyof typeof ChatReasoningEffort];
 export declare const ChatReasoningEffort: Readonly<{ None: "none"; Low: "low"; Medium: "medium"; High: "high" }>;
+
+export type ChatReasoningLevel = (typeof ChatReasoningLevel)[keyof typeof ChatReasoningLevel];
+export declare const ChatReasoningLevel: Readonly<{ None: "none"; Low: "low"; Medium: "medium"; High: "high"; Max: "max"; On: "on" }>;
 
 export type ChatReasoningSupport = (typeof ChatReasoningSupport)[keyof typeof ChatReasoningSupport];
 export declare const ChatReasoningSupport: Readonly<{ Applied: "applied"; Approximated: "approximated"; NotSupported: "not_supported"; Overridden: "overridden" }>;

@@ -953,8 +953,12 @@ func (e *JobExecution) sweep(ctx context.Context, store job.Store, running *sync
 			soonest(left)
 			continue
 		}
-		if e.dispatch(ctx, store, record, running, ended) {
+		refused, heldFor, held := e.dispatch(ctx, store, record, running, ended)
+		if refused {
 			soonest(waitingRetryDelay)
+		}
+		if held {
+			soonest(heldFor)
 		}
 	}
 	return wait, ok

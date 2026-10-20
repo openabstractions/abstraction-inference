@@ -88,11 +88,14 @@ type ollamaModel struct {
 }
 
 // ollamaModels lists the names Models reports for subject with their facts.
-func (w *Window) ollamaModels(ctx context.Context, subject inference.Subject) []ollamaModel {
+func (w *Window) ollamaModels(ctx context.Context, subject inference.Subject) ([]ollamaModel, error) {
 	if w.cfg.Models == nil {
-		return nil
+		return nil, nil
 	}
-	names := w.cfg.Models(ctx, subject)
+	names, err := w.cfg.Models(ctx, subject)
+	if err != nil {
+		return nil, err
+	}
 	facts := map[string]ollamaModel{}
 	if w.cfg.Families != nil {
 		for _, family := range w.cfg.Families(ctx) {
@@ -112,7 +115,7 @@ func (w *Window) ollamaModels(ctx context.Context, subject inference.Subject) []
 		}
 		models = append(models, m)
 	}
-	return models
+	return models, nil
 }
 
 // ollamaFind is the listed model an Ollama name asks for: the name itself, or
@@ -136,7 +139,10 @@ func ollamaFind(models []ollamaModel, name string) (ollamaModel, bool) {
 // listed name as listed, and otherwise the name without Ollama's implicit tag
 // latest, which the router resolves as an exact alias or a family (F6).
 func (w *Window) ollamaTarget(ctx context.Context, subject inference.Subject, name string) (string, ollamaModel) {
-	if m, ok := ollamaFind(w.ollamaModels(ctx, subject), name); ok {
+	// A list that is not ready leaves the name as asked; the router
+	// resolves it.
+	listed, _ := w.ollamaModels(ctx, subject)
+	if m, ok := ollamaFind(listed, name); ok {
 		return m.name, m
 	}
 	if base, ok := strings.CutSuffix(name, ":latest"); ok && base != "" {
@@ -157,7 +163,7 @@ func (m ollamaModel) contextLength() int64 {
 	return m.alias.ContextLength
 }
 
-// details is Ollama's details object. OA reports the family; a fact it does
+// details is the API's details object. OA reports the family; a fact it does
 // not hold stays empty.
 func (m ollamaModel) details() map[string]any {
 	families := []string{}
@@ -202,10 +208,38 @@ func (w *Window) ollamaVersion(rw http.ResponseWriter, _ *http.Request, _ Bound,
 	writeOllamaJSON(rw, map[string]string{"version": ollamaAPIVersion})
 }
 
+// listedModels returns the models the window reports for the bound program,
+// or answers 503 while that list is not ready.
+func (w *Window) listedModels(rw http.ResponseWriter, r *http.Request, b Bound) ([]ollamaModel, bool) {
+	models, err := w.ollamaModels(r.Context(), b.Subject())
+	if err != nil {
+		writeOllamaError(rw, http.StatusServiceUnavailable, modelListNotReadyMessage(err))
+		return nil, false
+	}
+	return models, true
+}
+
+// listedModel returns the listed model of name, or answers 503 while the list
+// is not ready and 404 when name is not on it.
+func (w *Window) listedModel(rw http.ResponseWriter, r *http.Request, b Bound, name string) (ollamaModel, bool) {
+	models, ok := w.listedModels(rw, r, b)
+	if !ok {
+		return ollamaModel{}, false
+	}
+	m, ok := ollamaFind(models, name)
+	if !ok {
+		writeOllamaError(rw, http.StatusNotFound, fmt.Sprintf("model '%s' not found", name))
+	}
+	return m, ok
+}
+
 // ollamaTags lists the names the window reports for the bound program, as
 // GET /v1/models does.
 func (w *Window) ollamaTags(rw http.ResponseWriter, r *http.Request, b Bound, _ Grant) {
-	models := w.ollamaModels(r.Context(), b.Subject())
+	models, ok := w.listedModels(rw, r, b)
+	if !ok {
+		return
+	}
 	out := make([]map[string]any, 0, len(models))
 	for _, m := range models {
 		name := ollamaName(m.name)
@@ -229,9 +263,8 @@ func (w *Window) ollamaShow(rw http.ResponseWriter, r *http.Request, b Bound, _ 
 	if name == "" {
 		name = in.Name
 	}
-	m, ok := ollamaFind(w.ollamaModels(r.Context(), b.Subject()), name)
+	m, ok := w.listedModel(rw, r, b, name)
 	if !ok {
-		writeOllamaError(rw, http.StatusNotFound, fmt.Sprintf("model '%s' not found", name))
 		return
 	}
 	info := map[string]any{"general.architecture": "openabstractions", "general.basename": m.family}
@@ -246,8 +279,12 @@ func (w *Window) ollamaShow(rw http.ResponseWriter, r *http.Request, b Bound, _ 
 // the bound program, from the router's host reading (router HostState
 // residents).
 func (w *Window) ollamaPS(rw http.ResponseWriter, r *http.Request, b Bound, _ Grant) {
+	models, ok := w.listedModels(rw, r, b)
+	if !ok {
+		return
+	}
 	listed := map[string]ollamaModel{}
-	for _, m := range w.ollamaModels(r.Context(), b.Subject()) {
+	for _, m := range models {
 		listed[m.name] = m
 	}
 	out := []map[string]any{}
@@ -374,19 +411,6 @@ func ollamaImages(texts []string, images *inlineImages) ([]wire.ChatInputPart, e
 	return parts, nil
 }
 
-// defaultEffort is the effort think:true asks of the model: the default
-// effort it declares, and high when it declares none (ruling 39, 5).
-func (m ollamaModel) defaultEffort() wire.ChatReasoningEffort {
-	if m.alias != nil && m.alias.Capabilities != nil && m.alias.Capabilities.Reasoning != nil {
-		if d := m.alias.Capabilities.Reasoning.DefaultEffort; d != nil && *d != "none" {
-			if effort, ok := wire.ParseChatReasoningEffort(string(*d)); ok {
-				return effort
-			}
-		}
-	}
-	return wire.ChatReasoningEffortHigh
-}
-
 // ollamaContent applies the fields chat and generate share to content: the
 // options Ollama's clients set, format, and think. model holds the facts the
 // router reports for the requested model: its context, 0 when unknown, and
@@ -462,12 +486,15 @@ func ollamaContent(c *wire.ChatContent, in ollamaCommon, model ollamaModel) erro
 		var word string
 		switch {
 		case json.Unmarshal(in.Think, &on) == nil && on:
-			options(c).Reasoning = &wire.ChatReasoning{Effort: model.defaultEffort()}
+			// chat@3 has no word for thinking at the model's own depth;
+			// medium is the nearest.
+			options(c).Reasoning = &wire.ChatReasoning{Effort: wire.ChatReasoningEffortMedium}
 		case json.Unmarshal(in.Think, &on) == nil:
 			options(c).Reasoning = &wire.ChatReasoning{Effort: wire.ChatReasoningEffortNone}
 		case json.Unmarshal(in.Think, &word) == nil:
+			// Ollama's own think words are low, medium and high.
 			effort, ok := wire.ParseChatReasoningEffort(word)
-			if !ok {
+			if !ok || effort == wire.ChatReasoningEffortNone {
 				return unsupported(fmt.Sprintf("think %q", word))
 			}
 			options(c).Reasoning = &wire.ChatReasoning{Effort: effort}
@@ -676,10 +703,10 @@ func (w *Window) ollamaGenerate(rw http.ResponseWriter, r *http.Request, b Bound
 	}
 	model, facts := w.ollamaTarget(r.Context(), b.Subject(), name)
 	if in.Prompt == "" && len(in.Images) == 0 && in.System == "" {
-		// An empty prompt is how Ollama clients ask for a model to be ready.
-		// OA loads a model on its first request, under its resource policy.
-		if _, listed := ollamaFind(w.ollamaModels(r.Context(), b.Subject()), name); !listed {
-			writeOllamaError(rw, http.StatusNotFound, fmt.Sprintf("model '%s' not found", name))
+		// An empty prompt is how clients of this API ask for a model to be
+		// ready. OA loads a model on its first request, under its resource
+		// policy.
+		if _, listed := w.listedModel(rw, r, b, name); !listed {
 			return
 		}
 		writeOllamaJSON(rw, map[string]any{"model": ollamaName(model), "created_at": time.Now().UTC().Format(time.RFC3339Nano), "response": "", "done": true, "done_reason": "load"})

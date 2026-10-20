@@ -1763,6 +1763,37 @@ func (v ChatReasoningEffort) Known() bool {
 	return ok
 }
 
+// ChatReasoningLevel is an open vocabulary: a reader keeps a word it has never heard, so
+// a value may be none of the constants below. ChatReasoningLevel(word) and string(v)
+// convert between the raw word and the vocabulary.
+type ChatReasoningLevel string
+
+const (
+	ChatReasoningLevelNone   ChatReasoningLevel = "none"
+	ChatReasoningLevelLow    ChatReasoningLevel = "low"
+	ChatReasoningLevelMedium ChatReasoningLevel = "medium"
+	ChatReasoningLevelHigh   ChatReasoningLevel = "high"
+	ChatReasoningLevelMax    ChatReasoningLevel = "max"
+	ChatReasoningLevelOn     ChatReasoningLevel = "on"
+)
+
+// ChatReasoningLevelValues returns every member of ChatReasoningLevel in declaration order, in a new slice.
+func ChatReasoningLevelValues() []ChatReasoningLevel {
+	return []ChatReasoningLevel{ChatReasoningLevelNone, ChatReasoningLevelLow, ChatReasoningLevelMedium, ChatReasoningLevelHigh, ChatReasoningLevelMax, ChatReasoningLevelOn}
+}
+
+// IsKnown reports whether v is a declared member of ChatReasoningLevel.
+func (v ChatReasoningLevel) IsKnown() bool { return v.Known() }
+
+// Known reports whether v is a member of ChatReasoningLevel.
+func (v ChatReasoningLevel) Known() bool {
+	switch v {
+	case ChatReasoningLevelNone, ChatReasoningLevelLow, ChatReasoningLevelMedium, ChatReasoningLevelHigh, ChatReasoningLevelMax, ChatReasoningLevelOn:
+		return true
+	}
+	return false
+}
+
 // SealOmission is an open vocabulary: a reader keeps a word it has never heard, so
 // a value may be none of the constants below. SealOmission(word) and string(v)
 // convert between the raw word and the vocabulary.
@@ -5677,13 +5708,12 @@ type ChatReasoning struct {
 // chat@3 controls. max_output is the total generated-output token cap,
 // including reasoning where the provider counts it; zero keeps the provider
 // default. reasoning is the caller's reasoning effort and optional reasoning
-// budget; absent keeps the model's catalogue default, which is always bounded
-// on a model served on this machine, and a hosted provider's own default with
-// no parameter sent. stop retains the existing eight-sequence bound. JSON
-// Schema and stop payload ceilings derive from IPC-F1; the whole request must
-// fit one frame. Required tool/schema semantics are checked against
-// router-owned capabilities before upstream bytes. No option promises an answer
-// or increases a declared cost/resource/operation bound.
+// budget; absent sends no reasoning parameter, and the model reasons as it does
+// by itself. stop retains the existing eight-sequence bound. JSON Schema and
+// stop payload ceilings derive from IPC-F1; the whole request must fit one
+// frame. Required tool/schema semantics are checked against router-owned
+// capabilities before upstream bytes. No option promises an answer or increases
+// a declared cost/resource/operation bound.
 type ChatOptions struct {
 	MaxOutput     int64
 	Temperature   *Temperature
@@ -5853,15 +5883,17 @@ type ChatTiming struct {
 	LoadSource    *ChatLoadSource
 }
 
-// The reasoning a chat@3 answer ran with. effort and budget are what the model
-// was given, or the model's bounded default when the caller named none; support
-// says what became of the effort, and budget_support of a budget the caller
-// named. A display fact; it grants nothing.
+// The reasoning a chat@3 answer ran with. level and budget are what the model
+// was given, or the model's own default when the caller named none; effort
+// repeats level when it is none, low, medium or high, and is absent for max and
+// on. support says what became of the effort, and budget_support of a budget
+// the caller named. A display fact; it grants nothing.
 type ChatReasoningApplied struct {
 	Effort        *ChatReasoningEffort
 	Budget        *int64
 	Support       ChatReasoningSupport
 	BudgetSupport *ChatReasoningSupport
+	Level         *ChatReasoningLevel
 }
 
 // The one terminal result of chat@3 accepted work. reasoning_applied is the
@@ -9281,6 +9313,14 @@ func encChatReasoningApplied(out []byte, v *ChatReasoningApplied, depth int) []b
 		out = esc(out, "budget_support")
 		out = append(out, ':', ' ')
 		out = esc(out, string(*v.BudgetSupport))
+	}
+	if v.Level != nil {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "level")
+		out = append(out, ':', ' ')
+		out = esc(out, string(*v.Level))
 	}
 	out = append(out, '\n')
 	out = pad(out, depth)
@@ -19160,6 +19200,17 @@ func (r *reader) decodeChatReasoningApplied() (*ChatReasoningApplied, error) {
 				}
 				word := ChatReasoningSupport(x)
 				v.BudgetSupport = &word
+			case "level":
+				if seen&16 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 16
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				word := ChatReasoningLevel(x)
+				v.Level = &word
 			default:
 				if unknownKeys[key] {
 					return nil, r.refuse("duplicate_key")
@@ -37998,7 +38049,7 @@ func (d *ChatV3Dispatcher) ServiceContract() string { return "abstraction.infere
 
 // DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
 func (d *ChatV3Dispatcher) DescribeServiceDefinitionHash() string {
-	return "sha256:b1adade7fee4ed5e067727ab8b19bf1a62beb372f70388e56de360019dcd46df"
+	return "sha256:11c2b2a03d3aaf6c0eb7fe3004fb8c1ee708147298bc371bd84bc6bb5e1f9d7a"
 }
 func (d *ChatV3Dispatcher) WriteFrame(frame []byte) error {
 	v, err := servicePayload(frame)

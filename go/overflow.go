@@ -172,7 +172,7 @@ func (p *Provider) withObservedWindow(reason, host, model string) string {
 	if !ok {
 		return reason
 	}
-	families, _ := p.cfg.Router.Models(false)
+	families, _ := p.cfg.Router.CommittedModels()
 	for _, family := range families {
 		for _, alias := range family.Names {
 			if alias.Host != host || alias.Name != model || alias.EffectiveContextLength <= 0 ||
@@ -226,7 +226,7 @@ func promptTextWeight(text string) int64 {
 // cachedWindow is the router's latest survey observation of the window host
 // serves model with, 0 when unknown.
 func (p *Provider) cachedWindow(host, model string) int64 {
-	families, _ := p.cfg.Router.Models(false)
+	families, _ := p.cfg.Router.CommittedModels()
 	for _, family := range families {
 		for _, alias := range family.Names {
 			if alias.Host == host && alias.Name == model && alias.EffectiveContextLength > 0 &&

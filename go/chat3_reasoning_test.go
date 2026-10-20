@@ -84,11 +84,11 @@ func TestChat3ReasoningOnAnUnsupportedHostAnswersAndSaysNotSupported(t *testing.
 func TestChat3ReasoningMapsOntoDeepSeeksReasoningEffort(t *testing.T) {
 	host := router.NewHosted("deepseek", "https://api.deepseek.com/v1", router.WireOpenAICompatible, "deepseek")
 	caps := host.CapabilitiesFor("deepseek-flash")
-	if caps == nil || caps.Reasoning == nil || len(caps.Reasoning.Efforts) != 3 || caps.Reasoning.Budget ||
+	if caps == nil || caps.Reasoning == nil || len(caps.Reasoning.Efforts) != 4 || caps.Reasoning.Budget ||
 		caps.Reasoning.DefaultEffort == nil || *caps.Reasoning.DefaultEffort != "high" || strings.Join(caps.Input, "+") != "text+image" {
 		t.Fatalf("deepseek-flash capabilities %+v", caps)
 	}
-	if got := []string{string(caps.Reasoning.Efforts[0]), string(caps.Reasoning.Efforts[1]), string(caps.Reasoning.Efforts[2])}; strings.Join(got, ",") != "none,low,high" {
+	if got := []string{string(caps.Reasoning.Efforts[0]), string(caps.Reasoning.Efforts[1]), string(caps.Reasoning.Efforts[2]), string(caps.Reasoning.Efforts[3])}; strings.Join(got, ",") != "none,low,high,max" {
 		t.Fatalf("deepseek-flash efforts %v", got)
 	}
 	if pro := host.CapabilitiesFor("deepseek-v4-pro"); pro == nil || strings.Join(pro.Input, "+") != "text" {
@@ -117,9 +117,10 @@ func TestChat3ReasoningMapsOntoDeepSeeksReasoningEffort(t *testing.T) {
 			t.Fatalf("%s: applied %+v", tc.effort, a)
 		}
 	}
-	// Nothing named: DeepSeek's own default, with no parameter sent.
+	// Nothing named: no parameter sent; the answer reports DeepSeek's own
+	// default.
 	plan := planChat3Reasoning(host, "deepseek-flash", caps, &wire.ChatOptions{}, nil)
-	if plan.applied != nil || len(plan.fields) != 0 {
+	if a := plan.applied; a == nil || a.Effort == nil || *a.Effort != wire.ChatReasoningEffortHigh || len(plan.fields) != 0 {
 		t.Fatalf("default plan %+v", plan)
 	}
 	// DeepSeek's own words travel as the native extension, which wins.
@@ -149,5 +150,28 @@ func TestChat3ReasoningMapsOntoAnthropicThinkingBudgets(t *testing.T) {
 	plan = planChat3Reasoning(host, "claude", nil, &wire.ChatOptions{MaxOutput: 600, Reasoning: &wire.ChatReasoning{Effort: wire.ChatReasoningEffortHigh}}, nil)
 	if thinking, _ := plan.fields["thinking"].(map[string]any); thinking["type"] != "disabled" || plan.applied.Support != wire.ChatReasoningSupportApproximated {
 		t.Fatalf("small limit %+v", plan)
+	}
+}
+
+// A level chat@3 publishes is reported as both level and effort; max and on
+// are reported as level alone, so a reader built before them still decodes
+// the result.
+func TestReasoningAppliedKeepsEffortToPublishedWords(t *testing.T) {
+	for _, tc := range []struct {
+		level  wire.ChatReasoningLevel
+		effort string
+	}{{wire.ChatReasoningLevelNone, "none"}, {wire.ChatReasoningLevelHigh, "high"}, {wire.ChatReasoningLevelMax, ""}, {wire.ChatReasoningLevelOn, ""}} {
+		a := reasoningApplied(tc.level, wire.ChatReasoningSupportApplied)
+		if a.Level == nil || *a.Level != tc.level {
+			t.Fatalf("%s: level %+v", tc.level, a)
+		}
+		if got := ""; a.Effort != nil {
+			got = a.Effort.String()
+			if got != tc.effort {
+				t.Fatalf("%s: effort %s", tc.level, got)
+			}
+		} else if tc.effort != "" {
+			t.Fatalf("%s: effort absent", tc.level)
+		}
 	}
 }

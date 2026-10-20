@@ -210,10 +210,9 @@ func TestTheStandardPortWindowAnswersOllamasAPIOnly(t *testing.T) {
 	}
 }
 
-// think: true takes the model's declared default effort, and high when the
-// model declares none; low, medium and high map directly; false turns
-// reasoning off (ruling 2026-11-24 item 39, 5).
-func TestThinkTakesTheModelsDeclaredDefaultEffort(t *testing.T) {
+// think: true thinks at the model's own depth (on), whatever the model
+// declares; low, medium and high map directly; false turns reasoning off.
+func TestThinkTakesTheModelsOwnDepth(t *testing.T) {
 	declared := func(word string) ollamaModel {
 		effort := router.ReasoningEffort(word)
 		return ollamaModel{name: model, alias: &router.Alias{Name: model, Capabilities: &router.ModelCapabilities{Reasoning: &router.ReasoningSupport{DefaultEffort: &effort}}}}
@@ -226,10 +225,7 @@ func TestThinkTakesTheModelsDeclaredDefaultEffort(t *testing.T) {
 		want  wire.ChatReasoningEffort
 	}{
 		{"true, declared medium", "true", declared("medium"), wire.ChatReasoningEffortMedium},
-		{"true, declared low", "true", declared("low"), wire.ChatReasoningEffortLow},
-		{"true, declared none", "true", declared("none"), wire.ChatReasoningEffortHigh},
-		{"true, no default", "true", undeclared, wire.ChatReasoningEffortHigh},
-		{"true, no facts", "true", ollamaModel{name: model}, wire.ChatReasoningEffortHigh},
+		{"true, no facts", "true", ollamaModel{name: model}, wire.ChatReasoningEffortMedium},
 		{"low", `"low"`, declared("medium"), wire.ChatReasoningEffortLow},
 		{"medium", `"medium"`, undeclared, wire.ChatReasoningEffortMedium},
 		{"high", `"high"`, declared("low"), wire.ChatReasoningEffortHigh},

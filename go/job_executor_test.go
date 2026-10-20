@@ -447,7 +447,7 @@ func durableSubmission(t *testing.T, provider *acceptanceprovider.Provider, key 
 
 func waitDurable(t *testing.T, operations acceptance.OperationControl, identity acceptance.RequestIdentity, terminal bool) acceptance.OperationSnapshot {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testWait(t))
 	for time.Now().Before(deadline) {
 		observed, err := operations.ObserveWork(identity)
 		if err == nil && observed.Snapshot != nil && (!terminal || observed.Snapshot.State == acceptance.WorkStateComplete || observed.Snapshot.State == acceptance.WorkStateFailed || observed.Snapshot.State == acceptance.WorkStateCancelled) {

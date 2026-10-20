@@ -619,12 +619,12 @@ func TestWindowServeJoinsOrdinaryHandlerAfterClose(t *testing.T) {
 				Keys: func(context.Context, inference.Subject, string) (Grant, string) {
 					return Grant{}, KeyVerified
 				},
-				Models: func(req context.Context, _ inference.Subject) []string {
+				Models: func(req context.Context, _ inference.Subject) ([]string, error) {
 					close(entered)
 					<-req.Done()
 					close(canceled)
 					<-release
-					return nil
+					return nil, nil
 				},
 			})
 			if err != nil {

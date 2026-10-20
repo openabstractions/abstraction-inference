@@ -919,3 +919,44 @@ func (s *lostLeaseStore) WatchChanges() *job.StoreChanges   { return job.WatchCh
 func (s *stallRenewStore) WatchChanges() *job.StoreChanges  { return job.WatchChanges(s.Store) }
 func (s *blockRenewStore) WatchChanges() *job.StoreChanges  { return job.WatchChanges(s.Store) }
 func (s *hangRenewStore) WatchChanges() *job.StoreChanges   { return job.WatchChanges(s.Store) }
+
+// staleListing is a store whose listing reads a record as it was before its
+// holder's last renewal: the lease reads ended while the claim finds it held.
+type staleListing struct{ job.Store }
+
+func (s staleListing) unleased(records []*job.Record) []*job.Record {
+	out := make([]*job.Record, 0, len(records))
+	for _, r := range records {
+		copied := *r
+		copied.Lease = job.Lease{}
+		out = append(out, &copied)
+	}
+	return out
+}
+
+func (s staleListing) List() ([]*job.Record, error) {
+	records, err := s.Store.List()
+	return s.unleased(records), err
+}
+
+func (s staleListing) Orphans() ([]*job.Record, error) {
+	records, err := s.Store.List()
+	return s.unleased(records), err
+}
+
+func (s staleListing) Claimable(*job.Record) bool { return true }
+
+// A claim that finds another holder's lease, which the listing showed as
+// ended, wakes the sweep when that lease ends: the job is claimed then and
+// completes, with no store change to wake it.
+func TestInferenceJobFoundHeldAtClaimIsTakenWhenThatLeaseEnds(t *testing.T) {
+	backend := newHostGatedBackend()
+	fixture := newDispatchFixture(t, backend)
+	store := job.NewMemoryStore()
+	submitDispatchJob(t, fixture, store, "renewed", "replicate")
+	if _, err := store.Claim("renewed", "the-old-owner", 300*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	serveDispatch(t, fixture, staleListing{store})
+	waitRecord(t, store, "renewed", "completion after the old owner's lease ended", complete)
+}

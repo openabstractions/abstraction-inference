@@ -552,7 +552,7 @@ func (p *Provider) runChat3(ctx context.Context, op *operation, req wire.Request
 		result = runChat3Anthropic(attempt, op.http, op.host, op.model, req, outputOptions, op.chat3.request.Content.Tools, images, headers, sink)
 	} else {
 		result = runChat3OpenAI(attempt, op.http, op.host, op.model, req, outputOptions, op.chat3.request.Content.Tools, images, headers, sink)
-		if again, ok := withoutReasoning(op.host, req); ok && !chat3NamesReasoning(op.chat3.request) && result.Err == nil && result.Cause == "" && reasoning && !text && !called {
+		if again, ok := withoutReasoning(op.host, req); ok && !chat3NamesReasoning(op.chat3.request) && result.Err == nil && result.Cause == "" && result.Finish != wire.FinishReasonLength && reasoning && !text && !called {
 			result = p.retryChat3WithoutReasoning(ctx, op, again, images, headers, sink, kinds, result)
 		}
 	}
@@ -564,7 +564,9 @@ func (p *Provider) runChat3(ctx context.Context, op *operation, req wire.Request
 	if result.Usage.Output != nil {
 		end.Usage.Output = *result.Usage.Output
 	}
-	if result.Err == nil && result.Cause == "" && reasoning && !text && !called {
+	// A reply that reached the caller's output limit while it reasoned
+	// completes with finish_reason length and its reasoning (INF-Q8).
+	if result.Err == nil && result.Cause == "" && result.Finish != wire.FinishReasonLength && reasoning && !text && !called {
 		only := failed(wire.ReplyOutcomeRefused, ReasonReasoningOnly)
 		only.StopReason, only.Usage, only.Cost = end.StopReason, end.Usage, end.Cost
 		return only
@@ -606,9 +608,8 @@ func (p *Provider) retryChat3WithoutReasoning(ctx context.Context, op *operation
 	// The second attempt asks for no reasoning through its extension alone;
 	// the first attempt's planned fields stay off it.
 	second := runChat3OpenAI(withChat3Reasoning(ctx, chat3Reasoning{}), op.http, op.host, op.model, req, p.chat3OutputOptions(op.host, op.model, op.chat3.request.Content.Options), op.chat3.request.Content.Tools, images, headers, shifted)
-	none := wire.ChatReasoningEffortNone
 	op.mu.Lock()
-	op.chat3.reasoning = &wire.ChatReasoningApplied{Effort: &none, Support: wire.ChatReasoningSupportApplied}
+	op.chat3.reasoning = reasoningApplied(wire.ChatReasoningLevelNone, wire.ChatReasoningSupportApplied)
 	op.mu.Unlock()
 	second.Usage, second.Cost = addChatUsage(first.Usage, second.Usage), addCost(first.Cost, second.Cost)
 	return second

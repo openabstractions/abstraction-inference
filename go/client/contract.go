@@ -58,6 +58,17 @@ func ParseChatReasoningEffort(word string) (ChatReasoningEffort, bool) {
 	return wire.ParseChatReasoningEffort(word)
 }
 
+type ChatReasoningLevel = wire.ChatReasoningLevel
+
+const ChatReasoningLevelNone = wire.ChatReasoningLevelNone
+const ChatReasoningLevelLow = wire.ChatReasoningLevelLow
+const ChatReasoningLevelMedium = wire.ChatReasoningLevelMedium
+const ChatReasoningLevelHigh = wire.ChatReasoningLevelHigh
+const ChatReasoningLevelMax = wire.ChatReasoningLevelMax
+const ChatReasoningLevelOn = wire.ChatReasoningLevelOn
+
+func ChatReasoningLevelValues() []ChatReasoningLevel { return wire.ChatReasoningLevelValues() }
+
 type ChatReasoningSupport = wire.ChatReasoningSupport
 
 const ChatReasoningSupportApplied = wire.ChatReasoningSupportApplied

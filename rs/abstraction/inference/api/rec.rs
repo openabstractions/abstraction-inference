@@ -845,6 +845,19 @@ impl ::std::cmp::PartialEq<&str> for ChatReasoningEffort {
     }
 }
 
+/// Names of the open vocabulary ChatReasoningLevel. A reader keeps a name it has never heard
+/// of, so fields carry `String` and a match needs an arm for the rest.
+pub mod chat_reasoning_level {
+    pub const NONE: &str = "none";
+    pub const LOW: &str = "low";
+    pub const MEDIUM: &str = "medium";
+    pub const HIGH: &str = "high";
+    pub const MAX: &str = "max";
+    pub const ON: &str = "on";
+    /// Every name this definition declares, in declaration order.
+    pub const ALL: [&str; 6] = [NONE, LOW, MEDIUM, HIGH, MAX, ON];
+}
+
 /// Names of the open vocabulary SealOmission. A reader keeps a name it has never heard
 /// of, so fields carry `String` and a match needs an arm for the rest.
 pub mod seal_omission {
@@ -2608,13 +2621,12 @@ pub struct ChatReasoning {
 /// chat@3 controls. max_output is the total generated-output token cap,
 /// including reasoning where the provider counts it; zero keeps the provider
 /// default. reasoning is the caller's reasoning effort and optional reasoning
-/// budget; absent keeps the model's catalogue default, which is always bounded
-/// on a model served on this machine, and a hosted provider's own default with
-/// no parameter sent. stop retains the existing eight-sequence bound. JSON
-/// Schema and stop payload ceilings derive from IPC-F1; the whole request must
-/// fit one frame. Required tool/schema semantics are checked against
-/// router-owned capabilities before upstream bytes. No option promises an
-/// answer or increases a declared cost/resource/operation bound.
+/// budget; absent sends no reasoning parameter, and the model reasons as it
+/// does by itself. stop retains the existing eight-sequence bound. JSON Schema
+/// and stop payload ceilings derive from IPC-F1; the whole request must fit one
+/// frame. Required tool/schema semantics are checked against router-owned
+/// capabilities before upstream bytes. No option promises an answer or
+/// increases a declared cost/resource/operation bound.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatOptions {
     pub max_output: i64,
@@ -2799,16 +2811,18 @@ pub struct ChatTiming {
     pub load_source: ::std::option::Option<::std::string::String>,
 }
 
-/// The reasoning a chat@3 answer ran with. effort and budget are what the model
-/// was given, or the model's bounded default when the caller named none;
-/// support says what became of the effort, and budget_support of a budget the
-/// caller named. A display fact; it grants nothing.
+/// The reasoning a chat@3 answer ran with. level and budget are what the model
+/// was given, or the model's own default when the caller named none; effort
+/// repeats level when it is none, low, medium or high, and is absent for max
+/// and on. support says what became of the effort, and budget_support of a
+/// budget the caller named. A display fact; it grants nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatReasoningApplied {
     pub effort: ::std::option::Option<ChatReasoningEffort>,
     pub budget: ::std::option::Option<i64>,
     pub support: ::std::string::String,
     pub budget_support: ::std::option::Option<::std::string::String>,
+    pub level: ::std::option::Option<::std::string::String>,
 }
 
 /// The one terminal result of chat@3 accepted work. reasoning_applied is the
@@ -6102,6 +6116,14 @@ fn enc_chat_reasoning_applied(out: &mut ::std::vec::Vec<u8>, v: &ChatReasoningAp
         out.push(b'\n');
         pad(out, depth + 1);
         esc(out, "budget_support");
+        out.extend_from_slice(b": ");
+        esc(out, value);
+    }
+    if let Some(value) = &v.level {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "level");
         out.extend_from_slice(b": ");
         esc(out, value);
     }
@@ -13601,6 +13623,7 @@ fn decode_chat_reasoning_applied(r: &mut Reader) -> ::std::result::Result<ChatRe
     let mut field_budget: ::std::option::Option<i64> = None;
     let mut field_support: ::std::string::String = ::std::default::Default::default();
     let mut field_budget_support: ::std::option::Option<::std::string::String> = None;
+    let mut field_level: ::std::option::Option<::std::string::String> = None;
     let mut unknown_keys: ::std::collections::BTreeMap<::std::string::String, bool> = ::std::collections::BTreeMap::new();
     let mut seen: u32 = 0;
     r.skip_ws();
@@ -13646,6 +13669,13 @@ fn decode_chat_reasoning_applied(r: &mut Reader) -> ::std::result::Result<ChatRe
                     seen |= 8;
                     field_budget_support = Some(r.string()?);
                 }
+                "level" => {
+                    if seen & 16 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 16;
+                    field_level = Some(r.string()?);
+                }
                 _ => {
                     if unknown_keys.insert(key, true).is_some() { return r.refuse("duplicate_key"); }
                     r.skip_value()?;
@@ -13681,6 +13711,7 @@ fn decode_chat_reasoning_applied(r: &mut Reader) -> ::std::result::Result<ChatRe
         budget: field_budget,
         support: field_support,
         budget_support: field_budget_support,
+        level: field_level,
     })
 }
 

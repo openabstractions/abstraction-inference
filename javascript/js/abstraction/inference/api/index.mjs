@@ -15,6 +15,7 @@ export {
   ChatPartKind,
   ChatProgressPhase,
   ChatReasoningEffort,
+  ChatReasoningLevel,
   ChatReasoningSupport,
   ChatResultOutcome,
   ChatService,

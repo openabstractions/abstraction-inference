@@ -542,6 +542,14 @@ inline constexpr bool operator!=(std::string_view name, ChatReasoningEffort valu
 
 inline const std::vector<std::string> kChatReasoningEffortNames = {"none", "low", "medium", "high"};
 
+inline const std::vector<std::string> kChatReasoningLevelNames = {"none", "low", "medium", "high", "max", "on"};
+inline constexpr std::string_view kChatReasoningLevelNone = "none";
+inline constexpr std::string_view kChatReasoningLevelLow = "low";
+inline constexpr std::string_view kChatReasoningLevelMedium = "medium";
+inline constexpr std::string_view kChatReasoningLevelHigh = "high";
+inline constexpr std::string_view kChatReasoningLevelMax = "max";
+inline constexpr std::string_view kChatReasoningLevelOn = "on";
+
 inline const std::vector<std::string> kSealOmissionNames = {"encoded_size", "incompatible_origin"};
 inline constexpr std::string_view kSealOmissionEncodedSize = "encoded_size";
 inline constexpr std::string_view kSealOmissionIncompatibleOrigin = "incompatible_origin";
@@ -2108,13 +2116,12 @@ struct ChatReasoning {
 // chat@3 controls. max_output is the total generated-output token cap,
 // including reasoning where the provider counts it; zero keeps the provider
 // default. reasoning is the caller's reasoning effort and optional reasoning
-// budget; absent keeps the model's catalogue default, which is always bounded
-// on a model served on this machine, and a hosted provider's own default with
-// no parameter sent. stop retains the existing eight-sequence bound. JSON
-// Schema and stop payload ceilings derive from IPC-F1; the whole request must
-// fit one frame. Required tool/schema semantics are checked against
-// router-owned capabilities before upstream bytes. No option promises an answer
-// or increases a declared cost/resource/operation bound.
+// budget; absent sends no reasoning parameter, and the model reasons as it does
+// by itself. stop retains the existing eight-sequence bound. JSON Schema and
+// stop payload ceilings derive from IPC-F1; the whole request must fit one
+// frame. Required tool/schema semantics are checked against router-owned
+// capabilities before upstream bytes. No option promises an answer or increases
+// a declared cost/resource/operation bound.
 struct ChatOptions {
     std::int64_t max_output = 0;
     std::optional<Temperature> temperature;
@@ -2284,15 +2291,17 @@ struct ChatTiming {
     std::optional<std::string> load_source;
 };
 
-// The reasoning a chat@3 answer ran with. effort and budget are what the model
-// was given, or the model's bounded default when the caller named none; support
-// says what became of the effort, and budget_support of a budget the caller
-// named. A display fact; it grants nothing.
+// The reasoning a chat@3 answer ran with. level and budget are what the model
+// was given, or the model's own default when the caller named none; effort
+// repeats level when it is none, low, medium or high, and is absent for max and
+// on. support says what became of the effort, and budget_support of a budget
+// the caller named. A display fact; it grants nothing.
 struct ChatReasoningApplied {
     std::optional<ChatReasoningEffort> effort;
     std::optional<std::int64_t> budget;
     std::string support;
     std::optional<std::string> budget_support;
+    std::optional<std::string> level;
 };
 
 // The one terminal result of chat@3 accepted work. reasoning_applied is the
@@ -5657,6 +5666,14 @@ inline void enc_chat_reasoning_applied(std::string& out, const ChatReasoningAppl
         esc(out, "budget_support");
         out += ": ";
         esc(out, *v.budget_support);
+    }
+    if (v.level.has_value()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "level");
+        out += ": ";
+        esc(out, *v.level);
     }
     out += '\n';
     pad(out, depth);
@@ -13003,6 +13020,10 @@ inline ChatReasoningApplied decode_chat_reasoning_applied(Reader& r) {
                 if (seen & 8u) r.refuse("duplicate_field");
                 seen |= 8u;
                 v.budget_support = r.str();
+            } else if (key == "level") {
+                if (seen & 16u) r.refuse("duplicate_field");
+                seen |= 16u;
+                v.level = r.str();
             } else {
                 if (!unknown_keys.emplace(key, true).second) r.refuse("duplicate_key");
                 r.skip_value();
@@ -23028,7 +23049,7 @@ struct ChatV3Dispatcher:FrameWriter,FrameExchanger{ChatV3&handler;explicit ChatV
 template<class H,class=decltype(static_cast<ChatV3&>(*static_cast<H*>(nullptr)))>explicit ChatV3Dispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
 // This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
 DescribedService describe_service()const{DescribedService s{"abstraction.inference/chat@3",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
-std::string describe_service_definition_hash()const{return "sha256:b1adade7fee4ed5e067727ab8b19bf1a62beb372f70388e56de360019dcd46df";}
+std::string describe_service_definition_hash()const{return "sha256:11c2b2a03d3aaf6c0eb7fe3004fb8c1ee708147298bc371bd84bc6bb5e1f9d7a";}
 std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
 void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.inference/chat@3")throw DispatchError("unknown_service");
 if(v.method=="GetHistoryWindow"){
