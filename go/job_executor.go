@@ -1389,16 +1389,32 @@ func inferenceHostBinding(host *router.Host) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// upstreamTransferContextKey carries the job context beside a native call's
+// lease-bound context, for content a call transfers after it observes work.
+type upstreamTransferContextKey struct{}
+
 // upstream runs one backend call to host. A native transport sets no budget
 // of its own, so a native call ends within one lease and the attempt then
 // waits as for any unanswered upstream. A hosted call keeps ctx.
 func (e *JobExecution) upstream(ctx context.Context, host *router.Host, call func(context.Context)) {
 	if _, native := host.NativeTransport(); native {
+		transfer := ctx
 		var done context.CancelFunc
 		ctx, done = context.WithTimeout(ctx, e.leaseDuration())
 		defer done()
+		ctx = context.WithValue(ctx, upstreamTransferContextKey{}, transfer)
 	}
 	call(ctx)
+}
+
+// upstreamTransferContext returns the job context a native call runs under, so
+// an output transfer may outlast the call's one-lease budget. Without one it
+// returns ctx.
+func upstreamTransferContext(ctx context.Context) context.Context {
+	if transfer, ok := ctx.Value(upstreamTransferContextKey{}).(context.Context); ok {
+		return transfer
+	}
+	return ctx
 }
 
 func (e *JobExecution) pinnedHost(name string) *router.Host {

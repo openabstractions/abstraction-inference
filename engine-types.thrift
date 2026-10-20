@@ -42,17 +42,17 @@ struct ToolCall {
 
 struct Message {
  1: required Role role
- 2: optional i32 text_bytes(range="0..1048576",omit="zero")
+ 2: optional i32 text_bytes(range="0..67108864",omit="zero")
  3: optional list<Media> media(length="..64",omit="zero")
  4: optional list<ToolCall> tool_calls(length="..16",omit="zero")
  5: optional string tool_call_id(length="..128",omit="zero")
- 6: optional i32 reasoning_bytes(range="0..1048576",omit="zero")
+ 6: optional i32 reasoning_bytes(range="0..67108864",omit="zero")
 }(unknown_fields="grant",doc="One message of the conversation, one record of generate's messages stream. The engine applies the model's own chat template and tokenizer. text_bytes and reasoning_bytes are the lengths of the message's text and of an assistant turn's replayed reasoning on generate's texts stream. media are the message's inputs in order; tool_calls are an assistant's calls; tool_call_id names the call a tool message answers.")
 
 struct Tool {
  1: required string name(length="1..256")
- 2: optional i32 description_bytes(range="0..1048576",omit="zero")
- 3: required i32 parameters_bytes(range="0..1048576")
+ 2: optional i32 description_bytes(range="0..67108864",omit="zero")
+ 3: required i32 parameters_bytes(range="0..67108864")
 }(unknown_fields="grant",doc="One tool the model may call: its name, and the lengths of its description and of its parameters as JSON Schema text on generate's texts stream.")
 
 struct Sampling {

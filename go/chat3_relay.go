@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/openabstractions/abstraction-identity/listen"
@@ -63,6 +64,13 @@ func (p *Provider) relayChat3(ctx context.Context, op *operation, legacy wire.Re
 	return p.runChat3Relay(ctx, op, legacy, func(ctx context.Context) chat3RelayClient { return wire.NewChatV3Client(transport.WithContext(ctx)) })
 }
 
+// sizeReason reports a serving host's reason that names what is too large: the
+// whole chat, one tool call or one image. The caller acts on it, so it reaches
+// the caller unchanged.
+func sizeReason(reason string) bool {
+	return reason == imageTooLarge || strings.HasPrefix(reason, overflowReasonPrefix) || strings.HasPrefix(reason, "tool_call:too_large:")
+}
+
 func (p *Provider) runChat3Relay(ctx context.Context, op *operation, legacy wire.Request, client func(context.Context) chat3RelayClient) wire.Reply {
 	forwarded := op.chat3.request
 	forwarded.Target = wire.ChatTarget{Model: op.model}
@@ -101,6 +109,13 @@ func (p *Provider) runChat3Relay(ctx context.Context, op *operation, legacy wire
 	op.timing.relaySend(p.cfg.Now())
 	op.mu.Unlock()
 	a, err := client(ctx).Start(forwarded)
+	if reply, refused := requestRefused(err); refused {
+		if reply.Reason == requestBusyReason {
+			retry := int64(1000)
+			op.chat3.result.RetryAfterMs = &retry
+		}
+		return reply
+	}
 	if err != nil {
 		if service, ok := err.(*wire.ServiceError); ok && service != nil && op.host.Wire == router.WireNative {
 			op.mu.Lock()
@@ -113,6 +128,9 @@ func (p *Provider) runChat3Relay(ctx context.Context, op *operation, legacy wire
 		cause := "remote:" + a.Outcome.String()
 		if a.Outcome == wire.ChatStartOutcomeUnknown {
 			cause = "remote:uncertain"
+		}
+		if sizeReason(a.Reason) {
+			cause = a.Reason
 		}
 		op.chat3.relayEnd = &wire.ChatResult{Outcome: wire.ChatResultOutcomeFailed, Cause: cause, RetryAfterMs: a.RetryAfterMs, Refusal: a.Refusal}
 		// The caller reads the outcome; the log keeps the serving host's

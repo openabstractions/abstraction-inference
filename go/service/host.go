@@ -29,7 +29,8 @@ import (
 	storageService "github.com/openabstractions/abstraction-storage/go/service"
 )
 
-// MaxFrameBytes bounds one request frame; a Request fits one control frame.
+// MaxFrameBytes bounds one reply frame, and one request frame for a client
+// that reads no larger stated size. The endpoint states listen.MaxRequestFrame.
 const MaxFrameBytes = 1 << 20
 
 // callBudget is this endpoint's own limit for one call, which clamps a
@@ -42,18 +43,22 @@ const callBudget = 35 * time.Second
 // answer (INF-W11), and a key for a script host (INF-K3).
 const replyMargin = 1500 * time.Millisecond
 
-// callerDeadline is when the caller of frame stops listening for its reply:
-// accepted plus the remaining time its envelope carries (timeout_ms, IPC-A1),
-// or plus the default call budget of a client that carries none
-// (listen.DefaultFrameTimeout, IPC-D1).
-func callerDeadline(frame []byte, accepted time.Time) time.Time {
+// callerContext is parent until the caller of frame stops listening, and that
+// time, replyBy: the remaining time its envelope carries (timeout_ms), or
+// accepted plus the default call budget for a client that carries none
+// (listen.DefaultFrameTimeout), which does not end the context. The
+// envelope is read once, since reading a large one costs its size.
+func callerContext(parent context.Context, frame []byte, accepted time.Time) (ctx context.Context, done context.CancelFunc, replyBy time.Time) {
 	now := time.Now()
-	ctx, done := wire.CallContext(context.Background(), frame)
-	defer done()
-	if deadline, ok := ctx.Deadline(); ok {
-		return accepted.Add(deadline.Sub(now))
+	caller, read := wire.CallContext(parent, frame)
+	defer read()
+	deadline, ok := caller.Deadline()
+	if !ok {
+		ctx, done = context.WithCancel(parent)
+		return ctx, done, accepted.Add(listen.DefaultFrameTimeout)
 	}
-	return accepted.Add(listen.DefaultFrameTimeout)
+	ctx, done = context.WithDeadline(parent, deadline)
+	return ctx, done, accepted.Add(deadline.Sub(now))
 }
 
 // OperatorContract is the wire contract of the operator profile.
@@ -311,7 +316,11 @@ func newHost(l listen.Listener, provider *inference.Provider, placement inferenc
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Host{listener: listen.Sessions(l, listen.SessionOptions{MaxSessions: 64, Capabilities: listen.CapabilityTimeout}), owner: owner.Uid, provider: provider, placement: placement, binding: binding, leaf: leaf, ctx: ctx, cancel: cancel, slots: listen.NewCallAdmission(64), operatorEpoch: hex.EncodeToString(epoch[:])}, nil
+	sessions := listen.SessionOptions{MaxSessions: 64, Capabilities: listen.CapabilityTimeout, MaxRequest: listen.MaxRequestFrame}
+	if provider != nil {
+		sessions.Requests = provider.Requests()
+	}
+	return &Host{listener: listen.Sessions(l, sessions), owner: owner.Uid, provider: provider, placement: placement, binding: binding, leaf: leaf, ctx: ctx, cancel: cancel, slots: listen.NewCallAdmission(64), operatorEpoch: hex.EncodeToString(epoch[:])}, nil
 }
 
 func (h *Host) Close() error {
@@ -390,9 +399,12 @@ func (h *Host) Serve(ctx context.Context) error {
 				defer call.Close()
 			}
 			if err == nil {
+				err = call.Weigh(inference.RequestWeight(call.Frame))
+			}
+			if err == nil {
 				// Handlers run until the caller's timeout_ms when the frame
 				// carries one, within this endpoint's own callBudget.
-				handlerCtx, done := wire.CallContext(callCtx, call.Frame)
+				handlerCtx, done, replyBy := callerContext(callCtx, call.Frame, accepted)
 				defer done()
 				// Every handler's decisions carry the peer the call bound,
 				// so a decision about its subject can tell which process
@@ -400,7 +412,7 @@ func (h *Host) Serve(ctx context.Context) error {
 				if peer, err := call.Peer(); err == nil {
 					handlerCtx = inference.WithPeer(handlerCtx, peer)
 				}
-				base := &receiver{host: h, call: call, ctx: handlerCtx, replyBy: callerDeadline(call.Frame, accepted)}
+				base := &receiver{host: h, call: call, ctx: handlerCtx, replyBy: replyBy}
 				services := []wire.ServedService{&wire.ChatDispatcher{Handler: chatReceiver{base}}, &wire.ChatV2Dispatcher{Handler: &chatV2Receiver{base}}, &wire.EmbedderDispatcher{Handler: base}, &wire.PreloaderDispatcher{Handler: base}, &wire.TranscriptionDispatcher{Handler: &transcriptionReceiver{base}}, &wire.SpeechDispatcher{Handler: &speechReceiver{base}}, &wire.ImageDispatcher{Handler: &imageReceiver{base}}, &wire.ImageV2Dispatcher{Handler: &imageV2Receiver{base}}}
 				if h.leaf || h.ApplicationChatV3 {
 					services = append(services, &wire.ChatV3Dispatcher{Handler: &chatV3Receiver{base}})
@@ -492,7 +504,7 @@ type receiver struct {
 	host *Host
 	call *listen.FramedCall
 	ctx  context.Context
-	// replyBy is when the caller stops listening (callerDeadline).
+	// replyBy is when the caller stops listening (callerContext).
 	replyBy time.Time
 }
 
@@ -554,6 +566,9 @@ func (r *receiver) admittingContext(subject inference.Subject, rung string, peer
 	}
 	ctx := inference.WithExecutionPlacement(inference.WithRoute(call, inference.RouteNative, rung), r.host.placement)
 	ctx = inference.WithPeer(ctx, peer)
+	if r.call != nil {
+		ctx = inference.WithRequestHold(ctx, r.call.KeepRequest)
+	}
 	if r.call != nil && !r.replyBy.IsZero() {
 		// Admission answers by the time the caller stops listening.
 		ctx = inference.WithReplyDeadline(ctx, r.replyBy)

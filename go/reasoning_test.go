@@ -1,9 +1,14 @@
 package inference
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
@@ -80,43 +85,81 @@ func TestAnAnthropicThinkingOnlyReplyIsATypedRefusal(t *testing.T) {
 	}
 }
 
-// The echo is the caller's own: another program presenting the same call id
-// receives no trace (INF-Q9).
-func TestAReasoningEchoIsKeptForItsCallerOnly(t *testing.T) {
-	e := &reasoningEcho{trace: map[string]string{}}
-	jan := Subject{Account: "S-1", Program: `C:\apps\jan.exe`}
-	other := Subject{Account: "S-1", Program: `C:\apps\other.exe`}
-	e.remember(jan, "deepseek", "deepseek-reasoner", []string{"call_1"}, "trace")
-	if got, ok := e.recall(jan, "deepseek", "deepseek-reasoner", "call_1"); !ok || got != "trace" {
-		t.Fatalf("the caller's own trace: %q %v", got, ok)
+func echoBody(ids ...string) map[string]any {
+	var messages []map[string]any
+	for _, id := range ids {
+		messages = append(messages, map[string]any{"tool_calls": []map[string]any{{"id": id}}})
 	}
-	if _, ok := e.recall(other, "deepseek", "deepseek-reasoner", "call_1"); ok {
-		t.Fatal("another program received the caller's trace")
+	return map[string]any{"messages": messages}
+}
+
+func TestAReasoningEchoIsKeptForItsCallerOnly(t *testing.T) {
+	var e reasoningEcho
+	jan := Subject{Account: "S-1", Program: "jan"}
+	e.finish(nil, jan, "h", "m", []string{"call_1"}, "private", DefaultResumeIdle)
+	for _, subject := range []Subject{{Account: "S-1", Program: "other"}, {Account: "S-2", Program: "jan"}, jan} {
+		body := echoBody("call_1")
+		held := e.begin(body, subject, "h", "m")
+		got, _ := body["messages"].([]map[string]any)[0]["reasoning_content"].(string)
+		if subject == jan && got != "private" || subject != jan && got != "" {
+			t.Fatal("incorrect echo scope")
+		}
+		e.finish(held, subject, "h", "m", nil, "", DefaultResumeIdle)
 	}
 }
 
-// The remembered traces are bounded in bytes as well as in count: the oldest
-// trace goes once the total passes reasoningEchoBytes, and a trace longer
-// than the bound is never kept, whole or in part.
-func TestReasoningEchoIsBoundedInBytes(t *testing.T) {
-	e := &reasoningEcho{trace: map[string]string{}}
-	s := Subject{Account: "S-1", Program: "p"}
-	half := strings.Repeat("r", reasoningEchoBytes/2+1)
-	e.remember(s, "h", "m", []string{"a"}, half)
-	e.remember(s, "h", "m", []string{"b"}, half)
-	if _, ok := e.recall(s, "h", "m", "a"); ok {
-		t.Fatal("the oldest trace was kept past the byte bound")
+func TestReasoningPressureReleasesOnlyIdleSets(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(old)
+	pressure := false
+	e := reasoningEcho{pressure: func() bool { return pressure }}
+	save := func(id string) { e.finish(nil, caller, "h", "m", []string{id}, "private", DefaultResumeIdle) }
+	save("a")
+	save("b")
+	save("c")
+	held := e.begin(echoBody("a", "b"), caller, "h", "m")
+	e.finish(held, caller, "h", "m", nil, "", DefaultResumeIdle)
+	// Shift the real last-use sets back without sleeping.
+	for _, tr := range e.trace {
+		tr.set.used = time.Now().Add(-2 * DefaultResumeIdle)
 	}
-	if _, ok := e.recall(s, "h", "m", "b"); !ok || e.bytes != len(half) {
-		t.Fatalf("the newest trace was lost, %d bytes held", e.bytes)
+	a, b, c := echoKey{caller.Account, caller.Program, "h", "m", "a"}, echoKey{caller.Account, caller.Program, "h", "m", "b"}, echoKey{caller.Account, caller.Program, "h", "m", "c"}
+	if e.trace[b].set != e.trace[a].set {
+		t.Fatal("one request split across use sets")
 	}
-	var long reasoningText
-	piece := strings.Repeat("x", 1<<20)
-	for i := 0; i <= reasoningEchoBytes>>20; i++ {
-		long.add(&piece)
+	save("fresh")
+	if len(e.trace) != 4 {
+		t.Fatal("released without pressure")
 	}
-	if !long.seen || long.whole() != "" {
-		t.Fatal("a trace past the bound was kept in part")
+	pressure = true
+	// A concurrent partial replay must protect the whole set.
+	active := e.begin(echoBody("a", "c"), caller, "h", "m")
+	if dropped, _ := e.releaseOldest(time.Now().Add(-DefaultResumeIdle)); dropped != 0 {
+		t.Fatal("released part of an in-flight set")
+	}
+	pressure = false
+	e.finish(active, caller, "h", "m", nil, "", DefaultResumeIdle)
+	held = e.begin(echoBody("a", "b"), caller, "h", "m")
+	e.finish(held, caller, "h", "m", nil, "", DefaultResumeIdle)
+	sameTick := time.Now().Add(-2 * DefaultResumeIdle)
+	e.trace[a].set.used = sameTick
+	e.trace[c].set.used = sameTick
+	pressure = true
+	held = e.begin(echoBody("c"), caller, "h", "m")
+	save("new")
+	if len(e.trace) != 3 || e.trace[a] != nil || e.trace[b] != nil || e.trace[c] == nil {
+		t.Fatal("lost active history or retained a partial idle set")
+	}
+	e.finish(held, caller, "h", "m", nil, "", DefaultResumeIdle)
+	if !strings.Contains(buf.String(), "traces=2 bytes=14") {
+		t.Fatal(buf.String())
+	}
+	buf.Reset()
+	e.begin(echoBody("private-call", "private-call-2"), caller, "h", "m")
+	if strings.Count(buf.String(), "\n") != 1 || !strings.Contains(buf.String(), "count=2") || strings.Contains(buf.String(), "private") {
+		t.Fatal(buf.String())
 	}
 }
 
@@ -130,5 +173,45 @@ func TestAChunkWithBothReasoningFieldsAddsTheTraceOnce(t *testing.T) {
 	r.addChunk(nil, &only)
 	if got := r.whole(); got != "step onestep two" {
 		t.Fatalf("trace %q", got)
+	}
+}
+
+func TestActiveReasoningKeepsHostedPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		turns, size int
+	}{
+		{"call count", 514, 8}, {"trace bytes", 5, 5 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := reasoningEcho{pressure: func() bool { return true }}
+			var history [2]wire.Request
+			var prefix [2][]byte
+			for i := 0; i <= tc.turns; i++ {
+				for chat := range history {
+					req := &history[chat]
+					if i == 0 {
+						req.Messages = []wire.Message{{Role: wire.RoleUser, Parts: []wire.Part{{Kind: wire.PartKindText, Text: fmt.Sprint(chat)}}}}
+					}
+					body := openAIBody("m", *req, nil)
+					held := e.begin(body, caller, "h", "m")
+					raw, err := json.Marshal(body["messages"])
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.HasPrefix(raw, prefix[chat]) {
+						t.Fatalf("chat %d turn %d changed an earlier message", chat, i)
+					}
+					prefix[chat] = raw[:len(raw)-1]
+					if i == tc.turns {
+						e.finish(held, caller, "h", "m", nil, "", DefaultResumeIdle)
+						continue
+					}
+					id := fmt.Sprintf("chat-%d-call-%d", chat, i)
+					e.finish(held, caller, "h", "m", []string{id}, id+strings.Repeat("x", tc.size), DefaultResumeIdle)
+					req.Messages = append(req.Messages, wire.Message{Role: wire.RoleAssistant, Parts: []wire.Part{{Kind: wire.PartKindToolCall, CallID: id, Name: "read", Arguments: "{}"}}}, wire.Message{Role: wire.RoleTool, Parts: []wire.Part{{Kind: wire.PartKindToolResult, CallID: id, Text: "result"}}})
+				}
+			}
+		})
 	}
 }

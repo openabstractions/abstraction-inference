@@ -16,8 +16,9 @@ type anthropic struct{}
 
 var anthropicFeatures = map[string]bool{FeatureTools: true, FeatureVision: true}
 
-// anthropicDefaultMaxOutput is sent when a request leaves max_output to the
-// host, because the messages wire requires max_tokens.
+// anthropicDefaultMaxOutput is sent only when a request leaves max_output
+// unset and the model reports no output limit, because the messages wire
+// requires max_tokens.
 const anthropicDefaultMaxOutput = 4096
 
 func (anthropic) unsupported(req wire.Request) string {

@@ -5398,7 +5398,7 @@ type Part struct {
 	Arguments string
 }
 
-// parts is 1..64 parts in a request. A reply message has role assistant.
+// parts is 1..4096 parts in a request. A reply message has role assistant.
 type Message struct {
 	Role  Role
 	Parts []Part
@@ -5429,14 +5429,14 @@ type Options struct {
 }
 
 // model is a model family or any alias a host lists it under, as
-// abstraction.router/router@1 folds names. messages is 1..512. tools is 0..128.
-// extensions holds vendor-prefixed keys <owner>/<name> with string values; a
-// host ignores a key it does not know unless required_extensions names it, and
-// then refuses unsupported_feature with reason extension:<key>. guarantees
-// holds RequestGuarantee members. credential names an abstraction.credentials
-// entry of the caller's account that a hosted server may spend under. The
-// request carries no base URL, key, header or host name, and the encoded
-// request fits one 1 MiB control frame.
+// abstraction.router/router@1 folds names. messages is 1..65536. tools is
+// 0..4096. extensions holds vendor-prefixed keys <owner>/<name> with string
+// values; a host ignores a key it does not know unless required_extensions
+// names it, and then refuses unsupported_feature with reason extension:<key>.
+// guarantees holds RequestGuarantee members. credential names an
+// abstraction.credentials entry of the caller's account that a hosted server
+// may spend under. The request carries no base URL, key, header or host name,
+// and the encoded request fits one 1 MiB control frame.
 type Request struct {
 	Model              string
 	Messages           []Message
@@ -5654,10 +5654,10 @@ type ChatToolChoice struct {
 
 // A function the model may request. name uses A-Z a-z 0-9 _ - under the
 // existing tool grammar. parameters is a JSON Schema object as JSON text.
-// Description/schema byte ceilings derive from the one-frame request limit; the
-// encoded record also fits IPC-F1. A true strict requirement is admitted only
-// when the chosen server declares the supported schema subset. OA executes no
-// tool.
+// Description/schema byte ceilings are the largest request an endpoint may
+// state; the encoded record fits it too. A true strict requirement is admitted
+// only when the chosen server declares the supported schema subset. OA executes
+// no tool.
 type ChatTool struct {
 	Name        string
 	Description string
@@ -5750,9 +5750,9 @@ type ServedBy struct {
 // distinct from output reasoning blocks. Images carry a CONV-T3
 // sha256:lowercase-hex or sha512:lowercase-hex reference, never image bytes,
 // and one of image/png, image/jpeg, image/gif or image/webp. Tool name retains
-// its 64-byte grammar; text, call id and argument ceilings derive from IPC-F1.
-// The service checks kind-specific fields before any lookup or spend. Old Part
-// is unchanged.
+// its 64-byte grammar; text, call id and argument ceilings are the largest
+// request an endpoint may state. The service checks kind-specific fields before
+// any lookup or spend. Old Part is unchanged.
 type ChatInputPart struct {
 	Kind      PartKind
 	Text      string
@@ -5772,10 +5772,10 @@ type ChatReplay struct {
 	Seal  ReasoningSeal
 }
 
-// One conversation message. The existing 64-part limit includes any replay
-// blocks; reasoning replay is allowed only on an assistant turn and is separate
-// from visible content. Provider-public display reasoning never becomes answer
-// or ordinary request history.
+// One conversation message. The 4096-part limit includes any replay blocks;
+// reasoning replay is allowed only on an assistant turn and is separate from
+// visible content. Provider-public display reasoning never becomes answer or
+// ordinary request history.
 type ChatMessage struct {
 	Role      Role
 	Parts     []ChatInputPart
@@ -5824,7 +5824,7 @@ type ChatContent struct {
 // a CONV-T3 digest of the attested account, attested program and label; an
 // absent label retains the account/program partition without chat affinity.
 // Selection is service-owned and never retried after acceptance or a possible
-// send. Every request fits IPC-F1.
+// send. Every request fits the size its endpoint states (IPC-S6).
 type RequestV3 struct {
 	Identity     oaImported0
 	Target       ChatTarget
@@ -8270,10 +8270,10 @@ func encChatTool(out []byte, v *ChatTool, depth int) []byte {
 			panic(&Refusal{Word: "bad_value", Offset: 0})
 		}
 	}
-	if n := len(v.Description); n > 1048576 {
+	if n := len(v.Description); n > 67108864 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
-	if n := len(v.Parameters); n < 1 || n > 1048576 {
+	if n := len(v.Parameters); n < 1 || n > 67108864 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
 	out = append(out, '{')
@@ -8282,21 +8282,21 @@ func encChatTool(out []byte, v *ChatTool, depth int) []byte {
 	out = esc(out, "name")
 	out = append(out, ':', ' ')
 	out = esc(out, v.Name)
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, ',')
 	out = append(out, '\n')
 	out = pad(out, depth+1)
 	out = esc(out, "description")
 	out = append(out, ':', ' ')
 	out = esc(out, v.Description)
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, ',')
 	out = append(out, '\n')
 	out = pad(out, depth+1)
 	out = esc(out, "parameters")
 	out = append(out, ':', ' ')
 	out = esc(out, v.Parameters)
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.Strict != nil {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8309,11 +8309,11 @@ func encChatTool(out []byte, v *ChatTool, depth int) []byte {
 			out = append(out, 'f', 'a', 'l', 's', 'e')
 		}
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, '\n')
 	out = pad(out, depth)
 	out = append(out, '}')
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	return out
 }
 
@@ -8713,7 +8713,7 @@ func encServedBy(out []byte, v *ServedBy, depth int) []byte {
 
 func encChatInputPart(out []byte, v *ChatInputPart, depth int) []byte {
 	encodedCounter := compactEncodedCounter{start: len(out), pos: len(out)}
-	if n := len(v.Text); n > 1048576 {
+	if n := len(v.Text); n > 67108864 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
 	if n := len(v.Digest); n != 0 && (n < 71 || n > 135) {
@@ -8722,7 +8722,7 @@ func encChatInputPart(out []byte, v *ChatInputPart, depth int) []byte {
 	if n := len(v.MediaType); n != 0 && (n < 1 || n > 10) {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
-	if n := len(v.CallID); n != 0 && (n < 1 || n > 1048576) {
+	if n := len(v.CallID); n != 0 && (n < 1 || n > 67108864) {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
 	if n := len(v.Name); n != 0 && (n < 1 || n > 64) {
@@ -8733,7 +8733,7 @@ func encChatInputPart(out []byte, v *ChatInputPart, depth int) []byte {
 			panic(&Refusal{Word: "bad_value", Offset: 0})
 		}
 	}
-	if n := len(v.Arguments); n > 1048576 {
+	if n := len(v.Arguments); n > 67108864 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
 	if !(v.Kind).Known() {
@@ -8745,7 +8745,7 @@ func encChatInputPart(out []byte, v *ChatInputPart, depth int) []byte {
 	out = esc(out, "kind")
 	out = append(out, ':', ' ')
 	out = esc(out, v.Kind.String())
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.Text != "" {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8754,7 +8754,7 @@ func encChatInputPart(out []byte, v *ChatInputPart, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.Text)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.Digest != "" {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8763,7 +8763,7 @@ func encChatInputPart(out []byte, v *ChatInputPart, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.Digest)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.MediaType != "" {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8772,7 +8772,7 @@ func encChatInputPart(out []byte, v *ChatInputPart, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.MediaType)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.CallID != "" {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8781,7 +8781,7 @@ func encChatInputPart(out []byte, v *ChatInputPart, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.CallID)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.Name != "" {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8790,7 +8790,7 @@ func encChatInputPart(out []byte, v *ChatInputPart, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.Name)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.Arguments != "" {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8799,11 +8799,11 @@ func encChatInputPart(out []byte, v *ChatInputPart, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.Arguments)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, '\n')
 	out = pad(out, depth)
 	out = append(out, '}')
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	return out
 }
 
@@ -8835,10 +8835,10 @@ func encChatReplay(out []byte, v *ChatReplay, depth int) []byte {
 
 func encChatMessage(out []byte, v *ChatMessage, depth int) []byte {
 	encodedCounter := compactEncodedCounter{start: len(out), pos: len(out)}
-	if n := len(v.Parts); n < 1 || n > 64 {
+	if n := len(v.Parts); n < 1 || n > 4096 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
-	if n := len(v.Reasoning); n > 64 {
+	if n := len(v.Reasoning); n > 4096 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
 	if !(v.Role).Known() {
@@ -8850,14 +8850,14 @@ func encChatMessage(out []byte, v *ChatMessage, depth int) []byte {
 	out = esc(out, "role")
 	out = append(out, ':', ' ')
 	out = esc(out, v.Role.String())
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, ',')
 	out = append(out, '\n')
 	out = pad(out, depth+1)
 	out = esc(out, "parts")
 	out = append(out, ':', ' ')
 	out = encList(out, v.Parts, depth+1, encChatInputPart)
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if len(v.Reasoning) != 0 {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8866,11 +8866,11 @@ func encChatMessage(out []byte, v *ChatMessage, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = encList(out, v.Reasoning, depth+1, encChatReplay)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, '\n')
 	out = pad(out, depth)
 	out = append(out, '}')
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	return out
 }
 
@@ -8916,10 +8916,10 @@ func encChatTarget(out []byte, v *ChatTarget, depth int) []byte {
 
 func encChatContent(out []byte, v *ChatContent, depth int) []byte {
 	encodedCounter := compactEncodedCounter{start: len(out), pos: len(out)}
-	if n := len(v.Messages); n < 1 || n > 512 {
+	if n := len(v.Messages); n < 1 || n > 65536 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
-	if n := len(v.Tools); n > 128 {
+	if n := len(v.Tools); n > 4096 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
 	if n := len(v.Extensions); n > 1048576 {
@@ -8931,7 +8931,7 @@ func encChatContent(out []byte, v *ChatContent, depth int) []byte {
 		}
 	}
 	for _, oaElement := range v.Extensions {
-		if n := len(oaElement); n > 1048576 {
+		if n := len(oaElement); n > 67108864 {
 			panic(&Refusal{Word: "bad_value", Offset: 0})
 		}
 	}
@@ -8960,7 +8960,7 @@ func encChatContent(out []byte, v *ChatContent, depth int) []byte {
 	out = esc(out, "messages")
 	out = append(out, ':', ' ')
 	out = encList(out, v.Messages, depth+1, encChatMessage)
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if len(v.Tools) != 0 {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8969,7 +8969,7 @@ func encChatContent(out []byte, v *ChatContent, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = encList(out, v.Tools, depth+1, encChatTool)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.Options != nil {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8978,7 +8978,7 @@ func encChatContent(out []byte, v *ChatContent, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = encChatOptions(out, v.Options, depth+1)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if len(v.Extensions) != 0 {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8987,7 +8987,7 @@ func encChatContent(out []byte, v *ChatContent, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = strmap(out, v.Extensions, depth+1)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if len(v.RequiredExtensions) != 0 {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -8996,14 +8996,14 @@ func encChatContent(out []byte, v *ChatContent, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = strs(out, v.RequiredExtensions, depth+1)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, ',')
 	out = append(out, '\n')
 	out = pad(out, depth+1)
 	out = esc(out, "guarantees")
 	out = append(out, ':', ' ')
 	out = enumStrs(out, v.Guarantees, depth+1, func(v ChatGuarantee) string { return string(v) })
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.Credential != "" {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -9012,11 +9012,11 @@ func encChatContent(out []byte, v *ChatContent, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.Credential)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, '\n')
 	out = pad(out, depth)
 	out = append(out, '}')
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	return out
 }
 
@@ -9044,21 +9044,21 @@ func encRequestV3(out []byte, v *RequestV3, depth int) []byte {
 	out = esc(out, "identity")
 	out = append(out, ':', ' ')
 	out = encOAImported0(out, &v.Identity, depth+1)
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, ',')
 	out = append(out, '\n')
 	out = pad(out, depth+1)
 	out = esc(out, "target")
 	out = append(out, ':', ' ')
 	out = encChatTarget(out, &v.Target, depth+1)
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, ',')
 	out = append(out, '\n')
 	out = pad(out, depth+1)
 	out = esc(out, "content")
 	out = append(out, ':', ' ')
 	out = encChatContent(out, &v.Content, depth+1)
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.ModelRef != "" {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -9067,7 +9067,7 @@ func encRequestV3(out []byte, v *RequestV3, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.ModelRef)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.Conversation != "" {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -9076,7 +9076,7 @@ func encRequestV3(out []byte, v *RequestV3, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.Conversation)
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	if v.Use != nil {
 		out = append(out, ',')
 		out = append(out, '\n')
@@ -9085,11 +9085,11 @@ func encRequestV3(out []byte, v *RequestV3, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.Use.String())
 	}
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	out = append(out, '\n')
 	out = pad(out, depth)
 	out = append(out, '}')
-	encodedCounter.check(out, 1048576)
+	encodedCounter.check(out, 67108864)
 	return out
 }
 
@@ -15177,7 +15177,7 @@ type compactEncodedCounter struct {
 }
 
 func (c *compactEncodedCounter) check(out []byte, limit int) {
-	if len(out)-c.start > 1048576 {
+	if len(out)-c.start > max(limit, 1048576) {
 		panic(&Refusal{Word: "encoded_size", Offset: 0})
 	}
 	for ; c.pos < len(out); c.pos++ {
@@ -15206,7 +15206,7 @@ func (c *compactEncodedCounter) check(out []byte, limit int) {
 func (r *reader) checkEncodedSize(limit int) error {
 	depth, quoted, escaped, count := r.depth, false, false, 0
 	for i := r.pos; i < len(r.buf); i++ {
-		if i-r.pos >= 1048576 {
+		if i-r.pos >= max(limit, 1048576) {
 			return r.refuse("encoded_size")
 		}
 		c := r.buf[i]
@@ -17398,7 +17398,7 @@ func (r *reader) decodeChatTool() (*ChatTool, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
 	}
-	if err := r.checkEncodedSize(1048576); err != nil {
+	if err := r.checkEncodedSize(67108864); err != nil {
 		return nil, err
 	}
 	if err := r.enter(); err != nil {
@@ -17491,10 +17491,10 @@ func (r *reader) decodeChatTool() (*ChatTool, error) {
 			return nil, r.refuse("bad_value")
 		}
 	}
-	if n := len(v.Description); n > 1048576 {
+	if n := len(v.Description); n > 67108864 {
 		return nil, r.refuse("bad_value")
 	}
-	if n := len(v.Parameters); n < 1 || n > 1048576 {
+	if n := len(v.Parameters); n < 1 || n > 67108864 {
 		return nil, r.refuse("bad_value")
 	}
 	return v, nil
@@ -18212,7 +18212,7 @@ func (r *reader) decodeChatInputPart() (*ChatInputPart, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
 	}
-	if err := r.checkEncodedSize(1048576); err != nil {
+	if err := r.checkEncodedSize(67108864); err != nil {
 		return nil, err
 	}
 	if err := r.enter(); err != nil {
@@ -18331,7 +18331,7 @@ func (r *reader) decodeChatInputPart() (*ChatInputPart, error) {
 	if seen&1 != 1 {
 		return nil, r.refuse("missing_field")
 	}
-	if n := len(v.Text); n > 1048576 {
+	if n := len(v.Text); n > 67108864 {
 		return nil, r.refuse("bad_value")
 	}
 	if n := len(v.Digest); n != 0 && (n < 71 || n > 135) {
@@ -18340,7 +18340,7 @@ func (r *reader) decodeChatInputPart() (*ChatInputPart, error) {
 	if n := len(v.MediaType); n != 0 && (n < 1 || n > 10) {
 		return nil, r.refuse("bad_value")
 	}
-	if n := len(v.CallID); n != 0 && (n < 1 || n > 1048576) {
+	if n := len(v.CallID); n != 0 && (n < 1 || n > 67108864) {
 		return nil, r.refuse("bad_value")
 	}
 	if n := len(v.Name); n != 0 && (n < 1 || n > 64) {
@@ -18351,7 +18351,7 @@ func (r *reader) decodeChatInputPart() (*ChatInputPart, error) {
 			return nil, r.refuse("bad_value")
 		}
 	}
-	if n := len(v.Arguments); n > 1048576 {
+	if n := len(v.Arguments); n > 67108864 {
 		return nil, r.refuse("bad_value")
 	}
 	if !(v.Kind).Known() {
@@ -18439,7 +18439,7 @@ func (r *reader) decodeChatMessage() (*ChatMessage, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
 	}
-	if err := r.checkEncodedSize(1048576); err != nil {
+	if err := r.checkEncodedSize(67108864); err != nil {
 		return nil, err
 	}
 	if err := r.enter(); err != nil {
@@ -18518,10 +18518,10 @@ func (r *reader) decodeChatMessage() (*ChatMessage, error) {
 	if seen&3 != 3 {
 		return nil, r.refuse("missing_field")
 	}
-	if n := len(v.Parts); n < 1 || n > 64 {
+	if n := len(v.Parts); n < 1 || n > 4096 {
 		return nil, r.refuse("bad_value")
 	}
-	if n := len(v.Reasoning); n > 64 {
+	if n := len(v.Reasoning); n > 4096 {
 		return nil, r.refuse("bad_value")
 	}
 	if !(v.Role).Known() {
@@ -18611,7 +18611,7 @@ func (r *reader) decodeChatContent() (*ChatContent, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
 	}
-	if err := r.checkEncodedSize(1048576); err != nil {
+	if err := r.checkEncodedSize(67108864); err != nil {
 		return nil, err
 	}
 	if err := r.enter(); err != nil {
@@ -18730,10 +18730,10 @@ func (r *reader) decodeChatContent() (*ChatContent, error) {
 	if seen&33 != 33 {
 		return nil, r.refuse("missing_field")
 	}
-	if n := len(v.Messages); n < 1 || n > 512 {
+	if n := len(v.Messages); n < 1 || n > 65536 {
 		return nil, r.refuse("bad_value")
 	}
-	if n := len(v.Tools); n > 128 {
+	if n := len(v.Tools); n > 4096 {
 		return nil, r.refuse("bad_value")
 	}
 	if n := len(v.Extensions); n > 1048576 {
@@ -18745,7 +18745,7 @@ func (r *reader) decodeChatContent() (*ChatContent, error) {
 		}
 	}
 	for _, oaElement := range v.Extensions {
-		if n := len(oaElement); n > 1048576 {
+		if n := len(oaElement); n > 67108864 {
 			return nil, r.refuse("bad_value")
 		}
 	}
@@ -18775,7 +18775,7 @@ func (r *reader) decodeRequestV3() (*RequestV3, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
 	}
-	if err := r.checkEncodedSize(1048576); err != nil {
+	if err := r.checkEncodedSize(67108864); err != nil {
 		return nil, err
 	}
 	if err := r.enter(); err != nil {
@@ -37998,7 +37998,7 @@ func (d *ChatV3Dispatcher) ServiceContract() string { return "abstraction.infere
 
 // DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
 func (d *ChatV3Dispatcher) DescribeServiceDefinitionHash() string {
-	return "sha256:bdf89faeb759ccccfb869294c76e2372ade6e57944050af67caab167fb039c29"
+	return "sha256:b1adade7fee4ed5e067727ab8b19bf1a62beb372f70388e56de360019dcd46df"
 }
 func (d *ChatV3Dispatcher) WriteFrame(frame []byte) error {
 	v, err := servicePayload(frame)

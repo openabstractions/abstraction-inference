@@ -139,7 +139,7 @@ func postEncoded(ctx context.Context, client *http.Client, address string, raw [
 		//unchecked: cleanup before returning the more specific status-code error
 		resp.Body.Close()
 		window, input, overflow := contextOverflow(body)
-		if overflow && resp.StatusCode != http.StatusTooManyRequests {
+		if resp.StatusCode == http.StatusRequestEntityTooLarge || overflow && resp.StatusCode != http.StatusTooManyRequests {
 			r := overflowed(window, input)
 			return nil, &r
 		}

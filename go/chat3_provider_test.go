@@ -440,22 +440,22 @@ func TestChat3HistoryRetainsRunningWorkBeyondMinimumHorizon(t *testing.T) {
 	h, now, subject := chat3HistoryFixture(t)
 	identity := chat3RequestFixture().Identity
 	identity.HistoryEpoch = h.window().HistoryEpoch
-	e, owner, _, _, _ := h.reserveHistory(subject, identity, []byte("body"), now)
+	e, owner, _, _, _ := h.reserveHistory(subject, identity, chat3Digest{1}, now)
 	if !owner {
 		t.Fatal("not admission owner")
 	}
 	h.begin(e)
 	h.complete(e, wire.ChatAdmission{Outcome: wire.ChatStartOutcomeAccepted, Request: "one"}, now)
-	got, owner, outcome, _, _ := h.reserveHistory(subject, identity, []byte("body"), now.Add(10*time.Minute))
+	got, owner, outcome, _, _ := h.reserveHistory(subject, identity, chat3Digest{1}, now.Add(10*time.Minute))
 	if owner || outcome != wire.ChatStartOutcomeAccepted || got != e {
 		t.Fatal("long accepted work lost replay identity")
 	}
 	h.finish(e, false, now.Add(10*time.Minute))
-	_, owner, outcome, _, _ = h.reserveHistory(subject, identity, []byte("body"), now.Add(10*time.Minute+30*time.Second))
+	_, owner, outcome, _, _ = h.reserveHistory(subject, identity, chat3Digest{1}, now.Add(10*time.Minute+30*time.Second))
 	if owner || outcome != wire.ChatStartOutcomeAccepted {
 		t.Fatal("terminal retention missing")
 	}
-	_, owner, outcome, _, _ = h.reserveHistory(subject, identity, []byte("body"), now.Add(11*time.Minute))
+	_, owner, outcome, _, _ = h.reserveHistory(subject, identity, chat3Digest{1}, now.Add(11*time.Minute))
 	if owner || outcome != wire.ChatStartOutcomeUnknown {
 		t.Fatal("expired work admitted")
 	}

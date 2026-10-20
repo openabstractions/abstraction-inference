@@ -252,9 +252,9 @@ export interface ChatHistoryRead {
 // distinct from output reasoning blocks. Images carry a CONV-T3
 // sha256:lowercase-hex or sha512:lowercase-hex reference, never image bytes,
 // and one of image/png, image/jpeg, image/gif or image/webp. Tool name retains
-// its 64-byte grammar; text, call id and argument ceilings derive from IPC-F1.
-// The service checks kind-specific fields before any lookup or spend. Old Part
-// is unchanged.
+// its 64-byte grammar; text, call id and argument ceilings are the largest
+// request an endpoint may state. The service checks kind-specific fields before
+// any lookup or spend. Old Part is unchanged.
 export interface ChatInputPart {
   kind: PartKind;
   text: string;
@@ -271,10 +271,10 @@ export declare const ChatLoad: Readonly<{ Cold: "cold"; Warm: "warm"; Loaded: "l
 export type ChatLoadSource = (typeof ChatLoadSource)[keyof typeof ChatLoadSource];
 export declare const ChatLoadSource: Readonly<{ Disk: "disk"; Adopted: "adopted"; Lent: "lent" }>;
 
-// One conversation message. The existing 64-part limit includes any replay
-// blocks; reasoning replay is allowed only on an assistant turn and is separate
-// from visible content. Provider-public display reasoning never becomes answer
-// or ordinary request history.
+// One conversation message. The 4096-part limit includes any replay blocks;
+// reasoning replay is allowed only on an assistant turn and is separate from
+// visible content. Provider-public display reasoning never becomes answer or
+// ordinary request history.
 export interface ChatMessage {
   role: Role;
   parts: ChatInputPart[];
@@ -452,10 +452,10 @@ export interface ChatTiming {
 
 // A function the model may request. name uses A-Z a-z 0-9 _ - under the
 // existing tool grammar. parameters is a JSON Schema object as JSON text.
-// Description/schema byte ceilings derive from the one-frame request limit; the
-// encoded record also fits IPC-F1. A true strict requirement is admitted only
-// when the chosen server declares the supported schema subset. OA executes no
-// tool.
+// Description/schema byte ceilings are the largest request an endpoint may
+// state; the encoded record fits it too. A true strict requirement is admitted
+// only when the chosen server declares the supported schema subset. OA executes
+// no tool.
 export interface ChatTool {
   name: string;
   description: string;
@@ -1064,7 +1064,7 @@ export interface LocalKey {
   state: KeyState;
 }
 
-// parts is 1..64 parts in a request. A reply message has role assistant.
+// parts is 1..4096 parts in a request. A reply message has role assistant.
 export interface Message {
   role: Role;
   parts: Part[];
@@ -1337,14 +1337,14 @@ export type ReplyOutcome = (typeof ReplyOutcome)[keyof typeof ReplyOutcome];
 export declare const ReplyOutcome: Readonly<{ Completed: "completed"; Refused: "refused"; NotPermitted: "not_permitted"; BudgetExceeded: "budget_exceeded"; UnsupportedFeature: "unsupported_feature"; NoHost: "no_host"; Cancelled: "cancelled"; Unavailable: "unavailable"; Invalid: "invalid"; Forbidden: "forbidden"; Exhausted: "exhausted" }>;
 
 // model is a model family or any alias a host lists it under, as
-// abstraction.router/router@1 folds names. messages is 1..512. tools is 0..128.
-// extensions holds vendor-prefixed keys <owner>/<name> with string values; a
-// host ignores a key it does not know unless required_extensions names it, and
-// then refuses unsupported_feature with reason extension:<key>. guarantees
-// holds RequestGuarantee members. credential names an abstraction.credentials
-// entry of the caller's account that a hosted server may spend under. The
-// request carries no base URL, key, header or host name, and the encoded
-// request fits one 1 MiB control frame.
+// abstraction.router/router@1 folds names. messages is 1..65536. tools is
+// 0..4096. extensions holds vendor-prefixed keys <owner>/<name> with string
+// values; a host ignores a key it does not know unless required_extensions
+// names it, and then refuses unsupported_feature with reason extension:<key>.
+// guarantees holds RequestGuarantee members. credential names an
+// abstraction.credentials entry of the caller's account that a hosted server
+// may spend under. The request carries no base URL, key, header or host name,
+// and the encoded request fits one 1 MiB control frame.
 export interface Request {
   model: string;
   messages: Message[];
@@ -1416,7 +1416,7 @@ export interface RequestV2 {
 // a CONV-T3 digest of the attested account, attested program and label; an
 // absent label retains the account/program partition without chat affinity.
 // Selection is service-owned and never retried after acceptance or a possible
-// send. Every request fits IPC-F1.
+// send. Every request fits the size its endpoint states (IPC-S6).
 export interface RequestV3 {
   identity: dependencyAcceptance.RequestIdentity;
   target: ChatTarget;

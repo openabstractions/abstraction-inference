@@ -2,6 +2,7 @@ package inference
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -91,8 +92,11 @@ func (p *Provider) decideSelectedHost(ctx context.Context, subject Subject, sele
 }
 
 func (p *Provider) decideSelectedHostForStart(ctx context.Context, subject Subject, selected *router.Host, authorizing bool, activation *chatActivation, caller *chatRightsCallerContext) (string, error) {
-	if ctx.Err() != nil || !p.stillSelectedHost(selected) {
+	if ctx.Err() != nil {
 		return "unavailable", nil
+	}
+	if !p.stillSelectedHost(selected) {
+		return "unavailable", fmt.Errorf("inference: selected host %s (%s) is no longer serving that binding", selected.Name, selected.BindingID)
 	}
 	ctx = enforce.WithExpectedHostBinding(ctx, selected.Name, selected.BindingID)
 	if activation != nil {
@@ -106,8 +110,11 @@ func (p *Provider) decideSelectedHostForStart(ctx context.Context, subject Subje
 	if err != nil && !authorizing && !activation.available() {
 		return "", err
 	}
-	if ctx.Err() != nil || !p.stillSelectedHost(selected) {
+	if ctx.Err() != nil {
 		return "unavailable", nil
+	}
+	if !p.stillSelectedHost(selected) {
+		return "unavailable", fmt.Errorf("inference: selected host %s (%s) is no longer serving that binding", selected.Name, selected.BindingID)
 	}
 	return word, err
 }

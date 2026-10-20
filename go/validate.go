@@ -8,6 +8,14 @@ import (
 	contentdigest "github.com/openabstractions/abstraction-storage/go/digest"
 )
 
+// The counts one chat request of any contract may hold.
+const (
+	MaxMessages = 65536
+	// MaxMessageParts bounds a message's parts and replayed reasoning together.
+	MaxMessageParts = 4096
+	MaxTools        = 4096
+)
+
 func imageMediaType(mediaType string) bool {
 	switch mediaType {
 	case "image/jpeg", "image/png", "image/gif", "image/webp":
@@ -25,9 +33,12 @@ func nameChars(s string, extra string) bool {
 	return true
 }
 
+// jsonObject reports whether text is one JSON object, or null, which a client
+// writes for a tool call without input. It decodes nothing: text weighs only
+// its bytes, whatever number of values it holds.
 func jsonObject(text string) bool {
-	var v map[string]json.RawMessage
-	return json.Unmarshal([]byte(text), &v) == nil
+	trimmed := strings.Trim(text, " \t\r\n")
+	return trimmed == "null" || strings.HasPrefix(trimmed, "{") && json.Valid([]byte(text))
 }
 
 // validate returns the reason an argument is invalid, or "".
@@ -35,11 +46,11 @@ func validate(req wire.Request) string {
 	if req.Model == "" || len(req.Model) > 256 {
 		return "model"
 	}
-	if len(req.Messages) < 1 || len(req.Messages) > 512 {
+	if len(req.Messages) < 1 || len(req.Messages) > MaxMessages {
 		return "messages"
 	}
 	for _, m := range req.Messages {
-		if !m.Role.Known() || len(m.Parts) < 1 || len(m.Parts) > 64 {
+		if !m.Role.Known() || len(m.Parts) < 1 || len(m.Parts) > MaxMessageParts {
 			return "messages"
 		}
 		for _, part := range m.Parts {
@@ -65,7 +76,7 @@ func validate(req wire.Request) string {
 			}
 		}
 	}
-	if len(req.Tools) > 128 {
+	if len(req.Tools) > MaxTools {
 		return "tools"
 	}
 	for _, t := range req.Tools {

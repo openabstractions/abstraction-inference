@@ -509,3 +509,47 @@ func TestARevokedJobStopsPollingAndCancelsItsUpstreamWork(t *testing.T) {
 		})
 	}
 }
+
+type settlingRights struct{ waits *int }
+
+func (settlingRights) Error() string { return "rights:unavailable" }
+func (s settlingRights) AwaitRightsChange(ctx context.Context, _ bool, _ <-chan struct{}) bool {
+	*s.waits++
+	return ctx.Err() == nil
+}
+
+// Admission waits while Rights settles the host's binding, as after the
+// admission launched the host, and admits the first turn once it settles.
+func TestAdmissionWaitsForASettlingHostBinding(t *testing.T) {
+	waits, calls := 0, 0
+	p := &Provider{ctx: t.Context(), ops: map[string]*operation{}, cfg: Config{Standing: func(ctx context.Context, _ Subject, host, _ string) (string, error) {
+		if _, observing := ctx.(interface{ ObserveRightsRecovery() }); !observing {
+			t.Fatal("admission standing does not observe Rights recovery")
+		}
+		calls++
+		if calls == 1 {
+			return "", settlingRights{&waits}
+		}
+		return "", nil
+	}}}
+	host := &router.Host{Name: "modelhost", BindingID: "fixture-binding"}
+	if _, outcome, reason := p.admitModel(t.Context(), host, "chat", "model", caller, "", nil); outcome != wire.StartOutcomeAccepted || waits != 1 || calls != 2 {
+		t.Fatalf("outcome %v %q, waits %d, calls %d", outcome, reason, waits, calls)
+	}
+	// The wait ends when the caller stops listening for the reply.
+	waits = 0
+	p.cfg.Standing = func(ctx context.Context, _ Subject, _, _ string) (string, error) { return "", settlingRights{&waits} }
+	past := WithReplyDeadline(t.Context(), time.Now())
+	if _, outcome, reason := p.admitModel(past, host, "chat", "model", caller, "", nil); outcome != wire.StartOutcomeUnavailable || reason != "rights:unavailable" || waits != 1 {
+		t.Fatalf("a caller past its reply deadline got %v %q after %d waits", outcome, reason, waits)
+	}
+	// The wait ends with the caller.
+	ending, cancel := context.WithCancel(t.Context())
+	p.cfg.Standing = func(ctx context.Context, _ Subject, _, _ string) (string, error) {
+		cancel()
+		return "", settlingRights{&waits}
+	}
+	if _, outcome, reason := p.admitModel(ending, host, "chat", "model", caller, "", nil); outcome != wire.StartOutcomeUnavailable || reason != "rights:unavailable" {
+		t.Fatalf("a caller that ended while waiting got %v %q", outcome, reason)
+	}
+}

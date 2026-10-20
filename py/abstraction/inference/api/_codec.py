@@ -560,7 +560,7 @@ class Part:
 
 @dataclasses.dataclass(kw_only=True)
 class Message:
-    """parts is 1..64 parts in a request. A reply message has role assistant."""
+    """parts is 1..4096 parts in a request. A reply message has role assistant."""
 
     role: Role | None = None
     parts: list[Part] = dataclasses.field(default_factory=list)
@@ -599,8 +599,8 @@ class Options:
 @dataclasses.dataclass(kw_only=True)
 class Request:
     """model is a model family or any alias a host lists it under, as
-    abstraction.router/router@1 folds names. messages is 1..512. tools is
-    0..128. extensions holds vendor-prefixed keys <owner>/<name> with string
+    abstraction.router/router@1 folds names. messages is 1..65536. tools is
+    0..4096. extensions holds vendor-prefixed keys <owner>/<name> with string
     values; a host ignores a key it does not know unless required_extensions
     names it, and then refuses unsupported_feature with reason extension:<key>.
     guarantees holds RequestGuarantee members. credential names an
@@ -855,8 +855,8 @@ class ChatToolChoice:
 class ChatTool:
     """A function the model may request. name uses A-Z a-z 0-9 _ - under the
     existing tool grammar. parameters is a JSON Schema object as JSON text.
-    Description/schema byte ceilings derive from the one-frame request limit;
-    the encoded record also fits IPC-F1. A true strict requirement is admitted
+    Description/schema byte ceilings are the largest request an endpoint may
+    state; the encoded record fits it too. A true strict requirement is admitted
     only when the chosen server declares the supported schema subset. OA
     executes no tool."""
 
@@ -966,9 +966,9 @@ class ChatInputPart:
     distinct from output reasoning blocks. Images carry a CONV-T3
     sha256:lowercase-hex or sha512:lowercase-hex reference, never image bytes,
     and one of image/png, image/jpeg, image/gif or image/webp. Tool name retains
-    its 64-byte grammar; text, call id and argument ceilings derive from IPC-F1.
-    The service checks kind-specific fields before any lookup or spend. Old Part
-    is unchanged."""
+    its 64-byte grammar; text, call id and argument ceilings are the largest
+    request an endpoint may state. The service checks kind-specific fields
+    before any lookup or spend. Old Part is unchanged."""
 
     kind: PartKind | None = None
     text: str = ""
@@ -992,10 +992,10 @@ class ChatReplay:
 
 @dataclasses.dataclass(kw_only=True)
 class ChatMessage:
-    """One conversation message. The existing 64-part limit includes any replay
-    blocks; reasoning replay is allowed only on an assistant turn and is
-    separate from visible content. Provider-public display reasoning never
-    becomes answer or ordinary request history."""
+    """One conversation message. The 4096-part limit includes any replay blocks;
+    reasoning replay is allowed only on an assistant turn and is separate from
+    visible content. Provider-public display reasoning never becomes answer or
+    ordinary request history."""
 
     role: Role | None = None
     parts: list[ChatInputPart] = dataclasses.field(default_factory=list)
@@ -1051,7 +1051,8 @@ class RequestV3:
     service derives cache scope as a CONV-T3 digest of the attested account,
     attested program and label; an absent label retains the account/program
     partition without chat affinity. Selection is service-owned and never
-    retried after acceptance or a possible send. Every request fits IPC-F1."""
+    retried after acceptance or a possible send. Every request fits the size its
+    endpoint states (IPC-S6)."""
 
     identity: _dependency_acceptance.RequestIdentity = dataclasses.field(default_factory=_Imported0)
     target: ChatTarget = dataclasses.field(default_factory=ChatTarget)
@@ -3570,31 +3571,31 @@ def _write_chat_tool(out, v, depth):
     if isinstance(v.name, str) and not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in v.name): raise Refusal("bad_value", 0)
     if isinstance(v.description, str):
         _size = len(v.description.encode("utf-8", "surrogatepass"))
-        if _size > 1048576: raise Refusal("bad_value", 0)
+        if _size > 67108864: raise Refusal("bad_value", 0)
     if isinstance(v.parameters, str):
         _size = len(v.parameters.encode("utf-8", "surrogatepass"))
-        if _size < 1 or _size > 1048576: raise Refusal("bad_value", 0)
+        if _size < 1 or _size > 67108864: raise Refusal("bad_value", 0)
     out += b"{"
     out += b"\n"
     _pad(out, depth + 1)
     _esc(out, "name")
     out += b": "
     _esc(out, v.name)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b","
     out += b"\n"
     _pad(out, depth + 1)
     _esc(out, "description")
     out += b": "
     _esc(out, v.description)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b","
     out += b"\n"
     _pad(out, depth + 1)
     _esc(out, "parameters")
     out += b": "
     _esc(out, v.parameters)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.strict is not None:
         out += b","
         out += b"\n"
@@ -3602,11 +3603,11 @@ def _write_chat_tool(out, v, depth):
         _esc(out, "strict")
         out += b": "
         out += b"true" if v.strict else b"false"
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
 
 
 def _write_chat_reasoning(out, v, depth):
@@ -3945,7 +3946,7 @@ def _write_chat_input_part(out, v, depth):
     encoded_counter = _CompactEncodedCounter(len(out))
     if isinstance(v.text, str):
         _size = len(v.text.encode("utf-8", "surrogatepass"))
-        if _size > 1048576: raise Refusal("bad_value", 0)
+        if _size > 67108864: raise Refusal("bad_value", 0)
     if isinstance(v.digest, str):
         _size = len(v.digest.encode("utf-8", "surrogatepass"))
         if _size != 0 and (_size < 71 or _size > 135): raise Refusal("bad_value", 0)
@@ -3954,14 +3955,14 @@ def _write_chat_input_part(out, v, depth):
         if _size != 0 and (_size < 1 or _size > 10): raise Refusal("bad_value", 0)
     if isinstance(v.call_id, str):
         _size = len(v.call_id.encode("utf-8", "surrogatepass"))
-        if _size != 0 and (_size < 1 or _size > 1048576): raise Refusal("bad_value", 0)
+        if _size != 0 and (_size < 1 or _size > 67108864): raise Refusal("bad_value", 0)
     if isinstance(v.name, str):
         _size = len(v.name.encode("utf-8", "surrogatepass"))
         if _size != 0 and (_size < 1 or _size > 64): raise Refusal("bad_value", 0)
     if isinstance(v.name, str) and not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in v.name): raise Refusal("bad_value", 0)
     if isinstance(v.arguments, str):
         _size = len(v.arguments.encode("utf-8", "surrogatepass"))
-        if _size > 1048576: raise Refusal("bad_value", 0)
+        if _size > 67108864: raise Refusal("bad_value", 0)
     _closed_enum(PartKind, v.kind)
     out += b"{"
     out += b"\n"
@@ -3969,7 +3970,7 @@ def _write_chat_input_part(out, v, depth):
     _esc(out, "kind")
     out += b": "
     _esc(out, v.kind)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.text:
         out += b","
         out += b"\n"
@@ -3977,7 +3978,7 @@ def _write_chat_input_part(out, v, depth):
         _esc(out, "text")
         out += b": "
         _esc(out, v.text)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.digest:
         out += b","
         out += b"\n"
@@ -3985,7 +3986,7 @@ def _write_chat_input_part(out, v, depth):
         _esc(out, "digest")
         out += b": "
         _esc(out, v.digest)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.media_type:
         out += b","
         out += b"\n"
@@ -3993,7 +3994,7 @@ def _write_chat_input_part(out, v, depth):
         _esc(out, "media_type")
         out += b": "
         _esc(out, v.media_type)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.call_id:
         out += b","
         out += b"\n"
@@ -4001,7 +4002,7 @@ def _write_chat_input_part(out, v, depth):
         _esc(out, "call_id")
         out += b": "
         _esc(out, v.call_id)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.name:
         out += b","
         out += b"\n"
@@ -4009,7 +4010,7 @@ def _write_chat_input_part(out, v, depth):
         _esc(out, "name")
         out += b": "
         _esc(out, v.name)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.arguments:
         out += b","
         out += b"\n"
@@ -4017,11 +4018,11 @@ def _write_chat_input_part(out, v, depth):
         _esc(out, "arguments")
         out += b": "
         _esc(out, v.arguments)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
 
 
 def _write_chat_replay(out, v, depth):
@@ -4052,10 +4053,10 @@ def _write_chat_message(out, v, depth):
     encoded_counter = _CompactEncodedCounter(len(out))
     if isinstance(v.parts, list):
         _size = len(v.parts)
-        if _size < 1 or _size > 64: raise Refusal("bad_value", 0)
+        if _size < 1 or _size > 4096: raise Refusal("bad_value", 0)
     if isinstance(v.reasoning, list):
         _size = len(v.reasoning)
-        if _size > 64: raise Refusal("bad_value", 0)
+        if _size > 4096: raise Refusal("bad_value", 0)
     _closed_enum(Role, v.role)
     out += b"{"
     out += b"\n"
@@ -4063,14 +4064,14 @@ def _write_chat_message(out, v, depth):
     _esc(out, "role")
     out += b": "
     _esc(out, v.role)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b","
     out += b"\n"
     _pad(out, depth + 1)
     _esc(out, "parts")
     out += b": "
     _write_list(out, v.parts, depth + 1, _write_chat_input_part)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.reasoning:
         out += b","
         out += b"\n"
@@ -4078,11 +4079,11 @@ def _write_chat_message(out, v, depth):
         _esc(out, "reasoning")
         out += b": "
         _write_list(out, v.reasoning, depth + 1, _write_chat_replay)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
 
 
 def _write_chat_target(out, v, depth):
@@ -4121,10 +4122,10 @@ def _write_chat_content(out, v, depth):
     encoded_counter = _CompactEncodedCounter(len(out))
     if isinstance(v.messages, list):
         _size = len(v.messages)
-        if _size < 1 or _size > 512: raise Refusal("bad_value", 0)
+        if _size < 1 or _size > 65536: raise Refusal("bad_value", 0)
     if isinstance(v.tools, list):
         _size = len(v.tools)
-        if _size > 128: raise Refusal("bad_value", 0)
+        if _size > 4096: raise Refusal("bad_value", 0)
     if isinstance(v.extensions, dict):
         _size = len(v.extensions)
         if _size > 1048576: raise Refusal("bad_value", 0)
@@ -4137,7 +4138,7 @@ def _write_chat_content(out, v, depth):
         for oa_element in v.extensions.values():
             if isinstance(oa_element, str):
                 _size = len(oa_element.encode("utf-8", "surrogatepass"))
-                if _size > 1048576: raise Refusal("bad_value", 0)
+                if _size > 67108864: raise Refusal("bad_value", 0)
     if isinstance(v.required_extensions, list):
         _size = len(v.required_extensions)
         if _size > 1048576: raise Refusal("bad_value", 0)
@@ -4162,7 +4163,7 @@ def _write_chat_content(out, v, depth):
     _esc(out, "messages")
     out += b": "
     _write_list(out, v.messages, depth + 1, _write_chat_message)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.tools:
         out += b","
         out += b"\n"
@@ -4170,7 +4171,7 @@ def _write_chat_content(out, v, depth):
         _esc(out, "tools")
         out += b": "
         _write_list(out, v.tools, depth + 1, _write_chat_tool)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.options is not None:
         out += b","
         out += b"\n"
@@ -4178,7 +4179,7 @@ def _write_chat_content(out, v, depth):
         _esc(out, "options")
         out += b": "
         _write_chat_options(out, v.options, depth + 1)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.extensions:
         out += b","
         out += b"\n"
@@ -4186,7 +4187,7 @@ def _write_chat_content(out, v, depth):
         _esc(out, "extensions")
         out += b": "
         _strmap(out, v.extensions, depth + 1)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.required_extensions:
         out += b","
         out += b"\n"
@@ -4194,14 +4195,14 @@ def _write_chat_content(out, v, depth):
         _esc(out, "required_extensions")
         out += b": "
         _strs(out, v.required_extensions, depth + 1)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b","
     out += b"\n"
     _pad(out, depth + 1)
     _esc(out, "guarantees")
     out += b": "
     _strs(out, v.guarantees, depth + 1)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.credential:
         out += b","
         out += b"\n"
@@ -4209,11 +4210,11 @@ def _write_chat_content(out, v, depth):
         _esc(out, "credential")
         out += b": "
         _esc(out, v.credential)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
 
 
 def _write_request_v3(out, v, depth):
@@ -4233,21 +4234,21 @@ def _write_request_v3(out, v, depth):
     _esc(out, "identity")
     out += b": "
     _write_oa_imported0(out, v.identity, depth + 1)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b","
     out += b"\n"
     _pad(out, depth + 1)
     _esc(out, "target")
     out += b": "
     _write_chat_target(out, v.target, depth + 1)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b","
     out += b"\n"
     _pad(out, depth + 1)
     _esc(out, "content")
     out += b": "
     _write_chat_content(out, v.content, depth + 1)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.model_ref:
         out += b","
         out += b"\n"
@@ -4255,7 +4256,7 @@ def _write_request_v3(out, v, depth):
         _esc(out, "model_ref")
         out += b": "
         _esc(out, v.model_ref)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.conversation:
         out += b","
         out += b"\n"
@@ -4263,7 +4264,7 @@ def _write_request_v3(out, v, depth):
         _esc(out, "conversation")
         out += b": "
         _esc(out, v.conversation)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     if v.use is not None:
         out += b","
         out += b"\n"
@@ -4271,11 +4272,11 @@ def _write_request_v3(out, v, depth):
         _esc(out, "use")
         out += b": "
         _esc(out, v.use)
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
-    encoded_counter.check(out, 1048576)
+    encoded_counter.check(out, 67108864)
 
 
 def _write_chat_timing(out, v, depth):
@@ -9309,7 +9310,7 @@ class _CompactEncodedCounter:
         self.count = 0
         self.quoted = self.escaped = False
     def check(self, out, limit):
-        if len(out)-self.start > 1048576: raise Refusal("encoded_size", 0)
+        if len(out)-self.start > max(limit, 1048576): raise Refusal("encoded_size", 0)
         while self.pos < len(out):
             b = out[self.pos]
             self.pos += 1
@@ -9324,8 +9325,8 @@ class _CompactEncodedCounter:
 
 def _check_encoded_size(r, limit):
     depth, quoted, escaped, count = r.depth, False, False, 0
-    for i in range(r.pos, min(len(r.buf), r.pos + 1048577)):
-        if i-r.pos >= 1048576: raise r.refuse("encoded_size")
+    for i in range(r.pos, min(len(r.buf), r.pos + max(limit, 1048576)+1)):
+        if i-r.pos >= max(limit, 1048576): raise r.refuse("encoded_size")
         c = r.buf[i]
         if not quoted and c in (0x20, 9, 10, 13): continue
         count += 1
@@ -10605,7 +10606,7 @@ def _read_chat_tool_choice(r):
 def _read_chat_tool(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
-    _check_encoded_size(r, 1048576)
+    _check_encoded_size(r, 67108864)
     r.enter()
     r.pos += 1
     v = ChatTool()
@@ -10658,9 +10659,9 @@ def _read_chat_tool(r):
     if _size < 1 or _size > 64: raise r.refuse("bad_value")
     if not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in v.name): raise r.refuse("bad_value")
     _size = len(v.description.encode("utf-8", "surrogatepass"))
-    if _size > 1048576: raise r.refuse("bad_value")
+    if _size > 67108864: raise r.refuse("bad_value")
     _size = len(v.parameters.encode("utf-8", "surrogatepass"))
-    if _size < 1 or _size > 1048576: raise r.refuse("bad_value")
+    if _size < 1 or _size > 67108864: raise r.refuse("bad_value")
     return v
 
 
@@ -11074,7 +11075,7 @@ def _read_served_by(r):
 def _read_chat_input_part(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
-    _check_encoded_size(r, 1048576)
+    _check_encoded_size(r, 67108864)
     r.enter()
     r.pos += 1
     v = ChatInputPart()
@@ -11139,18 +11140,18 @@ def _read_chat_input_part(r):
     if seen & 1 != 1:
         raise r.refuse("missing_field")
     _size = len(v.text.encode("utf-8", "surrogatepass"))
-    if _size > 1048576: raise r.refuse("bad_value")
+    if _size > 67108864: raise r.refuse("bad_value")
     _size = len(v.digest.encode("utf-8", "surrogatepass"))
     if _size != 0 and (_size < 71 or _size > 135): raise r.refuse("bad_value")
     _size = len(v.media_type.encode("utf-8", "surrogatepass"))
     if _size != 0 and (_size < 1 or _size > 10): raise r.refuse("bad_value")
     _size = len(v.call_id.encode("utf-8", "surrogatepass"))
-    if _size != 0 and (_size < 1 or _size > 1048576): raise r.refuse("bad_value")
+    if _size != 0 and (_size < 1 or _size > 67108864): raise r.refuse("bad_value")
     _size = len(v.name.encode("utf-8", "surrogatepass"))
     if _size != 0 and (_size < 1 or _size > 64): raise r.refuse("bad_value")
     if not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in v.name): raise r.refuse("bad_value")
     _size = len(v.arguments.encode("utf-8", "surrogatepass"))
-    if _size > 1048576: raise r.refuse("bad_value")
+    if _size > 67108864: raise r.refuse("bad_value")
     try:
         v.kind = PartKind(v.kind)
     except ValueError:
@@ -11207,7 +11208,7 @@ def _read_chat_replay(r):
 def _read_chat_message(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
-    _check_encoded_size(r, 1048576)
+    _check_encoded_size(r, 67108864)
     r.enter()
     r.pos += 1
     v = ChatMessage()
@@ -11252,9 +11253,9 @@ def _read_chat_message(r):
     if seen & 3 != 3:
         raise r.refuse("missing_field")
     _size = len(v.parts)
-    if _size < 1 or _size > 64: raise r.refuse("bad_value")
+    if _size < 1 or _size > 4096: raise r.refuse("bad_value")
     _size = len(v.reasoning)
-    if _size > 64: raise r.refuse("bad_value")
+    if _size > 4096: raise r.refuse("bad_value")
     try:
         v.role = Role(v.role)
     except ValueError:
@@ -11312,7 +11313,7 @@ def _read_chat_target(r):
 def _read_chat_content(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
-    _check_encoded_size(r, 1048576)
+    _check_encoded_size(r, 67108864)
     r.enter()
     r.pos += 1
     v = ChatContent()
@@ -11377,9 +11378,9 @@ def _read_chat_content(r):
     if seen & 33 != 33:
         raise r.refuse("missing_field")
     _size = len(v.messages)
-    if _size < 1 or _size > 512: raise r.refuse("bad_value")
+    if _size < 1 or _size > 65536: raise r.refuse("bad_value")
     _size = len(v.tools)
-    if _size > 128: raise r.refuse("bad_value")
+    if _size > 4096: raise r.refuse("bad_value")
     _size = len(v.extensions)
     if _size > 1048576: raise r.refuse("bad_value")
     if isinstance(v.extensions, dict):
@@ -11389,7 +11390,7 @@ def _read_chat_content(r):
     if isinstance(v.extensions, dict):
         for oa_element in v.extensions.values():
             _size = len(oa_element.encode("utf-8", "surrogatepass"))
-            if _size > 1048576: raise r.refuse("bad_value")
+            if _size > 67108864: raise r.refuse("bad_value")
     _size = len(v.required_extensions)
     if _size > 1048576: raise r.refuse("bad_value")
     if isinstance(v.required_extensions, list):
@@ -11408,7 +11409,7 @@ def _read_chat_content(r):
 def _read_request_v3(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
-    _check_encoded_size(r, 1048576)
+    _check_encoded_size(r, 67108864)
     r.enter()
     r.pos += 1
     v = RequestV3()

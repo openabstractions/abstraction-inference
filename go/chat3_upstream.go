@@ -208,7 +208,7 @@ func chat3Finish(s string) wire.FinishReason {
 		return wire.FinishReasonModelRefusal
 	case "pause_turn":
 		return wire.FinishReasonPaused
-	case "context_window_exceeded":
+	case "context_window_exceeded", "model_context_window_exceeded":
 		return wire.FinishReasonContextWindow
 	case "malformed_tool_call":
 		return wire.FinishReasonMalformedToolCall
@@ -245,19 +245,6 @@ func (s chat3Sink) seal(block int64, origin, field string, b []byte) error {
 		return s.Seal(block, origin, field, b)
 	}
 	return nil
-}
-
-type chat3OAIUsage struct {
-	Input         *int64      `json:"prompt_tokens"`
-	Output        *int64      `json:"completion_tokens"`
-	CacheRead     *int64      `json:"prompt_cache_hit_tokens"`
-	Cost          json.Number `json:"cost"`
-	PromptDetails *struct {
-		Cached *int64 `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
-	OutputDetails *struct {
-		Reasoning *int64 `json:"reasoning_tokens"`
-	} `json:"completion_tokens_details"`
 }
 
 func runChat3OpenAI(ctx context.Context, client *http.Client, host *router.Host, model string, req wire.Request, options *wire.ChatOptions, tools []wire.ChatTool, images map[string][]byte, headers map[string]string, sink chat3Sink) chat3UpstreamResult {
@@ -297,7 +284,7 @@ func runChat3OpenAI(ctx context.Context, client *http.Client, host *router.Host,
 		}
 		var c struct {
 			openAIChunk
-			Usage   *chat3OAIUsage `json:"usage"`
+			Usage   *openAIUsage `json:"usage"`
 			Choices []struct {
 				Index int `json:"index"`
 				Delta struct {
@@ -320,6 +307,10 @@ func runChat3OpenAI(ctx context.Context, client *http.Client, host *router.Host,
 			sink.Engine(parseEngineTimings(c.Timings))
 		}
 		if len(c.Error) > 0 && string(c.Error) != "null" {
+			if window, input, ok := contextOverflow([]byte(data)); ok {
+				r.Cause = overflowReason(window, input)
+				return false
+			}
 			r.Cause = "upstream:error"
 			r.Diagnostic = upstreamDiagnostic(c.Error, headers)
 			return false
@@ -376,11 +367,8 @@ func runChat3OpenAI(ctx context.Context, client *http.Client, host *router.Host,
 			if u.Output != nil {
 				r.Usage.Output = u.Output
 			}
-			if u.CacheRead != nil {
-				r.Usage.CacheRead = u.CacheRead
-			}
-			if u.PromptDetails != nil && u.PromptDetails.Cached != nil {
-				r.Usage.CacheRead = u.PromptDetails.Cached
+			if cached := u.cachedInput(); cached != nil {
+				r.Usage.CacheRead = cached
 			}
 			if u.OutputDetails != nil {
 				r.Usage.Reasoning = u.OutputDetails.Reasoning
@@ -620,6 +608,10 @@ func runChat3Anthropic(ctx context.Context, client *http.Client, host *router.Ho
 			stopped = true
 			return false
 		case "error":
+			if window, input, ok := contextOverflow([]byte(data)); ok {
+				r.Cause = overflowReason(window, input)
+				return false
+			}
 			r.Cause = "upstream:error"
 			r.Diagnostic = upstreamDiagnostic([]byte(data), headers)
 			return false

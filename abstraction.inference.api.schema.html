@@ -406,7 +406,7 @@
 <tr><td><code>ChatStopSequence</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 0..1048576 UTF-8 bytes</code></td></tr>
 <tr><td><code>ResourceName</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..128 UTF-8 bytes; pattern no_control</code></td></tr>
 <tr><td><code>ChatExtensionName</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..128 UTF-8 bytes</code></td></tr>
-<tr><td><code>ChatExtensionValue</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 0..1048576 UTF-8 bytes</code></td></tr>
+<tr><td><code>ChatExtensionValue</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 0..67108864 UTF-8 bytes</code></td></tr>
 <tr><td><code>RequestHostName</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..4096 UTF-8 bytes</code></td></tr>
 <tr><td><code>ExtensionOrigin</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..128 UTF-8 bytes</code></td></tr>
 <tr><td><code>ProfileIdentifier</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..256 UTF-8 bytes</code></td></tr>
@@ -634,13 +634,13 @@
 <tr><td>2</td><td><code>name</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..64 UTF-8 bytes; pattern ascii_name; refusal <code>bad_value</code></td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-ChatTool"><code>ChatTool</code></h3>
-<p class="meta">unknown fields <code>refuse</code> · compact value span at most 1048576 bytes; raw value span at most 1048576 bytes</p>
+<p class="meta">unknown fields <code>refuse</code> · compact value span at most 67108864 bytes; raw value span at most 67108864 bytes</p>
 <div class="wrap"><table>
 <thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
 <tbody>
 <tr><td>1</td><td><code>name</code></td><td><code>string</code></td><td>required; length 1..64 UTF-8 bytes; pattern ascii_name; refusal <code>bad_value</code></td><td>—</td></tr>
-<tr><td>2</td><td><code>description</code></td><td><code>string</code></td><td>required; length ..1048576 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
-<tr><td>3</td><td><code>parameters</code></td><td><code>string</code></td><td>required; length 1..1048576 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>2</td><td><code>description</code></td><td><code>string</code></td><td>required; length ..67108864 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>3</td><td><code>parameters</code></td><td><code>string</code></td><td>required; length 1..67108864 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>4</td><td><code>strict</code></td><td><code>bool</code></td><td>optional · omitted when absent</td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-ChatReasoning"><code>ChatReasoning</code></h3>
@@ -706,17 +706,17 @@
 <tr><td>6</td><td><code>resources</code></td><td><code>list&lt;string&gt;</code></td><td>optional · omitted when zero; length ..16 entries; element [] length 1..128 UTF-8 bytes; element [] pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-ChatInputPart"><code>ChatInputPart</code></h3>
-<p class="meta">unknown fields <code>refuse</code> · compact value span at most 1048576 bytes; raw value span at most 1048576 bytes</p>
+<p class="meta">unknown fields <code>refuse</code> · compact value span at most 67108864 bytes; raw value span at most 67108864 bytes</p>
 <div class="wrap"><table>
 <thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
 <tbody>
 <tr><td>1</td><td><code>kind</code></td><td><code>PartKind</code></td><td>required</td><td>—</td></tr>
-<tr><td>2</td><td><code>text</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..1048576 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>2</td><td><code>text</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..67108864 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>3</td><td><code>digest</code></td><td><code>string</code></td><td>optional · omitted when zero; length 71..135 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>4</td><td><code>media_type</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..10 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
-<tr><td>5</td><td><code>call_id</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..1048576 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>5</td><td><code>call_id</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..67108864 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>6</td><td><code>name</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..64 UTF-8 bytes; pattern ascii_name; refusal <code>bad_value</code></td><td>—</td></tr>
-<tr><td>7</td><td><code>arguments</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..1048576 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>7</td><td><code>arguments</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..67108864 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-ChatReplay"><code>ChatReplay</code></h3>
 <p class="meta">unknown fields <code>refuse</code> · compact value span at most 1048576 bytes; raw value span at most 1048576 bytes</p>
@@ -727,13 +727,13 @@
 <tr><td>2</td><td><code>seal</code></td><td><code>ReasoningSeal</code></td><td>required</td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-ChatMessage"><code>ChatMessage</code></h3>
-<p class="meta">unknown fields <code>refuse</code> · compact value span at most 1048576 bytes; raw value span at most 1048576 bytes</p>
+<p class="meta">unknown fields <code>refuse</code> · compact value span at most 67108864 bytes; raw value span at most 67108864 bytes</p>
 <div class="wrap"><table>
 <thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
 <tbody>
 <tr><td>1</td><td><code>role</code></td><td><code>Role</code></td><td>required</td><td>—</td></tr>
-<tr><td>2</td><td><code>parts</code></td><td><code>list&lt;ChatInputPart&gt;</code></td><td>required; length 1..64 entries; refusal <code>bad_value</code></td><td>—</td></tr>
-<tr><td>3</td><td><code>reasoning</code></td><td><code>list&lt;ChatReplay&gt;</code></td><td>optional · omitted when zero; length ..64 entries; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>2</td><td><code>parts</code></td><td><code>list&lt;ChatInputPart&gt;</code></td><td>required; length 1..4096 entries; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>3</td><td><code>reasoning</code></td><td><code>list&lt;ChatReplay&gt;</code></td><td>optional · omitted when zero; length ..4096 entries; refusal <code>bad_value</code></td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-ChatTarget"><code>ChatTarget</code></h3>
 <p class="meta">unknown fields <code>refuse</code></p>
@@ -744,20 +744,20 @@
 <tr><td>2</td><td><code>selection_policy</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..64 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-ChatContent"><code>ChatContent</code></h3>
-<p class="meta">unknown fields <code>refuse</code> · compact value span at most 1048576 bytes; raw value span at most 1048576 bytes</p>
+<p class="meta">unknown fields <code>refuse</code> · compact value span at most 67108864 bytes; raw value span at most 67108864 bytes</p>
 <div class="wrap"><table>
 <thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
 <tbody>
-<tr><td>1</td><td><code>messages</code></td><td><code>list&lt;ChatMessage&gt;</code></td><td>required; length 1..512 entries; refusal <code>bad_value</code></td><td>—</td></tr>
-<tr><td>2</td><td><code>tools</code></td><td><code>list&lt;ChatTool&gt;</code></td><td>optional · omitted when zero; length ..128 entries; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>1</td><td><code>messages</code></td><td><code>list&lt;ChatMessage&gt;</code></td><td>required; length 1..65536 entries; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>2</td><td><code>tools</code></td><td><code>list&lt;ChatTool&gt;</code></td><td>optional · omitted when zero; length ..4096 entries; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>3</td><td><code>options</code></td><td><code>ChatOptions</code></td><td>optional · omitted when absent</td><td>—</td></tr>
-<tr><td>4</td><td><code>extensions</code></td><td><code>map&lt;string,string&gt;</code></td><td>optional · omitted when zero; length ..1048576 entries; element [key] length 1..128 UTF-8 bytes; element [value] length ..1048576 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>4</td><td><code>extensions</code></td><td><code>map&lt;string,string&gt;</code></td><td>optional · omitted when zero; length ..1048576 entries; element [key] length 1..128 UTF-8 bytes; element [value] length ..67108864 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>5</td><td><code>required_extensions</code></td><td><code>list&lt;string&gt;</code></td><td>optional · omitted when zero; length ..1048576 entries; element [] length 1..128 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>6</td><td><code>guarantees</code></td><td><code>list&lt;ChatGuarantee&gt;</code></td><td>required; length ..4 entries; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>7</td><td><code>credential</code></td><td><code>string</code></td><td>optional · omitted when zero; length 1..64 UTF-8 bytes; pattern ascii_name; refusal <code>bad_value</code></td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-RequestV3"><code>RequestV3</code></h3>
-<p class="meta">unknown fields <code>refuse</code> · compact value span at most 1048576 bytes; raw value span at most 1048576 bytes</p>
+<p class="meta">unknown fields <code>refuse</code> · compact value span at most 67108864 bytes; raw value span at most 67108864 bytes</p>
 <div class="wrap"><table>
 <thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
 <tbody>

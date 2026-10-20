@@ -84,9 +84,12 @@ func TestChat3ReasoningOnAnUnsupportedHostAnswersAndSaysNotSupported(t *testing.
 func TestChat3ReasoningMapsOntoDeepSeeksReasoningEffort(t *testing.T) {
 	host := router.NewHosted("deepseek", "https://api.deepseek.com/v1", router.WireOpenAICompatible, "deepseek")
 	caps := host.CapabilitiesFor("deepseek-flash")
-	if caps == nil || caps.Reasoning == nil || len(caps.Reasoning.Efforts) != 4 || caps.Reasoning.Budget ||
+	if caps == nil || caps.Reasoning == nil || len(caps.Reasoning.Efforts) != 3 || caps.Reasoning.Budget ||
 		caps.Reasoning.DefaultEffort == nil || *caps.Reasoning.DefaultEffort != "high" || strings.Join(caps.Input, "+") != "text+image" {
 		t.Fatalf("deepseek-flash capabilities %+v", caps)
+	}
+	if got := []string{string(caps.Reasoning.Efforts[0]), string(caps.Reasoning.Efforts[1]), string(caps.Reasoning.Efforts[2])}; strings.Join(got, ",") != "none,low,high" {
+		t.Fatalf("deepseek-flash efforts %v", got)
 	}
 	if pro := host.CapabilitiesFor("deepseek-v4-pro"); pro == nil || strings.Join(pro.Input, "+") != "text" {
 		t.Fatalf("deepseek-v4-pro capabilities %+v", pro)

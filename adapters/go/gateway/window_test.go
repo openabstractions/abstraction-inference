@@ -65,6 +65,11 @@ func newUpstream(t *testing.T) *upstream {
 		flusher := w.(http.Flusher)
 		send := func(data string) { fmt.Fprintf(w, "data: %s\n\n", data); flusher.Flush() }
 		switch {
+		case strings.Contains(body, "answer at length"):
+			for range 64 {
+				send(`{"choices":[{"delta":{"content":"` + strings.Repeat("x", 64<<10) + `"}}]}`)
+			}
+			send(`{"choices":[{"delta":{},"finish_reason":"stop"}]}`)
 		case strings.Contains(body, "think first"):
 			send(`{"choices":[{"delta":{"reasoning_content":"Weighing "}}]}`)
 			send(`{"choices":[{"delta":{"reasoning_content":"it."}}]}`)

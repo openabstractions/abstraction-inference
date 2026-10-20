@@ -2,7 +2,6 @@ package inference
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -11,6 +10,7 @@ import (
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	rights "github.com/openabstractions/abstraction-rights/go/abstraction/rights/api"
 	router "github.com/openabstractions/abstraction-router/go"
 	watch "github.com/openabstractions/abstraction-watch/go"
@@ -23,7 +23,7 @@ type chat3Run struct {
 	accepted           bool             // the Start transferred this reservation to a run
 	events             []wire.ChatEvent // operation.mu owns the retained window
 	result             chat3UpstreamResult
-	body               []byte
+	body               chat3Digest
 	admission          *wire.ChatAdmission
 	relayEnd           *wire.ChatResult
 	operationCaller    chatOperationCaller
@@ -79,7 +79,13 @@ func (p *Provider) StartV3(ctx context.Context, subject Subject, request wire.Re
 	if !p.chat3History.bound() {
 		return refuse(wire.ChatStartOutcomeUnavailable, "history:owner_unbound")
 	}
-	if _, err := wire.ToJSON(request); err != nil {
+	// The digest's encoding also checks the request's bounds, so a large
+	// request is encoded once.
+	if _, err := acceptance.ToJSON(request.Identity); err != nil {
+		return refuse(wire.ChatStartOutcomeInvalid, "request")
+	}
+	body, err := chat3BodyDigest(request)
+	if err != nil {
 		return refuse(wire.ChatStartOutcomeInvalid, "request")
 	}
 	if reason := validateChat3Request(request); reason != "" {
@@ -103,19 +109,6 @@ func (p *Provider) StartV3(ctx context.Context, subject Subject, request wire.Re
 	legacy, reason := chat3Legacy(request)
 	if reason != "" {
 		return refuse(wire.ChatStartOutcomeUnsupported, reason)
-	}
-	encoded, err := wire.ToJSON(request)
-	if err != nil {
-		return refuse(wire.ChatStartOutcomeInvalid, "request")
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(encoded, &fields); err != nil {
-		return refuse(wire.ChatStartOutcomeInvalid, "request")
-	}
-	delete(fields, "identity")
-	body, err := json.Marshal(fields)
-	if err != nil {
-		return refuse(wire.ChatStartOutcomeInvalid, "request")
 	}
 	e, outcome := p.chat3History.lookup(subject, request.Identity, body, p.cfg.Now())
 	if outcome != wire.ChatStartOutcomeAccepted {
@@ -324,7 +317,7 @@ func validateChat3Request(request wire.RequestV3) string {
 		}
 	}
 	for _, message := range request.Content.Messages {
-		if len(message.Parts)+len(message.Reasoning) > 64 {
+		if len(message.Parts)+len(message.Reasoning) > MaxMessageParts {
 			return "messages:parts"
 		}
 		if len(message.Reasoning) != 0 && message.Role != wire.RoleAssistant {
@@ -548,16 +541,17 @@ func (p *Provider) runChat3(ctx context.Context, op *operation, req wire.Request
 	caps := p.modelCapabilities(op.host, op.model)
 	var dropped []string
 	req.Extensions, dropped = chat3SupportedExtensions(op.host, caps, req.Extensions)
-	plan := planChat3Reasoning(op.host, op.model, caps, op.chat3.request.Content.Options, req.Extensions)
+	outputOptions := p.chat3OutputOptions(op.host, op.model, op.chat3.request.Content.Options)
+	plan := planChat3Reasoning(op.host, op.model, caps, outputOptions, req.Extensions)
 	op.mu.Lock()
 	op.chat3.reasoning, op.chat3.dropped = plan.applied, dropped
 	op.mu.Unlock()
 	attempt := withChat3Reasoning(ctx, plan)
 	var result chat3UpstreamResult
 	if op.host.Wire == router.WireAnthropicMessages {
-		result = runChat3Anthropic(attempt, op.http, op.host, op.model, req, op.chat3.request.Content.Options, op.chat3.request.Content.Tools, images, headers, sink)
+		result = runChat3Anthropic(attempt, op.http, op.host, op.model, req, outputOptions, op.chat3.request.Content.Tools, images, headers, sink)
 	} else {
-		result = runChat3OpenAI(attempt, op.http, op.host, op.model, req, op.chat3.request.Content.Options, op.chat3.request.Content.Tools, images, headers, sink)
+		result = runChat3OpenAI(attempt, op.http, op.host, op.model, req, outputOptions, op.chat3.request.Content.Tools, images, headers, sink)
 		if again, ok := withoutReasoning(op.host, req); ok && !chat3NamesReasoning(op.chat3.request) && result.Err == nil && result.Cause == "" && reasoning && !text && !called {
 			result = p.retryChat3WithoutReasoning(ctx, op, again, images, headers, sink, kinds, result)
 		}
@@ -611,7 +605,7 @@ func (p *Provider) retryChat3WithoutReasoning(ctx context.Context, op *operation
 	shifted.Usage = func(usage wire.ChatUsage) error { return sink.Usage(addChatUsage(first.Usage, usage)) }
 	// The second attempt asks for no reasoning through its extension alone;
 	// the first attempt's planned fields stay off it.
-	second := runChat3OpenAI(withChat3Reasoning(ctx, chat3Reasoning{}), op.http, op.host, op.model, req, op.chat3.request.Content.Options, op.chat3.request.Content.Tools, images, headers, shifted)
+	second := runChat3OpenAI(withChat3Reasoning(ctx, chat3Reasoning{}), op.http, op.host, op.model, req, p.chat3OutputOptions(op.host, op.model, op.chat3.request.Content.Options), op.chat3.request.Content.Tools, images, headers, shifted)
 	none := wire.ChatReasoningEffortNone
 	op.mu.Lock()
 	op.chat3.reasoning = &wire.ChatReasoningApplied{Effort: &none, Support: wire.ChatReasoningSupportApplied}

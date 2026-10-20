@@ -270,6 +270,10 @@ type upstream struct {
 	// usage reported at the end of each reply.
 	input, output int64
 	cost          string
+	// cacheUsage is the raw JSON member the last stream part's usage object
+	// carries for cached input tokens, leading comma included; empty leaves
+	// the member out, as a server that reports nothing does.
+	cacheUsage string
 	// hold keeps a stream open, writing a chunk every interval, until the
 	// client goes away; closed receives the time it went.
 	hold     bool
@@ -283,6 +287,10 @@ type upstream struct {
 	// streamDrop ends a chat stream after its text chunks with no terminal
 	// event, as an engine process that exits mid-reply leaves it.
 	streamDrop bool
+	// listing, when set, is the /models body instead of the default two ids.
+	listing string
+	// chatFinish, when set, is the streamed finish or stop reason.
+	chatFinish string
 	// chatStatus, when nonzero, answers chat requests on both wires with this
 	// HTTP status and chatBody instead of a stream.
 	chatStatus int
@@ -377,7 +385,13 @@ func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/models" && r.Header.Get("xi-api-key") == secret:
 		w.Write([]byte(`[{"model_id":"eleven_multilingual_v2"}]`))
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
-		w.Write([]byte(`{"data":[{"id":"anthropic/claude-sonnet-5"},{"id":"claude-sonnet-5"}]}`))
+		u.mu.Lock()
+		listing := u.listing
+		u.mu.Unlock()
+		if listing == "" {
+			listing = `{"data":[{"id":"anthropic/claude-sonnet-5"},{"id":"claude-sonnet-5"}]}`
+		}
+		w.Write([]byte(listing))
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/embeddings":
 		u.embeddings(w, body)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/audio/transcriptions":
@@ -445,12 +459,16 @@ func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 			u.holdOpen(r, func() { send("", `{"choices":[{"delta":{"content":"."}}]}`) })
 			return
 		}
-		send("", `{"choices":[{"delta":{},"finish_reason":"stop"}]}`)
+		finish := u.chatFinish
+		if finish == "" {
+			finish = "stop"
+		}
+		send("", fmt.Sprintf(`{"choices":[{"delta":{},"finish_reason":%q}]}`, finish))
 		cost := ""
 		if u.cost != "" {
 			cost = `,"cost":` + u.cost
 		}
-		send("", fmt.Sprintf(`{"choices":[],"usage":{"prompt_tokens":%d,"completion_tokens":%d%s}}`, u.input, u.output, cost))
+		send("", fmt.Sprintf(`{"choices":[],"usage":{"prompt_tokens":%d,"completion_tokens":%d%s%s}}`, u.input, u.output, cost, u.cacheUsage))
 		send("", "[DONE]")
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/messages":
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -483,7 +501,11 @@ func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		send("content_block_stop", `{"type":"content_block_stop","index":0}`)
-		send("message_delta", fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":%d}}`, u.output))
+		stop := u.chatFinish
+		if stop == "" {
+			stop = "end_turn"
+		}
+		send("message_delta", fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":%q},"usage":{"output_tokens":%d}}`, stop, u.output))
 		send("message_stop", `{"type":"message_stop"}`)
 	default:
 		http.NotFound(w, r)

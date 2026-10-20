@@ -120,8 +120,12 @@ func (b nativeVideoJobBackend) Poll(ctx context.Context, host *router.Host, hand
 		if !generatedJobMedia(request.Profile, media) {
 			return durableJobStatus{State: durableJobFailed, Handle: handle, Reason: "native:delivery"}, nil
 		}
-		data, err := mediationcontent.Download(ctx, transport, delivery.Digest, media, delivery.Size, b.maxOutput)
+		transfer := upstreamTransferContext(ctx)
+		data, err := mediationcontent.Download(transfer, transport, delivery.Digest, media, delivery.Size, b.maxOutput)
 		if err != nil {
+			if transfer.Err() != nil {
+				return durableJobStatus{}, transfer.Err()
+			}
 			if ctx.Err() != nil {
 				return durableJobStatus{}, ctx.Err()
 			}

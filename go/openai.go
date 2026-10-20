@@ -152,14 +152,27 @@ type openAIChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *struct {
-		PromptTokens        int64       `json:"prompt_tokens"`
-		CompletionTokens    int64       `json:"completion_tokens"`
-		Cost                json.Number `json:"cost"`
-		PromptTokensDetails *struct {
-			CachedTokens int64 `json:"cached_tokens"`
-		} `json:"prompt_tokens_details"`
-	} `json:"usage"`
+	Usage *openAIUsage `json:"usage"`
+}
+
+type openAIUsage struct {
+	Input         *int64      `json:"prompt_tokens"`
+	Output        *int64      `json:"completion_tokens"`
+	CacheRead     *int64      `json:"prompt_cache_hit_tokens"`
+	Cost          json.Number `json:"cost"`
+	PromptDetails *struct {
+		Cached *int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	OutputDetails *struct {
+		Reasoning *int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+}
+
+func (u *openAIUsage) cachedInput() *int64 {
+	if u.PromptDetails != nil && u.PromptDetails.Cached != nil {
+		return u.PromptDetails.Cached
+	}
+	return u.CacheRead
 }
 
 func openAIStop(reason string) wire.StopReason {
@@ -178,7 +191,17 @@ func openAIStop(reason string) wire.StopReason {
 
 func (openAI) run(ctx context.Context, client *http.Client, host *router.Host, model string, req wire.Request, images map[string][]byte, headers map[string]string, s *stream) wire.Reply {
 	body := openAIBody(model, req, images)
-	echoReasoning(body, s.caller(), host.Name, model)
+	subject := s.caller()
+	held := echoes.begin(body, subject, host.Name, model)
+	var remembered []string
+	var trace string
+	defer func() {
+		idle := DefaultResumeIdle
+		if s != nil && s.resumeIdle > 0 {
+			idle = s.resumeIdle
+		}
+		echoes.finish(held, subject, host.Name, model, remembered, trace, idle)
+	}()
 	resp, refused := post(ctx, client, host.ChatURL(), body, headers)
 	if refused != nil {
 		return *refused
@@ -238,9 +261,15 @@ func (openAI) run(ctx context.Context, client *http.Client, host *router.Host, m
 			}
 		}
 		if u := chunk.Usage; u != nil {
-			reply.Usage = wire.Usage{Input: u.PromptTokens, Output: u.CompletionTokens}
-			if u.PromptTokensDetails != nil {
-				reply.Usage.Cached = u.PromptTokensDetails.CachedTokens
+			if u.Input != nil {
+				reply.Usage.Input = *u.Input
+			}
+			if u.Output != nil {
+				reply.Usage.Output = *u.Output
+			}
+			if cached := u.cachedInput(); cached != nil {
+				reply.Usage.Cached = *cached
+				s.op.openAICacheRead = cached
 			}
 			if m, ok := micros(u.Cost); ok {
 				reply.Cost = &wire.Cost{Micros: m, Currency: "USD"}
@@ -268,7 +297,7 @@ func (openAI) run(ctx context.Context, client *http.Client, host *router.Host, m
 		reply.StopReason = wire.StopReasonEnd
 	}
 	if len(calls) > 0 {
-		echoes.remember(s.caller(), host.Name, model, callIDs, reasoning.whole())
+		remembered, trace = callIDs, reasoning.whole()
 	}
 	if reasoning.seen && textIndex < 0 && len(calls) == 0 {
 		only := failed(wire.ReplyOutcomeRefused, ReasonReasoningOnly)

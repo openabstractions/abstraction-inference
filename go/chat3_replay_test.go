@@ -8,10 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
@@ -213,5 +215,23 @@ func TestChat3ReplayRedactedBytesAndNoVisibleHistory(t *testing.T) {
 	raw, opaque, err := chat3ReplayEncoding(body)
 	if err != nil || !opaque || !bytes.Contains(raw, seal) || !json.Valid(raw) {
 		t.Fatalf("encoding %s opaque %v err %v", raw, opaque, err)
+	}
+}
+
+// TestChat3EncodingIsTheOrdinaryJSON encodes a body in steps and compares it
+// with encoding/json's, with characters on both sides of each step's end.
+func TestChat3EncodingIsTheOrdinaryJSON(t *testing.T) {
+	for lead := range utf8.UTFMax {
+		body := map[string]any{"model": "m", "stream": true, "max_tokens": 5, "b": nil, "a": []string{"<", "x"}, "none": []any(nil),
+			"messages": []map[string]any{{"role": "user", "content": strings.Repeat("a", lead) + strings.Repeat("\U0001F600é\"\\<\u2028\n", encodeStep/8)},
+				{"content": []any{map[string]any{"type": "text", "text": ""}, 1.5}}}}
+		want, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, opaque, err := chat3ReplayEncoding(body)
+		if err != nil || opaque || !bytes.Equal(got, want) {
+			t.Fatalf("lead %d: %d bytes, want %d, opaque %v, %v", lead, len(got), len(want), opaque, err)
+		}
 	}
 }

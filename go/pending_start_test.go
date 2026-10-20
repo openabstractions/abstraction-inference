@@ -149,11 +149,11 @@ func assertChat3StartCanRetry(t *testing.T, ctx context.Context, f *fixture, req
 	p.mu.Unlock()
 	h := p.chat3History
 	h.mu.Lock()
-	entries, bodyBytes := len(h.open.entries), h.open.bytes
+	entries := len(h.open.entries)
 	h.mu.Unlock()
-	if pending != 0 || reserved != 0 || visible != 0 || entries != 0 || bodyBytes != 0 || len(f.up.posts()) != 0 {
-		t.Fatalf("refused Start left %d pending, %d reserved, %d visible, %d history entries, %d history bytes or %d requests",
-			pending, reserved, visible, entries, bodyBytes, len(f.up.posts()))
+	if pending != 0 || reserved != 0 || visible != 0 || entries != 0 || len(f.up.posts()) != 0 {
+		t.Fatalf("refused Start left %d pending, %d reserved, %d visible, %d history entries or %d requests",
+			pending, reserved, visible, entries, len(f.up.posts()))
 	}
 	a := p.StartV3(ctx, caller, req)
 	if a.Outcome != wire.ChatStartOutcomeAccepted || a.Request == "" {

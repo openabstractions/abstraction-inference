@@ -2306,7 +2306,7 @@ pub struct Part {
     pub arguments: ::std::string::String,
 }
 
-/// parts is 1..64 parts in a request. A reply message has role assistant.
+/// parts is 1..4096 parts in a request. A reply message has role assistant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     pub role: Role,
@@ -2341,8 +2341,8 @@ pub struct Options {
 }
 
 /// model is a model family or any alias a host lists it under, as
-/// abstraction.router/router@1 folds names. messages is 1..512. tools is
-/// 0..128. extensions holds vendor-prefixed keys <owner>/<name> with string
+/// abstraction.router/router@1 folds names. messages is 1..65536. tools is
+/// 0..4096. extensions holds vendor-prefixed keys <owner>/<name> with string
 /// values; a host ignores a key it does not know unless required_extensions
 /// names it, and then refuses unsupported_feature with reason extension:<key>.
 /// guarantees holds RequestGuarantee members. credential names an
@@ -2582,8 +2582,8 @@ pub struct ChatToolChoice {
 
 /// A function the model may request. name uses A-Z a-z 0-9 _ - under the
 /// existing tool grammar. parameters is a JSON Schema object as JSON text.
-/// Description/schema byte ceilings derive from the one-frame request limit;
-/// the encoded record also fits IPC-F1. A true strict requirement is admitted
+/// Description/schema byte ceilings are the largest request an endpoint may
+/// state; the encoded record fits it too. A true strict requirement is admitted
 /// only when the chosen server declares the supported schema subset. OA
 /// executes no tool.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2687,9 +2687,9 @@ pub struct ServedBy {
 /// distinct from output reasoning blocks. Images carry a CONV-T3
 /// sha256:lowercase-hex or sha512:lowercase-hex reference, never image bytes,
 /// and one of image/png, image/jpeg, image/gif or image/webp. Tool name retains
-/// its 64-byte grammar; text, call id and argument ceilings derive from IPC-F1.
-/// The service checks kind-specific fields before any lookup or spend. Old Part
-/// is unchanged.
+/// its 64-byte grammar; text, call id and argument ceilings are the largest
+/// request an endpoint may state. The service checks kind-specific fields
+/// before any lookup or spend. Old Part is unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatInputPart {
     pub kind: PartKind,
@@ -2711,10 +2711,10 @@ pub struct ChatReplay {
     pub seal: ReasoningSeal,
 }
 
-/// One conversation message. The existing 64-part limit includes any replay
-/// blocks; reasoning replay is allowed only on an assistant turn and is
-/// separate from visible content. Provider-public display reasoning never
-/// becomes answer or ordinary request history.
+/// One conversation message. The 4096-part limit includes any replay blocks;
+/// reasoning replay is allowed only on an assistant turn and is separate from
+/// visible content. Provider-public display reasoning never becomes answer or
+/// ordinary request history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: Role,
@@ -2767,7 +2767,8 @@ pub struct ChatContent {
 /// service derives cache scope as a CONV-T3 digest of the attested account,
 /// attested program and label; an absent label retains the account/program
 /// partition without chat affinity. Selection is service-owned and never
-/// retried after acceptance or a possible send. Every request fits IPC-F1.
+/// retried after acceptance or a possible send. Every request fits the size its
+/// endpoint states (IPC-S6).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestV3 {
     pub identity: OAImported0,
@@ -5241,30 +5242,30 @@ fn enc_chat_tool(out: &mut ::std::vec::Vec<u8>, v: &ChatTool, depth: i32) {
     if !(1..=64).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     if !v.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.description.len();
-    if n > 1048576 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if n > 67108864 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.parameters.len();
-    if !(1..=1048576).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !(1..=67108864).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     out.push(b'{');
     out.push(b'\n');
     pad(out, depth + 1);
     esc(out, "name");
     out.extend_from_slice(b": ");
     esc(out, &v.name);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b',');
     out.push(b'\n');
     pad(out, depth + 1);
     esc(out, "description");
     out.extend_from_slice(b": ");
     esc(out, &v.description);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b',');
     out.push(b'\n');
     pad(out, depth + 1);
     esc(out, "parameters");
     out.extend_from_slice(b": ");
     esc(out, &v.parameters);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if let Some(value) = &v.strict {
         out.push(b',');
         out.push(b'\n');
@@ -5273,11 +5274,11 @@ fn enc_chat_tool(out: &mut ::std::vec::Vec<u8>, v: &ChatTool, depth: i32) {
         out.extend_from_slice(b": ");
         out.extend_from_slice(if *value { b"true" } else { b"false" });
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b'\n');
     pad(out, depth);
     out.push(b'}');
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
 }
 
 fn enc_chat_reasoning(out: &mut ::std::vec::Vec<u8>, v: &ChatReasoning, depth: i32) {
@@ -5612,25 +5613,25 @@ fn enc_served_by(out: &mut ::std::vec::Vec<u8>, v: &ServedBy, depth: i32) {
 fn enc_chat_input_part(out: &mut ::std::vec::Vec<u8>, v: &ChatInputPart, depth: i32) {
     let mut encoded_counter = CompactEncodedCounter::new(out.len());
     let n = v.text.len();
-    if n > 1048576 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if n > 67108864 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.digest.len();
     if n != 0 && !(71..=135).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.media_type.len();
     if n != 0 && !(1..=10).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.call_id.len();
-    if n != 0 && !(1..=1048576).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if n != 0 && !(1..=67108864).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.name.len();
     if n != 0 && !(1..=64).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     if !v.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.arguments.len();
-    if n > 1048576 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if n > 67108864 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     out.push(b'{');
     out.push(b'\n');
     pad(out, depth + 1);
     esc(out, "kind");
     out.extend_from_slice(b": ");
     esc(out, v.kind.as_str());
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.text.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5639,7 +5640,7 @@ fn enc_chat_input_part(out: &mut ::std::vec::Vec<u8>, v: &ChatInputPart, depth: 
         out.extend_from_slice(b": ");
         esc(out, &v.text);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.digest.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5648,7 +5649,7 @@ fn enc_chat_input_part(out: &mut ::std::vec::Vec<u8>, v: &ChatInputPart, depth: 
         out.extend_from_slice(b": ");
         esc(out, &v.digest);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.media_type.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5657,7 +5658,7 @@ fn enc_chat_input_part(out: &mut ::std::vec::Vec<u8>, v: &ChatInputPart, depth: 
         out.extend_from_slice(b": ");
         esc(out, &v.media_type);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.call_id.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5666,7 +5667,7 @@ fn enc_chat_input_part(out: &mut ::std::vec::Vec<u8>, v: &ChatInputPart, depth: 
         out.extend_from_slice(b": ");
         esc(out, &v.call_id);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.name.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5675,7 +5676,7 @@ fn enc_chat_input_part(out: &mut ::std::vec::Vec<u8>, v: &ChatInputPart, depth: 
         out.extend_from_slice(b": ");
         esc(out, &v.name);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.arguments.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5684,11 +5685,11 @@ fn enc_chat_input_part(out: &mut ::std::vec::Vec<u8>, v: &ChatInputPart, depth: 
         out.extend_from_slice(b": ");
         esc(out, &v.arguments);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b'\n');
     pad(out, depth);
     out.push(b'}');
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
 }
 
 fn enc_chat_replay(out: &mut ::std::vec::Vec<u8>, v: &ChatReplay, depth: i32) {
@@ -5717,23 +5718,23 @@ fn enc_chat_replay(out: &mut ::std::vec::Vec<u8>, v: &ChatReplay, depth: i32) {
 fn enc_chat_message(out: &mut ::std::vec::Vec<u8>, v: &ChatMessage, depth: i32) {
     let mut encoded_counter = CompactEncodedCounter::new(out.len());
     let n = v.parts.len();
-    if !(1..=64).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !(1..=4096).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.reasoning.len();
-    if n > 64 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if n > 4096 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     out.push(b'{');
     out.push(b'\n');
     pad(out, depth + 1);
     esc(out, "role");
     out.extend_from_slice(b": ");
     esc(out, v.role.as_str());
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b',');
     out.push(b'\n');
     pad(out, depth + 1);
     esc(out, "parts");
     out.extend_from_slice(b": ");
     enc_list(out, &v.parts, depth + 1, enc_chat_input_part);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.reasoning.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5742,11 +5743,11 @@ fn enc_chat_message(out: &mut ::std::vec::Vec<u8>, v: &ChatMessage, depth: i32) 
         out.extend_from_slice(b": ");
         enc_list(out, &v.reasoning, depth + 1, enc_chat_replay);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b'\n');
     pad(out, depth);
     out.push(b'}');
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
 }
 
 fn enc_chat_target(out: &mut ::std::vec::Vec<u8>, v: &ChatTarget, depth: i32) {
@@ -5786,9 +5787,9 @@ fn enc_chat_target(out: &mut ::std::vec::Vec<u8>, v: &ChatTarget, depth: i32) {
 fn enc_chat_content(out: &mut ::std::vec::Vec<u8>, v: &ChatContent, depth: i32) {
     let mut encoded_counter = CompactEncodedCounter::new(out.len());
     let n = v.messages.len();
-    if !(1..=512).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !(1..=65536).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.tools.len();
-    if n > 128 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if n > 4096 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.extensions.len();
     if n > 1048576 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     for oa_element in v.extensions.keys() {
@@ -5797,7 +5798,7 @@ fn enc_chat_content(out: &mut ::std::vec::Vec<u8>, v: &ChatContent, depth: i32) 
     }
     for oa_element in v.extensions.values() {
     let n = oa_element.len();
-    if n > 1048576 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if n > 67108864 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     }
     let n = v.required_extensions.len();
     if n > 1048576 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
@@ -5816,7 +5817,7 @@ fn enc_chat_content(out: &mut ::std::vec::Vec<u8>, v: &ChatContent, depth: i32) 
     esc(out, "messages");
     out.extend_from_slice(b": ");
     enc_list(out, &v.messages, depth + 1, enc_chat_message);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.tools.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5825,7 +5826,7 @@ fn enc_chat_content(out: &mut ::std::vec::Vec<u8>, v: &ChatContent, depth: i32) 
         out.extend_from_slice(b": ");
         enc_list(out, &v.tools, depth + 1, enc_chat_tool);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if let Some(value) = &v.options {
         out.push(b',');
         out.push(b'\n');
@@ -5834,7 +5835,7 @@ fn enc_chat_content(out: &mut ::std::vec::Vec<u8>, v: &ChatContent, depth: i32) 
         out.extend_from_slice(b": ");
         enc_chat_options(out, value, depth + 1);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.extensions.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5843,7 +5844,7 @@ fn enc_chat_content(out: &mut ::std::vec::Vec<u8>, v: &ChatContent, depth: i32) 
         out.extend_from_slice(b": ");
         strmap(out, &v.extensions, depth + 1);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.required_extensions.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5852,14 +5853,14 @@ fn enc_chat_content(out: &mut ::std::vec::Vec<u8>, v: &ChatContent, depth: i32) 
         out.extend_from_slice(b": ");
         strs(out, &v.required_extensions, depth + 1);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b',');
     out.push(b'\n');
     pad(out, depth + 1);
     esc(out, "guarantees");
     out.extend_from_slice(b": ");
     strs(out, &v.guarantees, depth + 1);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.credential.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5868,11 +5869,11 @@ fn enc_chat_content(out: &mut ::std::vec::Vec<u8>, v: &ChatContent, depth: i32) 
         out.extend_from_slice(b": ");
         esc(out, &v.credential);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b'\n');
     pad(out, depth);
     out.push(b'}');
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
 }
 
 fn enc_request_v3(out: &mut ::std::vec::Vec<u8>, v: &RequestV3, depth: i32) {
@@ -5888,21 +5889,21 @@ fn enc_request_v3(out: &mut ::std::vec::Vec<u8>, v: &RequestV3, depth: i32) {
     esc(out, "identity");
     out.extend_from_slice(b": ");
     enc_oa_imported0(out, &v.identity, depth + 1);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b',');
     out.push(b'\n');
     pad(out, depth + 1);
     esc(out, "target");
     out.extend_from_slice(b": ");
     enc_chat_target(out, &v.target, depth + 1);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b',');
     out.push(b'\n');
     pad(out, depth + 1);
     esc(out, "content");
     out.extend_from_slice(b": ");
     enc_chat_content(out, &v.content, depth + 1);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.model_ref.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5911,7 +5912,7 @@ fn enc_request_v3(out: &mut ::std::vec::Vec<u8>, v: &RequestV3, depth: i32) {
         out.extend_from_slice(b": ");
         esc(out, &v.model_ref);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if !v.conversation.is_empty() {
         out.push(b',');
         out.push(b'\n');
@@ -5920,7 +5921,7 @@ fn enc_request_v3(out: &mut ::std::vec::Vec<u8>, v: &RequestV3, depth: i32) {
         out.extend_from_slice(b": ");
         esc(out, &v.conversation);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if let Some(value) = &v.chat_use {
         out.push(b',');
         out.push(b'\n');
@@ -5929,11 +5930,11 @@ fn enc_request_v3(out: &mut ::std::vec::Vec<u8>, v: &RequestV3, depth: i32) {
         out.extend_from_slice(b": ");
         esc(out, value.as_str());
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out.push(b'\n');
     pad(out, depth);
     out.push(b'}');
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
 }
 
 fn enc_chat_timing(out: &mut ::std::vec::Vec<u8>, v: &ChatTiming, depth: i32) {
@@ -10305,7 +10306,7 @@ struct CompactEncodedCounter { start: usize, pos: usize, count: usize, quoted: b
 impl CompactEncodedCounter {
     fn new(start: usize) -> Self { Self { start, pos: start, count: 0, quoted: false, escaped: false } }
     fn check(&mut self, out: &[u8], limit: usize) {
-        if out.len()-self.start > 1048576 { std::panic::panic_any(Refusal { word: "encoded_size", offset: 0 }); }
+        if out.len()-self.start > limit.max(1048576) { std::panic::panic_any(Refusal { word: "encoded_size", offset: 0 }); }
         while self.pos < out.len() {
             let b = out[self.pos]; self.pos += 1;
             if !self.quoted && matches!(b, b' ' | b'\t' | b'\r' | b'\n') { continue; }
@@ -10321,7 +10322,7 @@ impl CompactEncodedCounter {
 fn check_encoded_size(r: &Reader<'_>, limit: usize) -> ::std::result::Result<(), Refusal> {
     let mut depth = r.depth; let mut quoted = false; let mut escaped = false; let mut count: usize = 0;
     for i in r.pos..r.buf.len() {
-        if i-r.pos >= 1048576 { return r.refuse("encoded_size"); }
+        if i-r.pos >= limit.max(1048576) { return r.refuse("encoded_size"); }
         let c = r.buf[i];
         if !quoted && matches!(c, b' ' | b'\t' | b'\r' | b'\n') { continue; }
         count += 1;
@@ -12212,7 +12213,7 @@ fn decode_chat_tool(r: &mut Reader) -> ::std::result::Result<ChatTool, Refusal> 
     if r.at() != b'{' {
         return r.refuse("wrong_type");
     }
-    check_encoded_size(r, 1048576)?;
+    check_encoded_size(r, 67108864)?;
     r.enter()?;
     r.pos += 1;
     let mut field_name: ::std::string::String = ::std::default::Default::default();
@@ -12286,9 +12287,9 @@ fn decode_chat_tool(r: &mut Reader) -> ::std::result::Result<ChatTool, Refusal> 
     if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
     if !field_name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
     let n = field_description.len();
-    if n > 1048576 { return r.refuse("bad_value"); }
+    if n > 67108864 { return r.refuse("bad_value"); }
     let n = field_parameters.len();
-    if !(1..=1048576).contains(&n) { return r.refuse("bad_value"); }
+    if !(1..=67108864).contains(&n) { return r.refuse("bad_value"); }
     Ok(ChatTool {
         name: field_name,
         description: field_description,
@@ -12867,7 +12868,7 @@ fn decode_chat_input_part(r: &mut Reader) -> ::std::result::Result<ChatInputPart
     if r.at() != b'{' {
         return r.refuse("wrong_type");
     }
-    check_encoded_size(r, 1048576)?;
+    check_encoded_size(r, 67108864)?;
     r.enter()?;
     r.pos += 1;
     let mut field_kind: ::std::option::Option<::std::string::String> = None;
@@ -12962,18 +12963,18 @@ fn decode_chat_input_part(r: &mut Reader) -> ::std::result::Result<ChatInputPart
         return r.refuse("missing_field");
     }
     let n = field_text.len();
-    if n > 1048576 { return r.refuse("bad_value"); }
+    if n > 67108864 { return r.refuse("bad_value"); }
     let n = field_digest.len();
     if n != 0 && !(71..=135).contains(&n) { return r.refuse("bad_value"); }
     let n = field_media_type.len();
     if n != 0 && !(1..=10).contains(&n) { return r.refuse("bad_value"); }
     let n = field_call_id.len();
-    if n != 0 && !(1..=1048576).contains(&n) { return r.refuse("bad_value"); }
+    if n != 0 && !(1..=67108864).contains(&n) { return r.refuse("bad_value"); }
     let n = field_name.len();
     if n != 0 && !(1..=64).contains(&n) { return r.refuse("bad_value"); }
     if !field_name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
     let n = field_arguments.len();
-    if n > 1048576 { return r.refuse("bad_value"); }
+    if n > 67108864 { return r.refuse("bad_value"); }
     let Some(field_kind) = field_kind.as_deref().and_then(PartKind::from_wire) else {
         return r.refuse("bad_enum");
     };
@@ -13057,7 +13058,7 @@ fn decode_chat_message(r: &mut Reader) -> ::std::result::Result<ChatMessage, Ref
     if r.at() != b'{' {
         return r.refuse("wrong_type");
     }
-    check_encoded_size(r, 1048576)?;
+    check_encoded_size(r, 67108864)?;
     r.enter()?;
     r.pos += 1;
     let mut field_role: ::std::option::Option<::std::string::String> = None;
@@ -13120,9 +13121,9 @@ fn decode_chat_message(r: &mut Reader) -> ::std::result::Result<ChatMessage, Ref
         return r.refuse("missing_field");
     }
     let n = field_parts.len();
-    if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
+    if !(1..=4096).contains(&n) { return r.refuse("bad_value"); }
     let n = field_reasoning.len();
-    if n > 64 { return r.refuse("bad_value"); }
+    if n > 4096 { return r.refuse("bad_value"); }
     let Some(field_role) = field_role.as_deref().and_then(Role::from_wire) else {
         return r.refuse("bad_enum");
     };
@@ -13202,7 +13203,7 @@ fn decode_chat_content(r: &mut Reader) -> ::std::result::Result<ChatContent, Ref
     if r.at() != b'{' {
         return r.refuse("wrong_type");
     }
-    check_encoded_size(r, 1048576)?;
+    check_encoded_size(r, 67108864)?;
     r.enter()?;
     r.pos += 1;
     let mut field_messages: ::std::vec::Vec<ChatMessage> = ::std::default::Default::default();
@@ -13297,9 +13298,9 @@ fn decode_chat_content(r: &mut Reader) -> ::std::result::Result<ChatContent, Ref
         return r.refuse("missing_field");
     }
     let n = field_messages.len();
-    if !(1..=512).contains(&n) { return r.refuse("bad_value"); }
+    if !(1..=65536).contains(&n) { return r.refuse("bad_value"); }
     let n = field_tools.len();
-    if n > 128 { return r.refuse("bad_value"); }
+    if n > 4096 { return r.refuse("bad_value"); }
     let n = field_extensions.len();
     if n > 1048576 { return r.refuse("bad_value"); }
     for oa_element in field_extensions.keys() {
@@ -13308,7 +13309,7 @@ fn decode_chat_content(r: &mut Reader) -> ::std::result::Result<ChatContent, Ref
     }
     for oa_element in field_extensions.values() {
     let n = oa_element.len();
-    if n > 1048576 { return r.refuse("bad_value"); }
+    if n > 67108864 { return r.refuse("bad_value"); }
     }
     let n = field_required_extensions.len();
     if n > 1048576 { return r.refuse("bad_value"); }
@@ -13336,7 +13337,7 @@ fn decode_request_v3(r: &mut Reader) -> ::std::result::Result<RequestV3, Refusal
     if r.at() != b'{' {
         return r.refuse("wrong_type");
     }
-    check_encoded_size(r, 1048576)?;
+    check_encoded_size(r, 67108864)?;
     r.enter()?;
     r.pos += 1;
     let mut field_identity: OAImported0 = ::std::default::Default::default();
@@ -28181,9 +28182,9 @@ fn service_check_chat_tool(v: &ChatTool) -> ::std::result::Result<(), Refusal> {
     if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
     if !v.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
     let n = v.description.len();
-    if n > 1048576 { return r.refuse("bad_value"); }
+    if n > 67108864 { return r.refuse("bad_value"); }
     let n = v.parameters.len();
-    if !(1..=1048576).contains(&n) { return r.refuse("bad_value"); }
+    if !(1..=67108864).contains(&n) { return r.refuse("bad_value"); }
     Ok(())
 }
 
@@ -28231,18 +28232,18 @@ fn service_check_reasoning_seal(v: &ReasoningSeal) -> ::std::result::Result<(), 
 fn service_check_chat_input_part(v: &ChatInputPart) -> ::std::result::Result<(), Refusal> {
     let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
     let n = v.text.len();
-    if n > 1048576 { return r.refuse("bad_value"); }
+    if n > 67108864 { return r.refuse("bad_value"); }
     let n = v.digest.len();
     if n != 0 && !(71..=135).contains(&n) { return r.refuse("bad_value"); }
     let n = v.media_type.len();
     if n != 0 && !(1..=10).contains(&n) { return r.refuse("bad_value"); }
     let n = v.call_id.len();
-    if n != 0 && !(1..=1048576).contains(&n) { return r.refuse("bad_value"); }
+    if n != 0 && !(1..=67108864).contains(&n) { return r.refuse("bad_value"); }
     let n = v.name.len();
     if n != 0 && !(1..=64).contains(&n) { return r.refuse("bad_value"); }
     if !v.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
     let n = v.arguments.len();
-    if n > 1048576 { return r.refuse("bad_value"); }
+    if n > 67108864 { return r.refuse("bad_value"); }
     Ok(())
 }
 
@@ -28256,9 +28257,9 @@ fn service_check_chat_replay(v: &ChatReplay) -> ::std::result::Result<(), Refusa
 fn service_check_chat_message(v: &ChatMessage) -> ::std::result::Result<(), Refusal> {
     let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
     let n = v.parts.len();
-    if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
+    if !(1..=4096).contains(&n) { return r.refuse("bad_value"); }
     let n = v.reasoning.len();
-    if n > 64 { return r.refuse("bad_value"); }
+    if n > 4096 { return r.refuse("bad_value"); }
     for value in &v.parts {
         service_check_chat_input_part(value)?;
     }
@@ -28281,9 +28282,9 @@ fn service_check_chat_target(v: &ChatTarget) -> ::std::result::Result<(), Refusa
 fn service_check_chat_content(v: &ChatContent) -> ::std::result::Result<(), Refusal> {
     let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
     let n = v.messages.len();
-    if !(1..=512).contains(&n) { return r.refuse("bad_value"); }
+    if !(1..=65536).contains(&n) { return r.refuse("bad_value"); }
     let n = v.tools.len();
-    if n > 128 { return r.refuse("bad_value"); }
+    if n > 4096 { return r.refuse("bad_value"); }
     let n = v.extensions.len();
     if n > 1048576 { return r.refuse("bad_value"); }
     for oa_element in v.extensions.keys() {
@@ -28292,7 +28293,7 @@ fn service_check_chat_content(v: &ChatContent) -> ::std::result::Result<(), Refu
     }
     for oa_element in v.extensions.values() {
     let n = oa_element.len();
-    if n > 1048576 { return r.refuse("bad_value"); }
+    if n > 67108864 { return r.refuse("bad_value"); }
     }
     let n = v.required_extensions.len();
     if n > 1048576 { return r.refuse("bad_value"); }

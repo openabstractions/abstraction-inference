@@ -248,7 +248,7 @@ type Record struct {
 	Operation string
 	// ChatVersion identifies the receiving chat contract; zero preserves legacy logs.
 	ChatVersion int
-	// ChatUsage keeps chat@3 observation presence, including reported zero.
+	// ChatUsage keeps chat observation presence, including reported zero.
 	ChatUsage    *wire.ChatUsage
 	FinishReason string
 	Timing       *RequestTiming
@@ -335,8 +335,8 @@ type Config struct {
 	// with ask true it asks the person once for such a pairing and records
 	// the answer. Nil admits no paired runtime without hosted-allowed@1.
 	PairedReach func(ctx context.Context, host *router.Host, ask bool) PairedConsent
-	Decide           Decider
-	Apply            Applier
+	Decide      Decider
+	Apply       Applier
 	// Standing decides again, asking nobody, whether the subject of a
 	// running operation or durable job may still complete on its server and
 	// use its credential (INF-A6). Nil decides complete through Decide and no
@@ -360,6 +360,9 @@ type Config struct {
 	// person's Keep; "" when nothing names it. A refusal then carries this
 	// word in place of the router's not-here or no-host verdict.
 	Waiting func(ctx context.Context, model, profile string) string
+	// AwaitHostPublication checks a negative route against the registry.
+	// True means a new publication requires a new host selection.
+	AwaitHostPublication func(context.Context) (bool, error)
 	// ImageFields maps the vendor extensions ImageFieldsHost declares for
 	// the image profile (router.Host.SupportedExtensions) to fields of the
 	// OpenAI-compatible image request sent to that host: a string or int64
@@ -495,6 +498,7 @@ type Config struct {
 
 // Provider serves chat@1 for bound subjects.
 type Provider struct {
+	requests         *listen.RequestTable
 	chat3History     *chat3History
 	cfg              Config
 	hostedHTTP       *http.Client
@@ -611,7 +615,7 @@ func New(cfg Config) (*Provider, error) {
 		cfg.Now = time.Now
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	p := &Provider{speeds: OpenSpeedBook(cfg.SpeedsPath), cfg: cfg, hostedHTTP: hostedHTTP, hostedSingleSend: cfg.SingleSend, ops: map[string]*operation{},
+	p := &Provider{requests: listen.NewRequestTable(), speeds: OpenSpeedBook(cfg.SpeedsPath), cfg: cfg, hostedHTTP: hostedHTTP, hostedSingleSend: cfg.SingleSend, ops: map[string]*operation{},
 		pendingStarts: map[*operation]struct{}{},
 		pendingModels: map[string]int{}, pendingSubjects: map[Subject]int{}, ctx: ctx, stop: stop, done: make(chan struct{}), watchKick: make(chan struct{}, 1),
 		forgotten: watch.NewGate(forgottenWaiters)}
@@ -838,6 +842,9 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 		host, model, reason = p.pick(ctx, req.Model, requestGuaranteeWords(req.Guarantees), req.Credential, router.ProfileChat)
 	}
 	if host == nil {
+		if reason == "router:unavailable" {
+			return refuse(wire.StartOutcomeUnavailable, reason, nil, "")
+		}
 		return refuse(wire.StartOutcomeNoHost, reason, nil, "")
 	}
 	upstream, reason := p.admittedHTTP(ctx, host, false)
@@ -892,49 +899,76 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 	if canWait && host.Wire == router.WireNative {
 		activation = &chatActivation{}
 	}
-	word, err := p.decideSelectedHostForStart(ctx, subject, host, canAwaitRights, activation, nil)
-	wait, waitingRights := err.(chatRightsUnavailable)
-	activate := activation.available()
-	if activation != nil && (activation.wait != nil || activation.recheck != nil) && !activate {
-		return refuse(wire.StartOutcomeUnavailable, "activation:unavailable", host, model)
+	awaitDecision := canAwaitRights || activation == nil
+	firstWait := true
+decide:
+	for {
+		word, err := p.decideSelectedHostForStart(ctx, subject, host, awaitDecision, activation, nil)
+		wait, waitingRights := err.(chatRightsUnavailable)
+		activate := activation.available()
+		if activation != nil && (activation.wait != nil || activation.recheck != nil) && !activate {
+			return refuse(wire.StartOutcomeUnavailable, "activation:unavailable", host, model)
+		}
+		canStartActivation := activate && err == nil && word == rightsclient.DecisionOutcomePermitted.String()
+		canWaitForRights := waitingRights && (canAwaitRights || activate)
+		if ctx.Err() == nil && (canWaitForRights || canStartActivation) {
+			id, err := operationID()
+			if err != nil {
+				p.report(err)
+				return refuse(wire.StartOutcomeUnavailable, "capacity", host, model)
+			}
+			op := newOperation(id, subject, host, model, "", p.cfg.RetainedDeltas, started)
+			op.chat3, op.cache, op.route, op.selection = chat3, cacheBinding, via, noteOf(selected, req.Model)
+			if activate {
+				chat3.activation = activation
+			}
+			op.inputs = imagePartDigests(req)
+			var start startAdmission
+			defer p.releaseStart(&start)
+			runCtx := p.prepareStart(ctx, &start, op)
+			a := p.acceptAuthorizingChat(ctx, runCtx, &start, req, wait, adapter, frame)
+			if a.Outcome == wire.StartOutcomeAccepted || chat3.admission != nil {
+				return a
+			}
+			return refuse(a.Outcome, a.Reason, host, model)
+		}
+		if waitingRights && ctx.Err() == nil && !canWaitForRights {
+			if !wait.AwaitRightsChange(ctx, firstWait, nil) {
+				reason := "rights recovery ended"
+				if cause := ctx.Err(); cause != nil {
+					reason = cause.Error()
+				}
+				p.report(fmt.Errorf("inference: chat start on host %s ended rights:unavailable while waiting for the host binding: %s", host.Name, reason))
+				return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
+			}
+			firstWait = false
+			continue
+		}
+		if err != nil || ctx.Err() != nil {
+			if err != nil {
+				p.report(err)
+			}
+			if cause := ctx.Err(); cause != nil {
+				p.report(fmt.Errorf("inference: chat start on host %s ended rights:unavailable: %s", host.Name, cause))
+			}
+			return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
+		}
+		outcome, _ := rightsclient.ParseDecisionOutcome(word)
+		switch {
+		case outcome == rightsclient.DecisionOutcomePermitted:
+			break decide
+		case enforce.Evaluated(outcome):
+			if outcome == rightsclient.DecisionOutcomeNotGranted && len(imagePartDigests(req)) > 0 {
+				p.askInput(ctx, subject, InputImage)
+			}
+			return refuse(wire.StartOutcomeNotPermitted, "rights:"+word, host, model)
+		default:
+			p.report(fmt.Errorf("inference: chat start on host %s ended rights:unavailable: decision %q", host.Name, word))
+			return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
+		}
 	}
-	canStartActivation := activate && err == nil && word == rightsclient.DecisionOutcomePermitted.String()
-	canWaitForRights := waitingRights && (canAwaitRights || activate)
-	if ctx.Err() == nil && (canWaitForRights || canStartActivation) {
-		id, err := operationID()
-		if err != nil {
-			p.report(err)
-			return refuse(wire.StartOutcomeUnavailable, "capacity", host, model)
-		}
-		op := newOperation(id, subject, host, model, "", p.cfg.RetainedDeltas, started)
-		op.chat3, op.cache, op.route, op.selection = chat3, cacheBinding, via, noteOf(selected, req.Model)
-		if activate {
-			chat3.activation = activation
-		}
-		op.inputs = imagePartDigests(req)
-		var start startAdmission
-		defer p.releaseStart(&start)
-		runCtx := p.prepareStart(ctx, &start, op)
-		a := p.acceptAuthorizingChat(ctx, runCtx, &start, req, wait, adapter, frame)
-		if a.Outcome == wire.StartOutcomeAccepted || chat3.admission != nil {
-			return a
-		}
-		return refuse(a.Outcome, a.Reason, host, model)
-	}
-	if err != nil || ctx.Err() != nil {
-		p.report(err)
-		return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
-	}
-	outcome, _ := rightsclient.ParseDecisionOutcome(word)
-	switch {
-	case outcome == rightsclient.DecisionOutcomePermitted:
-	case enforce.Evaluated(outcome):
-		if outcome == rightsclient.DecisionOutcomeNotGranted && len(imagePartDigests(req)) > 0 {
-			p.askInput(ctx, subject, InputImage)
-		}
-		return refuse(wire.StartOutcomeNotPermitted, "rights:"+word, host, model)
-	default:
-		return refuse(wire.StartOutcomeUnavailable, "rights:unavailable", host, model)
+	if p.active(subject) >= p.cfg.MaxOperations {
+		return refuse(wire.StartOutcomeExhausted, "capacity", host, model)
 	}
 	images, inputOutcome, inputReason := p.prepareChatImages(ctx, subject, req, host, caps, chat3 != nil)
 	if inputReason != "" {
@@ -953,9 +987,6 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 		if reason := p.cfg.Ceilings.budgetRefusal(credential, subject, host); reason != "" {
 			return refuse(budgetStartOutcome(reason), reason, host, model)
 		}
-	}
-	if p.active(subject) >= p.cfg.MaxOperations {
-		return refuse(wire.StartOutcomeExhausted, "capacity", host, model)
 	}
 	var start startAdmission
 	defer p.releaseStart(&start)
@@ -1002,6 +1033,7 @@ func (p *Provider) start(ctx context.Context, subject Subject, req wire.Request,
 	if chat3 != nil {
 		chat3.accepted = true
 	}
+	op.releaseRequest = keepRequest(ctx)
 	go p.run(runCtx, op, adapter, req, images, start.headers)
 	a := wire.Admission{Outcome: wire.StartOutcomeAccepted, Operation: id, Host: host.Name, Model: model}
 	p.bounds(&a)
@@ -1169,6 +1201,37 @@ func (p *Provider) pick(ctx context.Context, model string, guarantees []string, 
 // pickAmong applies an optional host predicate to the router's allowance.
 // The router keeps its usual ranking and shared discovery.
 func (p *Provider) pickAmong(ctx context.Context, model string, guarantees []string, credential, profile string, eligible func(*router.Host) bool) (*router.Host, string, string) {
+	for {
+		hosts := p.cfg.Router.Hosts()
+		host, name, reason := p.pickFrom(ctx, hosts, model, guarantees, credential, profile, eligible)
+		switch reason {
+		case "router:" + router.NotOnDisk, "router:" + router.NoHost, "router:" + router.Unservable:
+			// Each says that no listed host serves the model. That holds
+			// only for a complete roster.
+		default:
+			return host, name, reason
+		}
+		// No survey or provider lock crosses the registry wait. Rebuild the
+		// allowance if publication raced even the first read of the roster.
+		if await := p.cfg.AwaitHostPublication; await != nil {
+			retry, err := await(ctx)
+			if err != nil || ctx.Err() != nil {
+				return nil, "", "router:unavailable"
+			}
+			if retry || !slices.Equal(hosts, p.cfg.Router.Hosts()) {
+				continue
+			}
+		}
+		if p.cfg.Waiting != nil && reason != "router:"+router.Unservable {
+			if why := p.cfg.Waiting(ctx, model, profile); why != "" {
+				return nil, "", why
+			}
+		}
+		return nil, "", reason
+	}
+}
+
+func (p *Provider) pickFrom(ctx context.Context, hosts []*router.Host, model string, guarantees []string, credential, profile string, eligible func(*router.Host) bool) (*router.Host, string, string) {
 	hosted := false
 	localOnly := false
 	for _, g := range guarantees {
@@ -1185,7 +1248,6 @@ func (p *Provider) pickAmong(ctx context.Context, model string, guarantees []str
 	if placement == ExecutionRemote && localOnly {
 		return nil, "", "placement:remote"
 	}
-	hosts := p.cfg.Router.Hosts()
 	allowed := []string{}
 	byName := map[string]*router.Host{}
 	unasked := map[string]bool{}
@@ -1267,11 +1329,6 @@ func (p *Provider) pickAmong(ctx context.Context, model string, guarantees []str
 	}
 	if reason := unavailableHostReason(d, byName); reason != "" {
 		return nil, "", reason
-	}
-	if (d.Verdict == router.NotOnDisk || d.Verdict == router.NoHost) && p.cfg.Waiting != nil {
-		if reason := p.cfg.Waiting(ctx, model, profile); reason != "" {
-			return nil, "", reason
-		}
 	}
 	return nil, "", "router:" + d.Verdict
 }

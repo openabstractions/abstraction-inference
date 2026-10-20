@@ -20,21 +20,24 @@ func familyOf(model string) string { return modelid.Family(model) }
 // operation is one admitted request: its retained deltas, its observers and
 // the cancellation of its upstream request.
 type operation struct {
-	chat3      *chat3Run
-	cache      chatCacheBinding
-	live       *liveSession
-	id         string
-	subject    Subject
-	host       *router.Host
-	http       *http.Client
-	placement  wire.ServedPlace
-	bindingID  string
-	model      string
-	credential string
-	profile    string
-	started    time.Time
-	capacity   int
-	route      route
+	chat3 *chat3Run
+	// releaseRequest ends the count of the request this operation holds.
+	releaseRequest  func()
+	cache           chatCacheBinding
+	openAICacheRead *int64 // observed by the legacy stream before completion
+	live            *liveSession
+	id              string
+	subject         Subject
+	host            *router.Host
+	http            *http.Client
+	placement       wire.ServedPlace
+	bindingID       string
+	model           string
+	credential      string
+	profile         string
+	started         time.Time
+	capacity        int
+	route           route
 	// remote is an operation delegated to a remote runtime, which counts its
 	// own ceilings.
 	remote bool
@@ -356,6 +359,7 @@ func (op *operation) pageChecked(ctx context.Context, cursor, maxDeltas, maxByte
 func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req wire.Request, images map[string][]byte, headers map[string]string) {
 	defer p.runs.Done()
 	defer close(op.finished)
+	defer op.dropRequest()
 	defer op.cancel()
 	var nativeCaller *nativeChatCaller
 	if op.chat3 != nil && op.chat3.nativeCaller != nil {
@@ -367,7 +371,7 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 	op.mu.Lock()
 	op.timing.begin(op.started, p.cfg.Now())
 	op.mu.Unlock()
-	s := &stream{op: op, now: p.cfg.Now, report: p.report}
+	s := &stream{op: op, now: p.cfg.Now, report: p.report, resumeIdle: p.cfg.ResumeIdle}
 	ctx = context.WithValue(ctx, executionCacheScopeKey{}, op.cache)
 	ctx = context.WithValue(ctx, executionObservationKey{}, func(value ExecutionObservation) *int64 {
 		op.mu.Lock()
@@ -450,6 +454,8 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 	} else if ready {
 		if op.chat3 != nil {
 			end = p.runChat3(ctx, op, req, images, headers)
+		} else if op.profile == router.ProfileChat {
+			end = adapter.run(ctx, op.http, op.host, op.model, p.chatOutputRequest(op.host, op.model, req), images, headers, s)
 		} else {
 			end = adapter.run(ctx, op.http, op.host, op.model, req, images, headers, s)
 		}
@@ -509,6 +515,9 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 		Domain: op.route.domain, Claim: op.route.claim, Timing: &timing}
 	r.setupOf(op.host)
 	r.Resources = op.resources
+	if op.openAICacheRead != nil {
+		r.ChatUsage = &wire.ChatUsage{CacheRead: op.openAICacheRead}
+	}
 	if op.chat3 != nil {
 		r.ChatVersion = 3
 		r.ChatInputSize = op.chat3.inputSize()
@@ -547,8 +556,9 @@ func (p *Provider) run(ctx context.Context, op *operation, adapter adapter, req 
 
 // stream turns adapter events into numbered deltas with stable part indexes.
 type stream struct {
-	op  *operation
-	now func() time.Time
+	resumeIdle time.Duration
+	op         *operation
+	now        func() time.Time
 	// report hears a fault no caller is left to receive; nil drops it.
 	report func(error)
 }

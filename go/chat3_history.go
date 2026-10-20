@@ -1,8 +1,8 @@
 package inference
 
 import (
-	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"sync"
@@ -14,7 +14,33 @@ import (
 )
 
 const ChatV3Contract = "abstraction.inference/chat@3"
-const chat3FrameBytes = 1 << 20
+
+// chat3Digest is the SHA-256 of a request's canonical body. The history keeps
+// it in place of the body.
+type chat3Digest [sha256.Size]byte
+
+// chat3BodyDigest is request's digest without its identity: its canonical
+// encoding under one fixed identity.
+func chat3BodyDigest(request wire.RequestV3) (chat3Digest, error) {
+	request.Identity = acceptance.RequestIdentity{Key: "body", HistoryEpoch: "body"}
+	messages := request.Content.Messages
+	request.Content.Messages = messages[:min(1, len(messages))]
+	encoded, err := wire.ToJSON(request)
+	if err != nil {
+		return chat3Digest{}, err
+	}
+	// Each message is encoded on its own, so a large chat is never held
+	// encoded as a whole.
+	sum := sha256.New()
+	sum.Write(encoded)
+	for _, message := range messages[min(1, len(messages)):] {
+		if encoded, err = wire.ToJSON(message); err != nil {
+			return chat3Digest{}, err
+		}
+		sum.Write(encoded)
+	}
+	return chat3Digest(sum.Sum(nil)), nil
+}
 
 type chat3HistoryKey struct {
 	subject Subject
@@ -23,7 +49,7 @@ type chat3HistoryKey struct {
 }
 
 type chat3HistoryEntry struct {
-	body        []byte
+	body        chat3Digest
 	done        chan struct{}
 	admission   wire.ChatAdmission
 	until       time.Time
@@ -35,18 +61,16 @@ type chat3HistoryEntry struct {
 type chat3Epoch struct {
 	id      string
 	entries map[chat3HistoryKey]*chat3HistoryEntry
-	bytes   int
 }
 
 type chat3Rotation struct {
 	open     *chat3Epoch
 	key      chat3HistoryKey
 	previous *chat3HistoryEntry
-	size     int
 }
 
 // chat3History implements the Job-owned epoch/equality contract, without a
-// durable-work promise. At most one open and one closing table retain bodies.
+// durable-work promise. At most one open and one closing table retain body digests.
 // Its mutex is never held across admission, transport or a duplicate's wait.
 type chat3History struct {
 	mu        sync.Mutex
@@ -55,7 +79,6 @@ type chat3History struct {
 	closing   *chat3Epoch
 	retention time.Duration
 	entries   int
-	bytes     int
 }
 
 func freshChat3Epoch() (string, error) {
@@ -72,9 +95,8 @@ func newChat3History(retention time.Duration, operations, retainedDeltas int) (*
 		return nil, err
 	}
 	// One entry per operation slot per second of minimum history, capped by
-	// the existing retained-delta count. Bodies also share at most one frame
-	// per operation slot, so large inputs cannot turn the count into GiB of
-	// default history. These are source-owned admission capacities, not rates.
+	// the existing retained-delta count. An entry holds a digest, whatever
+	// the request's size. This is a source-owned admission capacity, not a rate.
 	if operations < 1 {
 		operations = 1
 	}
@@ -92,13 +114,9 @@ func newChat3History(retention time.Duration, operations, retainedDeltas int) (*
 	if seconds <= int64(count/operations) {
 		count = operations * int(seconds)
 	}
-	slots := min(operations, count)
-	if slots > int(^uint(0)>>1)/chat3FrameBytes {
-		return nil, errors.New("inference: history frame capacity overflows native size")
-	}
 	return &chat3History{
 		open:      &chat3Epoch{id: id, entries: map[chat3HistoryKey]*chat3HistoryEntry{}},
-		retention: retention, entries: count, bytes: slots * chat3FrameBytes}, nil
+		retention: retention, entries: count}, nil
 }
 
 func (h *chat3History) bindOwner(owner string) error {
@@ -147,7 +165,7 @@ func (h *chat3History) closingHorizon() time.Time {
 // reserve returns one new admission owner, a retained duplicate, a final
 // no-admission outcome, or a proposed rotation. The Start settles a rotation.
 // Zero retry means no known duration.
-func (h *chat3History) reserve(subject Subject, identity acceptance.RequestIdentity, body []byte, now time.Time) (*chat3HistoryEntry, bool, wire.ChatStartOutcome, int64, *chat3Rotation) {
+func (h *chat3History) reserve(subject Subject, identity acceptance.RequestIdentity, body chat3Digest, now time.Time) (*chat3HistoryEntry, bool, wire.ChatStartOutcome, int64, *chat3Rotation) {
 	if identity.Key == "" || len(identity.Key) > 128 || !utf8.ValidString(identity.Key) || identity.Attempt < 0 {
 		return nil, false, wire.ChatStartOutcomeInvalid, 0, nil
 	}
@@ -176,7 +194,7 @@ func (h *chat3History) reserve(subject Subject, identity acceptance.RequestIdent
 		if !e.running && !e.until.IsZero() && !now.Before(e.until) {
 			return nil, false, wire.ChatStartOutcomeUnknown, 0, nil
 		}
-		if !bytes.Equal(e.body, body) {
+		if e.body != body {
 			return nil, false, wire.ChatStartOutcomeConflict, 0, nil
 		}
 		return e, false, wire.ChatStartOutcomeAccepted, 0, nil
@@ -190,11 +208,11 @@ func (h *chat3History) reserve(subject Subject, identity acceptance.RequestIdent
 		if previous == nil {
 			return nil, false, wire.ChatStartOutcomeUnknown, 0, nil
 		}
-		if !previous.failed || !bytes.Equal(previous.body, body) {
+		if !previous.failed || previous.body != body {
 			return nil, false, wire.ChatStartOutcomeConflict, 0, nil
 		}
 	}
-	if len(table.entries) >= h.entries || len(body) > h.bytes-table.bytes {
+	if len(table.entries) >= h.entries {
 		if h.closing != nil {
 			last := h.closingHorizon()
 			var retry int64
@@ -207,26 +225,26 @@ func (h *chat3History) reserve(subject Subject, identity acceptance.RequestIdent
 			}
 			return nil, false, wire.ChatStartOutcomeUnavailable, retry, nil
 		}
-		return nil, false, wire.ChatStartOutcomeUnknown, 0, &chat3Rotation{open: table, key: key, previous: previous, size: len(body)}
+		return nil, false, wire.ChatStartOutcomeUnknown, 0, &chat3Rotation{open: table, key: key, previous: previous}
 	}
-	e := &chat3HistoryEntry{body: bytes.Clone(body), done: make(chan struct{})}
+	e := &chat3HistoryEntry{body: body, done: make(chan struct{})}
 	if previous != nil {
 		e.remoteEpoch = previous.remoteEpoch
 	}
-	table.entries[key], table.bytes = e, table.bytes+len(body)
+	table.entries[key] = e
 	return e, true, wire.ChatStartOutcomeAccepted, 0, nil
 }
 
 func (h *chat3History) canRotateLocked(plan *chat3Rotation) bool {
 	table := h.open
 	if table != plan.open || h.closing != nil || table.entries[plan.key] != nil ||
-		len(table.entries) < h.entries && plan.size <= h.bytes-table.bytes {
+		len(table.entries) < h.entries {
 		return false
 	}
 	if plan.previous != nil {
 		key := plan.key
 		key.attempt--
-		// The same entry still owns the immutable body checked by reserve.
+		// The same entry still owns the digest checked by reserve.
 		if table.entries[key] != plan.previous || !plan.previous.failed {
 			return false
 		}
@@ -254,7 +272,7 @@ func (h *chat3History) complete(e *chat3HistoryEntry, admission wire.ChatAdmissi
 // lookup answers retained evidence before any admission preflight (JOB-A16).
 // A nil entry with accepted means an eligible new key, not accepted work.
 // reserve repeats the decision under the same mutex at the commit boundary.
-func (h *chat3History) lookup(subject Subject, identity acceptance.RequestIdentity, body []byte, now time.Time) (*chat3HistoryEntry, wire.ChatStartOutcome) {
+func (h *chat3History) lookup(subject Subject, identity acceptance.RequestIdentity, body chat3Digest, now time.Time) (*chat3HistoryEntry, wire.ChatStartOutcome) {
 	if identity.Key == "" || len(identity.Key) > 128 || !utf8.ValidString(identity.Key) || identity.Attempt < 0 {
 		return nil, wire.ChatStartOutcomeInvalid
 	}
@@ -272,7 +290,7 @@ func (h *chat3History) lookup(subject Subject, identity acceptance.RequestIdenti
 		if !entry.running && !entry.until.IsZero() && !now.Before(entry.until) {
 			return nil, wire.ChatStartOutcomeUnknown
 		}
-		if !bytes.Equal(entry.body, body) {
+		if entry.body != body {
 			return nil, wire.ChatStartOutcomeConflict
 		}
 		return entry, wire.ChatStartOutcomeAccepted
@@ -285,7 +303,7 @@ func (h *chat3History) lookup(subject Subject, identity acceptance.RequestIdenti
 		if previous == nil {
 			return nil, wire.ChatStartOutcomeUnknown
 		}
-		if !previous.failed || !bytes.Equal(previous.body, body) {
+		if !previous.failed || previous.body != body {
 			return nil, wire.ChatStartOutcomeConflict
 		}
 	}
@@ -304,7 +322,6 @@ func (h *chat3History) abort(e *chat3HistoryEntry, admission wire.ChatAdmission)
 		for key, entry := range table.entries {
 			if entry == e {
 				delete(table.entries, key)
-				table.bytes -= len(entry.body)
 			}
 		}
 	}

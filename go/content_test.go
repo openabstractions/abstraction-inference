@@ -188,7 +188,7 @@ func TestVisionDigestMediaTypeAndBoundsAreCheckedBeforeSpend(t *testing.T) {
 		{Kind: wire.PartKindImage, Digest: digestA, MediaType: "image/png"},
 		{Kind: wire.PartKindImage, Digest: digestB, MediaType: "image/png"},
 	}}}
-	if a := f.provider.Start(context.Background(), caller, req); a.Outcome != wire.StartOutcomeInvalid || a.Reason != "content:too-large" || calls.Load() != 2 {
+	if a := f.provider.Start(context.Background(), caller, req); a.Outcome != wire.StartOutcomeInvalid || a.Reason != "upstream:context_length_exceeded:0:0" || calls.Load() != 2 {
 		t.Fatalf("total bound admission %+v resolves %d", a, calls.Load())
 	}
 	if len(f.up.requests()) != seen || f.applier.count() != uses {
@@ -245,8 +245,20 @@ func TestVisionResolutionVerifiesDigestAndBoundsExpandedBytes(t *testing.T) {
 		req := visionRequest("openrouter", "anthropic/claude-sonnet-5", digest, "image/png")
 		req.Messages[0].Parts = append(req.Messages[0].Parts, wire.Part{Kind: wire.PartKindImage, Digest: digest, MediaType: "image/png"})
 		a := f.provider.Start(context.Background(), caller, req)
-		if a.Outcome != wire.StartOutcomeInvalid || a.Reason != "content:too-large" || calls.Load() != 1 || len(f.up.posts()) != 0 {
+		if a.Outcome != wire.StartOutcomeInvalid || a.Reason != "upstream:context_length_exceeded:0:0" || calls.Load() != 1 || len(f.up.posts()) != 0 {
 			t.Fatalf("admission %+v resolves %d posts %d", a, calls.Load(), len(f.up.posts()))
+		}
+	})
+	t.Run("one_image_over_its_own_bound", func(t *testing.T) {
+		f := setup(t, router.WireOpenAICompatible, func(c *Config) {
+			c.MaxImageBytes = int64(len(image)) - 1
+			c.ResolveContent = func(context.Context, Subject, string, int64) ([]byte, ContentOutcome) {
+				return nil, ContentTooLarge
+			}
+		})
+		a := f.provider.Start(context.Background(), caller, visionRequest("openrouter", "anthropic/claude-sonnet-5", digest, "image/png"))
+		if a.Outcome != wire.StartOutcomeInvalid || a.Reason != "content:too-large" || len(f.up.posts()) != 0 {
+			t.Fatalf("admission %+v, posts %d", a, len(f.up.posts()))
 		}
 	})
 	t.Run("media_type_mismatch", func(t *testing.T) {
@@ -319,5 +331,26 @@ func TestVisionResolutionHonoursCancellation(t *testing.T) {
 	}
 	if len(f.up.posts()) != 0 {
 		t.Fatal("cancelled resolution reached upstream")
+	}
+}
+
+// A caller with no operation left is refused before any image is read.
+func TestVisionCapacityIsCheckedBeforeImagesAreRead(t *testing.T) {
+	image := append([]byte("\x89PNG\r\n\x1a\n"), []byte("abc")...)
+	var reads atomic.Int32
+	f := setup(t, router.WireOpenAICompatible, func(c *Config) {
+		c.MaxOperations = 1
+		c.ResolveContent = func(context.Context, Subject, string, int64) ([]byte, ContentOutcome) {
+			reads.Add(1)
+			return image, ContentResolved
+		}
+	})
+	f.up.hold = true
+	if a := f.provider.Start(t.Context(), caller, hostedRequest("openrouter")); a.Outcome != wire.StartOutcomeAccepted {
+		t.Fatalf("first: %+v", a)
+	}
+	a := f.provider.Start(t.Context(), caller, visionRequest("openrouter", "anthropic/claude-sonnet-5", digestOf(image), "image/png"))
+	if a.Outcome != wire.StartOutcomeExhausted || a.Reason != "capacity" || reads.Load() != 0 {
+		t.Fatalf("over capacity: %+v after %d image reads", a, reads.Load())
 	}
 }

@@ -36,6 +36,28 @@ func (p *Provider) standing(ctx context.Context, subject Subject, host *router.H
 	return p.readStanding(ctx, subject, host, credential, false)
 }
 
+// standingAwaited decides like standing. While Rights is settling the host's
+// binding, such as when admission just launched the host, it waits for the
+// next Rights or binding change while the caller still listens for the reply.
+func (p *Provider) standingAwaited(ctx context.Context, subject Subject, host *router.Host, credential string) (string, error) {
+	first := true
+	for {
+		refusal, err := p.readStanding(ctx, subject, host, credential, true)
+		wait, settling := err.(chatRightsUnavailable)
+		if !settling {
+			return refusal, err
+		}
+		waitCtx, cancel := withinReply(ctx)
+		changed := wait.AwaitRightsChange(waitCtx, first, nil)
+		cancel()
+		if !changed {
+			p.report(wait)
+			return "", errStandingUnavailable
+		}
+		first = false
+	}
+}
+
 func (p *Provider) readStanding(ctx context.Context, subject Subject, host *router.Host, credential string, authorizing bool) (string, error) {
 	ctx = enforce.WithExpectedHostBinding(ctx, host.Name, host.BindingID)
 	if authorizing {

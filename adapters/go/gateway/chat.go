@@ -246,6 +246,9 @@ func newRequestKey() string {
 // the questions still pending; otherwise stored is ContentResolved.
 func (w *Window) startChat(r *http.Request, b Bound, grant Grant, req wire.RequestV3, images []inlineImage) (admission wire.ChatAdmission, stored inference.ContentOutcome) {
 	ctx := routed(r.Context(), b)
+	if held := requestHoldOf(r); held != nil {
+		ctx = inference.WithRequestHold(ctx, held.keep)
+	}
 	switch {
 	case grant.Credential != "":
 		req.Content.Guarantees, req.Content.Credential = []wire.ChatGuarantee{wire.ChatGuaranteeHostedAllowed}, grant.Credential
@@ -390,6 +393,11 @@ func (w *Window) answerAdmission(rw http.ResponseWriter, b Bound, model string, 
 // store's failure when the request's images were not stored, or else the
 // provider's refusal. accepted is true when there is none.
 func (w *Window) chatRefusal(b Bound, model string, admission wire.ChatAdmission, stored inference.ContentOutcome, fields map[string]string) (answer refusal, accepted bool) {
+	if stored == inference.ContentTooLarge {
+		s := b.Subject()
+		w.record(inference.Record{Rung: b.Rung(), Account: s.Account, Program: s.Program, Model: model, Outcome: "invalid", Reason: "content:too-large"})
+		return pictureTooLarge, false
+	}
 	if stored != inference.ContentResolved {
 		return w.uploadRefusal(b, "", model, stored, admission.Reason), false
 	}
@@ -537,6 +545,9 @@ func progressLine(p *wire.ChatProgress) string {
 // admissionRefusal answers a refused admission. An unsupported refusal names
 // the client's field when fields knows the provider's reason word.
 func admissionRefusal(a wire.ChatAdmission, model string, fields map[string]string) refusal {
+	if answer, ok := partTooLarge(a.Reason); ok {
+		return answer
+	}
 	answer := refusalOf(a.Outcome.String(), a.Reason)
 	if status, ok := ipcE2HTTPStatus(answer.code); ok && status != answer.status {
 		answer.bodyStatus, answer.status = answer.status, status
@@ -558,6 +569,9 @@ func admissionRefusal(a wire.ChatAdmission, model string, fields map[string]stri
 func resultRefusal(end *wire.ChatResult) refusal {
 	if end.Outcome == wire.ChatResultOutcomeCancelled {
 		return refusalOf("cancelled", end.Cause)
+	}
+	if answer, ok := partTooLarge(end.Cause); ok {
+		return answer
 	}
 	if _, _, overflow := contextOverflow(end.Cause); overflow {
 		return refusalOf("refused", end.Cause)
@@ -659,7 +673,7 @@ func (e *sealEcho) attach(subject inference.Subject, req *wire.RequestV3) {
 		}
 		for _, part := range m.Parts {
 			seals, ok := e.seals[sealKey(subject, req.Target.Model, part.CallID)]
-			if part.Kind != wire.PartKindToolCall || !ok || len(m.Parts)+len(seals) > 64 {
+			if part.Kind != wire.PartKindToolCall || !ok || len(m.Parts)+len(seals) > inference.MaxMessageParts {
 				continue
 			}
 			for block, seal := range seals {

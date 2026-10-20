@@ -25,6 +25,8 @@ type memContent struct {
 	mu     sync.Mutex
 	blobs  map[string][]byte
 	refuse bool
+	// most, when set, is the largest blob the store takes.
+	most   int
 	writes []string
 }
 
@@ -34,6 +36,9 @@ func (m *memContent) write(_ context.Context, s inference.Subject, digest string
 	m.writes = append(m.writes, s.Program+" "+digest)
 	if m.refuse {
 		return inference.ContentForbidden
+	}
+	if m.most > 0 && len(data) > m.most {
+		return inference.ContentTooLarge
 	}
 	if gatewayDigest(data) != digest {
 		return inference.ContentUnknown
@@ -193,5 +198,17 @@ func TestARefusedImageStoreStartsNothing(t *testing.T) {
 	records := f.waitLogged(t, 1)
 	if last := records[len(records)-1]; last.Outcome != "forbidden" || last.Reason != storeRefusedReason {
 		t.Fatalf("record %+v", last)
+	}
+}
+
+// A picture the store finds too large is refused in words that name it.
+func TestAPictureOverItsBoundIsNamed(t *testing.T) {
+	f := visionWindow(t, nil, &memContent{most: 8})
+	body, _ := json.Marshal(map[string]any{"model": model, "messages": []any{map[string]any{"role": "user", "content": []any{
+		map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + onePixelPNG}}}}}})
+	code, out := postChat(t, f, string(body))
+	problem, _ := out["error"].(map[string]any)
+	if code != http.StatusBadRequest || problem["code"] != "invalid" || problem["message"] != "One picture in this chat is larger than 20 MiB. Send a smaller picture." {
+		t.Fatalf("status %d body %v", code, out)
 	}
 }

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
+	"slices"
 	"unicode/utf8"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
@@ -139,55 +141,64 @@ func chat3ApplyReplay(ctx context.Context, origin string, req wire.Request, body
 // originating provider, including escapes and whitespace.
 type chat3ReplayRaw []byte
 
-// chat3ReplayEncoding uses the ordinary JSON encoder for ordinary fields and
-// writes opaque replay blocks directly. encoding/json compacts RawMessage.
-func chat3ReplayEncoding(v any) ([]byte, bool, error) {
+// chat3ReplayEncoding writes v as encoding/json does, map keys in order, except
+// that an opaque replay block keeps its bytes: encoding/json compacts
+// RawMessage. A long string is encoded in steps into a buffer sized for the
+// whole body, so a large chat is held once. opaque reports a replay block.
+func chat3ReplayEncoding(v any) (encoded []byte, opaque bool, err error) {
 	var out bytes.Buffer
-	raw := false
+	out.Grow(chat3EncodedSize(v))
 	var write func(any) error
+	list := func(n int, item func(int) any) error {
+		out.WriteByte('[')
+		for i := range n {
+			if i > 0 {
+				out.WriteByte(',')
+			}
+			if err := write(item(i)); err != nil {
+				return err
+			}
+		}
+		out.WriteByte(']')
+		return nil
+	}
 	write = func(v any) error {
 		switch value := v.(type) {
 		case chat3ReplayRaw:
-			raw = true
+			opaque = true
 			out.Write(value)
 		case map[string]any:
+			if value == nil {
+				out.WriteString("null")
+				return nil
+			}
 			out.WriteByte('{')
-			first := true
-			for k, item := range value {
-				if !first {
+			for i, k := range slices.Sorted(maps.Keys(value)) {
+				if i > 0 {
 					out.WriteByte(',')
 				}
-				first = false
 				key, _ := json.Marshal(k)
 				out.Write(key)
 				out.WriteByte(':')
-				if err := write(item); err != nil {
+				if err := write(value[k]); err != nil {
 					return err
 				}
 			}
 			out.WriteByte('}')
 		case []map[string]any:
-			out.WriteByte('[')
-			for i, item := range value {
-				if i > 0 {
-					out.WriteByte(',')
-				}
-				if err := write(item); err != nil {
-					return err
-				}
+			if value == nil {
+				out.WriteString("null")
+				return nil
 			}
-			out.WriteByte(']')
+			return list(len(value), func(i int) any { return value[i] })
 		case []any:
-			out.WriteByte('[')
-			for i, item := range value {
-				if i > 0 {
-					out.WriteByte(',')
-				}
-				if err := write(item); err != nil {
-					return err
-				}
+			if value == nil {
+				out.WriteString("null")
+				return nil
 			}
-			out.WriteByte(']')
+			return list(len(value), func(i int) any { return value[i] })
+		case string:
+			return writeJSONString(&out, value)
 		default:
 			encoded, err := json.Marshal(v)
 			if err != nil {
@@ -197,18 +208,60 @@ func chat3ReplayEncoding(v any) ([]byte, bool, error) {
 		}
 		return nil
 	}
-	err := write(v)
-	return out.Bytes(), raw, err
+	err = write(v)
+	return out.Bytes(), opaque, err
 }
 
-// chat3Post retains the shared post owner for ordinary requests. Opaque JSON
-// replay requires sending its original lexical bytes; HTTP credential and
-// status handling follows post's existing boundary.
-func chat3Post(ctx context.Context, client *http.Client, address string, body map[string]any, headers map[string]string, diagnostic *string) (*http.Response, *wire.Reply) {
-	raw, opaque, err := chat3ReplayEncoding(body)
-	if err == nil && !opaque {
-		raw, err = json.Marshal(body)
+// encodeStep is the most of one string encoded at a time.
+const encodeStep = 64 << 10
+
+func writeJSONString(out *bytes.Buffer, text string) error {
+	out.WriteByte('"')
+	for len(text) > 0 {
+		n := min(len(text), encodeStep)
+		for back := 0; n < len(text) && back < utf8.UTFMax-1 && !utf8.RuneStart(text[n]); back++ {
+			n--
+		}
+		step, err := json.Marshal(text[:n])
+		if err != nil {
+			return err
+		}
+		out.Write(step[1 : len(step)-1])
+		text = text[n:]
 	}
+	out.WriteByte('"')
+	return nil
+}
+
+// chat3EncodedSize estimates v's encoding from its strings, with room for
+// their escapes and the structure around them.
+func chat3EncodedSize(v any) int {
+	n := 64
+	switch value := v.(type) {
+	case chat3ReplayRaw:
+		n += len(value)
+	case string:
+		n += len(value) + len(value)/16
+	case map[string]any:
+		for _, item := range value {
+			n += chat3EncodedSize(item)
+		}
+	case []map[string]any:
+		for _, item := range value {
+			n += chat3EncodedSize(item)
+		}
+	case []any:
+		for _, item := range value {
+			n += chat3EncodedSize(item)
+		}
+	}
+	return n
+}
+
+// chat3Post posts body with its opaque replay blocks in their original bytes;
+// HTTP credential and status handling follows post's existing boundary.
+func chat3Post(ctx context.Context, client *http.Client, address string, body map[string]any, headers map[string]string, diagnostic *string) (*http.Response, *wire.Reply) {
+	raw, _, err := chat3ReplayEncoding(body)
 	if err != nil {
 		r := failed(wire.ReplyOutcomeInvalid, "upstream:encoding")
 		return nil, &r

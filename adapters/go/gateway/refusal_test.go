@@ -349,7 +349,28 @@ func TestRefusalAnswersAnOverflowOnEveryRoute(t *testing.T) {
 			t.Errorf("%q: refusal %+v", malformed, got)
 		}
 	}
-	if got := refusalOf("unavailable", "upstream:context_length_exceeded:1:2"); got.status != http.StatusServiceUnavailable {
-		t.Errorf("an overflow reason under another outcome: %+v", got)
+	for _, outcome := range []string{"invalid", "unavailable", "failed", "unsupported"} {
+		if got := refusalOf(outcome, "upstream:context_length_exceeded:0:0"); got.status != http.StatusBadRequest || got.code != "context_length_exceeded" {
+			t.Errorf("an overflow under %s: %+v", outcome, got)
+		}
+	}
+}
+
+// A tool call or a picture over its own bound is the client's invalid
+// request, in words that name it. Neither reads as a context overflow, which
+// a client answers by compacting.
+func TestRefusalNamesAToolCallOrPictureOverItsBound(t *testing.T) {
+	for reason, words := range map[string]string{
+		"tool_call:too_large:32768": "This local model's engine takes tool calls of up to 32 KiB. Ask for the file in smaller parts, or choose another model.",
+		"content:too-large":         "One picture in this chat is larger than 20 MiB. Send a smaller picture.",
+	} {
+		for _, end := range []refusal{
+			admissionRefusal(wire.ChatAdmission{Outcome: wire.ChatStartOutcomeInvalid, Reason: reason}, "m", nil),
+			resultRefusal(&wire.ChatResult{Outcome: wire.ChatResultOutcomeFailed, Cause: reason}),
+		} {
+			if end.status != http.StatusBadRequest || end.code != "invalid" || end.message != words {
+				t.Errorf("%s: %+v", reason, end)
+			}
+		}
 	}
 }

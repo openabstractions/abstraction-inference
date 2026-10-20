@@ -24,7 +24,7 @@ require (
 require (
 	github.com/openabstractions/abstraction-cas/go v0.9.0
 	github.com/openabstractions/abstraction-job/go v0.9.0
-	github.com/openabstractions/abstraction-resource/go v0.9.0 // indirect
+	github.com/openabstractions/abstraction-resource/go v0.9.0
 	github.com/openabstractions/abstraction-watch/go v0.9.0
 	golang.org/x/sys v0.47.0 // indirect
 )

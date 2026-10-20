@@ -1,10 +1,13 @@
 package inference
 
 import (
+	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-resource/go/instrument"
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
@@ -13,12 +16,9 @@ import (
 const ReasonReasoningOnly = "upstream:reasoning_only"
 
 // reasoningText accumulates streamed reasoning without exposing it as text.
-// A trace longer than reasoningEchoBytes is counted as seen and not kept, so
-// a trace is either echoed whole or not at all.
 type reasoningText struct {
 	b    strings.Builder
 	seen bool
-	over bool
 }
 
 func (r *reasoningText) add(s *string) {
@@ -26,11 +26,6 @@ func (r *reasoningText) add(s *string) {
 		return
 	}
 	r.seen = true
-	if r.over || r.b.Len()+len(*s) > reasoningEchoBytes {
-		r.over = true
-		r.b.Reset()
-		return
-	}
 	//unchecked: strings.Builder.WriteString never returns a non-nil error
 	r.b.WriteString(*s)
 }
@@ -47,20 +42,7 @@ func (r *reasoningText) addChunk(content, reasoning *string) {
 	r.add(reasoning)
 }
 
-// whole is the complete trace, or "" when it was too long to keep.
-func (r *reasoningText) whole() string {
-	if r.over {
-		return ""
-	}
-	return r.b.String()
-}
-
-// reasoningEchoLimit and reasoningEchoBytes bound the remembered reasoning
-// traces by count and by total bytes; the oldest go first.
-const (
-	reasoningEchoLimit = 1024
-	reasoningEchoBytes = 32 << 20
-)
+func (r *reasoningText) whole() string { return r.b.String() }
 
 // reasoningEcho remembers the reasoning an OpenAI-compatible model server sent
 // with a tool-call reply, keyed by the caller's account and program, the model
@@ -70,50 +52,28 @@ const (
 // tool-call turn without it (HTTP 400). Another program presenting the same
 // call id receives nothing.
 type reasoningEcho struct {
-	mu    sync.Mutex
-	trace map[string]string
-	order []string
-	bytes int
+	mu       sync.Mutex
+	trace    map[echoKey]*echoTrace
+	pressure func() bool
 }
 
-var echoes = &reasoningEcho{trace: map[string]string{}}
+type echoKey struct{ account, program, host, model, id string }
 
-func echoKey(subject Subject, host, model, callID string) string {
-	return subject.Account + "\x00" + subject.Program + "\x00" + host + "\x00" + model + "\x00" + callID
+// Each completion creates a distinct set, even on the same clock tick.
+// In-flight references protect the entire last request during partial replay.
+type echoSet struct {
+	used   time.Time
+	active int
 }
 
-func (e *reasoningEcho) remember(subject Subject, host, model string, callIDs []string, trace string) {
-	if trace == "" || len(trace) > reasoningEchoBytes {
-		return
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, id := range callIDs {
-		if id == "" {
-			continue
-		}
-		key := echoKey(subject, host, model, id)
-		if old, seen := e.trace[key]; seen {
-			e.bytes -= len(old)
-		} else {
-			e.order = append(e.order, key)
-		}
-		e.trace[key] = trace
-		e.bytes += len(trace)
-	}
-	for len(e.order) > reasoningEchoLimit || e.bytes > reasoningEchoBytes {
-		e.bytes -= len(e.trace[e.order[0]])
-		delete(e.trace, e.order[0])
-		e.order = e.order[1:]
-	}
+// All tool IDs in the same assistant turn share the trace.
+type echoTrace struct {
+	text   string
+	set    *echoSet
+	active int
 }
 
-func (e *reasoningEcho) recall(subject Subject, host, model, callID string) (string, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	trace, ok := e.trace[echoKey(subject, host, model, callID)]
-	return trace, ok
-}
+var echoes = reasoningEcho{pressure: instrument.MemoryPressure}
 
 // caller is the subject the stream's operation runs for, or none.
 func (s *stream) caller() Subject {
@@ -123,21 +83,101 @@ func (s *stream) caller() Subject {
 	return s.op.subject
 }
 
-// echoReasoning sets reasoning_content on each assistant tool-call message of
-// an OpenAI-compatible body whose call the same caller, server and model
-// answered with a remembered trace.
-func echoReasoning(body map[string]any, subject Subject, host, model string) {
+// begin restores the entire history under one lock. Keep each trace
+// pinned through the upstream call, including overlapping requests.
+func (e *reasoningEcho) begin(body map[string]any, subject Subject, host, model string) []*echoTrace {
 	messages, _ := body["messages"].([]map[string]any)
+	var held []*echoTrace
+	missing := 0
+	e.mu.Lock()
 	for _, m := range messages {
 		calls, _ := m["tool_calls"].([]map[string]any)
+		if len(calls) == 0 {
+			continue
+		}
+		found := false
 		for _, call := range calls {
 			id, _ := call["id"].(string)
-			if trace, ok := echoes.recall(subject, host, model, id); ok {
-				m["reasoning_content"] = trace
-				break
+			if trace := e.trace[echoKey{subject.Account, subject.Program, host, model, id}]; trace != nil {
+				trace.active++
+				trace.set.active++
+				held = append(held, trace)
+				if !found {
+					m["reasoning_content"] = trace.text
+					found = true
+				}
+			}
+		}
+		if !found {
+			missing++
+		}
+	}
+	e.mu.Unlock()
+	if missing > 0 {
+		slog.Warn("inference: missing reasoning for returned tool turns", "count", missing)
+	}
+	return held
+}
+
+func (e *reasoningEcho) finish(held []*echoTrace, subject Subject, host, model string, ids []string, text string, idle time.Duration) {
+	if len(held) == 0 && (text == "" || len(ids) == 0) {
+		return
+	}
+	pressure := e.pressure != nil && e.pressure()
+	e.mu.Lock()
+	set := &echoSet{used: time.Now()}
+	for _, trace := range held {
+		trace.set.active -= trace.active
+		trace.active--
+		trace.set = set
+		set.active += trace.active
+	}
+	if text != "" && len(ids) > 0 {
+		if e.trace == nil {
+			e.trace = make(map[echoKey]*echoTrace)
+		}
+		trace := &echoTrace{text: text, set: set}
+		for _, id := range ids {
+			if id != "" {
+				e.trace[echoKey{subject.Account, subject.Program, host, model, id}] = trace
 			}
 		}
 	}
+	var dropped, freed int
+	if pressure {
+		dropped, freed = e.releaseOldest(set.used.Add(-idle))
+	}
+	e.mu.Unlock()
+	if dropped > 0 {
+		slog.Warn("inference: released idle reasoning under memory pressure", "traces", dropped, "bytes", freed)
+	}
+}
+
+// releaseOldest releases one whole idle set per pressure observation.
+// The caller holds mu. A trace still used by a concurrent request stays.
+func (e *reasoningEcho) releaseOldest(before time.Time) (int, int) {
+	var oldest *echoSet
+	for _, trace := range e.trace {
+		set := trace.set
+		if set.active == 0 && set.used.Before(before) && (oldest == nil || set.used.Before(oldest.used)) {
+			oldest = set
+		}
+	}
+	if oldest == nil {
+		return 0, 0
+	}
+	count, size := 0, 0
+	for key, trace := range e.trace {
+		if trace.set == oldest {
+			delete(e.trace, key)
+			if trace.text != "" {
+				count++
+				size += len(trace.text)
+				trace.text = ""
+			}
+		}
+	}
+	return count, size
 }
 
 // reasoningEffortExtension is the request extension that names an

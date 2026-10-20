@@ -1712,7 +1712,7 @@ struct Part {
     std::string arguments;
 };
 
-// parts is 1..64 parts in a request. A reply message has role assistant.
+// parts is 1..4096 parts in a request. A reply message has role assistant.
 struct Message {
     Role role{};
     std::vector<Part> parts;
@@ -1743,14 +1743,14 @@ struct Options {
 };
 
 // model is a model family or any alias a host lists it under, as
-// abstraction.router/router@1 folds names. messages is 1..512. tools is 0..128.
-// extensions holds vendor-prefixed keys <owner>/<name> with string values; a
-// host ignores a key it does not know unless required_extensions names it, and
-// then refuses unsupported_feature with reason extension:<key>. guarantees
-// holds RequestGuarantee members. credential names an abstraction.credentials
-// entry of the caller's account that a hosted server may spend under. The
-// request carries no base URL, key, header or host name, and the encoded
-// request fits one 1 MiB control frame.
+// abstraction.router/router@1 folds names. messages is 1..65536. tools is
+// 0..4096. extensions holds vendor-prefixed keys <owner>/<name> with string
+// values; a host ignores a key it does not know unless required_extensions
+// names it, and then refuses unsupported_feature with reason extension:<key>.
+// guarantees holds RequestGuarantee members. credential names an
+// abstraction.credentials entry of the caller's account that a hosted server
+// may spend under. The request carries no base URL, key, header or host name,
+// and the encoded request fits one 1 MiB control frame.
 struct Request {
     std::string model;
     std::vector<Message> messages;
@@ -2085,10 +2085,10 @@ struct ChatToolChoice {
 
 // A function the model may request. name uses A-Z a-z 0-9 _ - under the
 // existing tool grammar. parameters is a JSON Schema object as JSON text.
-// Description/schema byte ceilings derive from the one-frame request limit; the
-// encoded record also fits IPC-F1. A true strict requirement is admitted only
-// when the chosen server declares the supported schema subset. OA executes no
-// tool.
+// Description/schema byte ceilings are the largest request an endpoint may
+// state; the encoded record fits it too. A true strict requirement is admitted
+// only when the chosen server declares the supported schema subset. OA executes
+// no tool.
 struct ChatTool {
     std::string name;
     std::string description;
@@ -2181,9 +2181,9 @@ struct ServedBy {
 // distinct from output reasoning blocks. Images carry a CONV-T3
 // sha256:lowercase-hex or sha512:lowercase-hex reference, never image bytes,
 // and one of image/png, image/jpeg, image/gif or image/webp. Tool name retains
-// its 64-byte grammar; text, call id and argument ceilings derive from IPC-F1.
-// The service checks kind-specific fields before any lookup or spend. Old Part
-// is unchanged.
+// its 64-byte grammar; text, call id and argument ceilings are the largest
+// request an endpoint may state. The service checks kind-specific fields before
+// any lookup or spend. Old Part is unchanged.
 struct ChatInputPart {
     PartKind kind{};
     std::string text;
@@ -2203,10 +2203,10 @@ struct ChatReplay {
     ReasoningSeal seal;
 };
 
-// One conversation message. The existing 64-part limit includes any replay
-// blocks; reasoning replay is allowed only on an assistant turn and is separate
-// from visible content. Provider-public display reasoning never becomes answer
-// or ordinary request history.
+// One conversation message. The 4096-part limit includes any replay blocks;
+// reasoning replay is allowed only on an assistant turn and is separate from
+// visible content. Provider-public display reasoning never becomes answer or
+// ordinary request history.
 struct ChatMessage {
     Role role{};
     std::vector<ChatInputPart> parts;
@@ -2255,7 +2255,7 @@ struct ChatContent {
 // a CONV-T3 digest of the attested account, attested program and label; an
 // absent label retains the account/program partition without chat affinity.
 // Selection is service-owned and never retried after acceptance or a possible
-// send. Every request fits IPC-F1.
+// send. Every request fits the size its endpoint states (IPC-S6).
 struct RequestV3 {
     ::abstraction::job::acceptance::RequestIdentity identity;
     ChatTarget target;
@@ -3225,7 +3225,7 @@ struct CompactEncodedCounter {
     bool quoted = false, escaped = false;
     explicit CompactEncodedCounter(std::size_t at): start(at), pos(at) {}
     void check(std::string_view out, std::size_t limit) {
-        if (out.size()-start > 1048576) throw Refusal("encoded_size", 0);
+        if (out.size()-start > (limit > 1048576 ? limit : 1048576)) throw Refusal("encoded_size", 0);
         for (; pos < out.size(); ++pos) {
             const auto b = out[pos];
             if (!quoted && (b == ' ' || b == '\t' || b == '\r' || b == '\n')) continue;
@@ -4869,29 +4869,29 @@ inline void enc_chat_tool(std::string& out, const ChatTool& v, int depth) {
     CompactEncodedCounter encoded_counter(out.size());
     if (const auto n = static_cast<std::uint64_t>(v.name.size()); n < 1ULL || n > 64ULL) throw Refusal("bad_value",0);
     for (const char ch : v.name) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) throw Refusal("bad_value",0); }
-    if (const auto n = static_cast<std::uint64_t>(v.description.size()); n > 1048576ULL) throw Refusal("bad_value",0);
-    if (const auto n = static_cast<std::uint64_t>(v.parameters.size()); n < 1ULL || n > 1048576ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.description.size()); n > 67108864ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.parameters.size()); n < 1ULL || n > 67108864ULL) throw Refusal("bad_value",0);
     out += '{';
     out += '\n';
     pad(out, depth + 1);
     esc(out, "name");
     out += ": ";
     esc(out, v.name);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += ',';
     out += '\n';
     pad(out, depth + 1);
     esc(out, "description");
     out += ": ";
     esc(out, v.description);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += ',';
     out += '\n';
     pad(out, depth + 1);
     esc(out, "parameters");
     out += ": ";
     esc(out, v.parameters);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (v.strict.has_value()) {
         out += ',';
         out += '\n';
@@ -4900,11 +4900,11 @@ inline void enc_chat_tool(std::string& out, const ChatTool& v, int depth) {
         out += ": ";
         out += *v.strict ? "true" : "false";
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += '\n';
     pad(out, depth);
     out += '}';
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
 }
 
 inline void enc_chat_reasoning(std::string& out, const ChatReasoning& v, int depth) {
@@ -5210,13 +5210,13 @@ inline void enc_served_by(std::string& out, const ServedBy& v, int depth) {
 
 inline void enc_chat_input_part(std::string& out, const ChatInputPart& v, int depth) {
     CompactEncodedCounter encoded_counter(out.size());
-    if (const auto n = static_cast<std::uint64_t>(v.text.size()); n > 1048576ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.text.size()); n > 67108864ULL) throw Refusal("bad_value",0);
     if (const auto n = static_cast<std::uint64_t>(v.digest.size()); n != 0 && (n < 71ULL || n > 135ULL)) throw Refusal("bad_value",0);
     if (const auto n = static_cast<std::uint64_t>(v.media_type.size()); n != 0 && (n < 1ULL || n > 10ULL)) throw Refusal("bad_value",0);
-    if (const auto n = static_cast<std::uint64_t>(v.call_id.size()); n != 0 && (n < 1ULL || n > 1048576ULL)) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.call_id.size()); n != 0 && (n < 1ULL || n > 67108864ULL)) throw Refusal("bad_value",0);
     if (const auto n = static_cast<std::uint64_t>(v.name.size()); n != 0 && (n < 1ULL || n > 64ULL)) throw Refusal("bad_value",0);
     for (const char ch : v.name) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) throw Refusal("bad_value",0); }
-    if (const auto n = static_cast<std::uint64_t>(v.arguments.size()); n > 1048576ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.arguments.size()); n > 67108864ULL) throw Refusal("bad_value",0);
     if (wire_name(v.kind).empty()) throw Refusal("bad_enum", 0);
     out += '{';
     out += '\n';
@@ -5224,7 +5224,7 @@ inline void enc_chat_input_part(std::string& out, const ChatInputPart& v, int de
     esc(out, "kind");
     out += ": ";
     esc(out, std::string(wire_name(v.kind)));
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.text.empty()) {
         out += ',';
         out += '\n';
@@ -5233,7 +5233,7 @@ inline void enc_chat_input_part(std::string& out, const ChatInputPart& v, int de
         out += ": ";
         esc(out, v.text);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.digest.empty()) {
         out += ',';
         out += '\n';
@@ -5242,7 +5242,7 @@ inline void enc_chat_input_part(std::string& out, const ChatInputPart& v, int de
         out += ": ";
         esc(out, v.digest);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.media_type.empty()) {
         out += ',';
         out += '\n';
@@ -5251,7 +5251,7 @@ inline void enc_chat_input_part(std::string& out, const ChatInputPart& v, int de
         out += ": ";
         esc(out, v.media_type);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.call_id.empty()) {
         out += ',';
         out += '\n';
@@ -5260,7 +5260,7 @@ inline void enc_chat_input_part(std::string& out, const ChatInputPart& v, int de
         out += ": ";
         esc(out, v.call_id);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.name.empty()) {
         out += ',';
         out += '\n';
@@ -5269,7 +5269,7 @@ inline void enc_chat_input_part(std::string& out, const ChatInputPart& v, int de
         out += ": ";
         esc(out, v.name);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.arguments.empty()) {
         out += ',';
         out += '\n';
@@ -5278,11 +5278,11 @@ inline void enc_chat_input_part(std::string& out, const ChatInputPart& v, int de
         out += ": ";
         esc(out, v.arguments);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += '\n';
     pad(out, depth);
     out += '}';
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
 }
 
 inline void enc_chat_replay(std::string& out, const ChatReplay& v, int depth) {
@@ -5310,8 +5310,8 @@ inline void enc_chat_replay(std::string& out, const ChatReplay& v, int depth) {
 
 inline void enc_chat_message(std::string& out, const ChatMessage& v, int depth) {
     CompactEncodedCounter encoded_counter(out.size());
-    if (const auto n = static_cast<std::uint64_t>(v.parts.size()); n < 1ULL || n > 64ULL) throw Refusal("bad_value",0);
-    if (const auto n = static_cast<std::uint64_t>(v.reasoning.size()); n > 64ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.parts.size()); n < 1ULL || n > 4096ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.reasoning.size()); n > 4096ULL) throw Refusal("bad_value",0);
     if (wire_name(v.role).empty()) throw Refusal("bad_enum", 0);
     out += '{';
     out += '\n';
@@ -5319,14 +5319,14 @@ inline void enc_chat_message(std::string& out, const ChatMessage& v, int depth) 
     esc(out, "role");
     out += ": ";
     esc(out, std::string(wire_name(v.role)));
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += ',';
     out += '\n';
     pad(out, depth + 1);
     esc(out, "parts");
     out += ": ";
     enc_list<ChatInputPart>(out, v.parts, depth + 1, enc_chat_input_part);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.reasoning.empty()) {
         out += ',';
         out += '\n';
@@ -5335,11 +5335,11 @@ inline void enc_chat_message(std::string& out, const ChatMessage& v, int depth) 
         out += ": ";
         enc_list<ChatReplay>(out, v.reasoning, depth + 1, enc_chat_replay);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += '\n';
     pad(out, depth);
     out += '}';
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
 }
 
 inline void enc_chat_target(std::string& out, const ChatTarget& v, int depth) {
@@ -5371,14 +5371,14 @@ inline void enc_chat_target(std::string& out, const ChatTarget& v, int depth) {
 
 inline void enc_chat_content(std::string& out, const ChatContent& v, int depth) {
     CompactEncodedCounter encoded_counter(out.size());
-    if (const auto n = static_cast<std::uint64_t>(v.messages.size()); n < 1ULL || n > 512ULL) throw Refusal("bad_value",0);
-    if (const auto n = static_cast<std::uint64_t>(v.tools.size()); n > 128ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.messages.size()); n < 1ULL || n > 65536ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.tools.size()); n > 4096ULL) throw Refusal("bad_value",0);
     if (const auto n = static_cast<std::uint64_t>(v.extensions.size()); n > 1048576ULL) throw Refusal("bad_value",0);
     for (const auto& oaEntry : v.extensions) { const auto& oaElement = oaEntry.first;
     if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
     }
     for (const auto& oaEntry : v.extensions) { const auto& oaElement = oaEntry.second;
-    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n > 1048576ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n > 67108864ULL) throw Refusal("bad_value",0);
     }
     if (const auto n = static_cast<std::uint64_t>(v.required_extensions.size()); n > 1048576ULL) throw Refusal("bad_value",0);
     for (const auto& oaElement : v.required_extensions) {
@@ -5393,7 +5393,7 @@ inline void enc_chat_content(std::string& out, const ChatContent& v, int depth) 
     esc(out, "messages");
     out += ": ";
     enc_list<ChatMessage>(out, v.messages, depth + 1, enc_chat_message);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.tools.empty()) {
         out += ',';
         out += '\n';
@@ -5402,7 +5402,7 @@ inline void enc_chat_content(std::string& out, const ChatContent& v, int depth) 
         out += ": ";
         enc_list<ChatTool>(out, v.tools, depth + 1, enc_chat_tool);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (v.options.has_value()) {
         out += ',';
         out += '\n';
@@ -5411,7 +5411,7 @@ inline void enc_chat_content(std::string& out, const ChatContent& v, int depth) 
         out += ": ";
         enc_chat_options(out, *v.options, depth + 1);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.extensions.empty()) {
         out += ',';
         out += '\n';
@@ -5420,7 +5420,7 @@ inline void enc_chat_content(std::string& out, const ChatContent& v, int depth) 
         out += ": ";
         strmap(out, v.extensions, depth + 1);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.required_extensions.empty()) {
         out += ',';
         out += '\n';
@@ -5429,14 +5429,14 @@ inline void enc_chat_content(std::string& out, const ChatContent& v, int depth) 
         out += ": ";
         strs(out, v.required_extensions, depth + 1);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += ',';
     out += '\n';
     pad(out, depth + 1);
     esc(out, "guarantees");
     out += ": ";
     strs(out, v.guarantees, depth + 1);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.credential.empty()) {
         out += ',';
         out += '\n';
@@ -5445,11 +5445,11 @@ inline void enc_chat_content(std::string& out, const ChatContent& v, int depth) 
         out += ": ";
         esc(out, v.credential);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += '\n';
     pad(out, depth);
     out += '}';
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
 }
 
 inline void enc_request_v3(std::string& out, const RequestV3& v, int depth) {
@@ -5464,21 +5464,21 @@ inline void enc_request_v3(std::string& out, const RequestV3& v, int depth) {
     esc(out, "identity");
     out += ": ";
     enc_oa_imported0(out, v.identity, depth + 1);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += ',';
     out += '\n';
     pad(out, depth + 1);
     esc(out, "target");
     out += ": ";
     enc_chat_target(out, v.target, depth + 1);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += ',';
     out += '\n';
     pad(out, depth + 1);
     esc(out, "content");
     out += ": ";
     enc_chat_content(out, v.content, depth + 1);
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.model_ref.empty()) {
         out += ',';
         out += '\n';
@@ -5487,7 +5487,7 @@ inline void enc_request_v3(std::string& out, const RequestV3& v, int depth) {
         out += ": ";
         esc(out, v.model_ref);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (!v.conversation.empty()) {
         out += ',';
         out += '\n';
@@ -5496,7 +5496,7 @@ inline void enc_request_v3(std::string& out, const RequestV3& v, int depth) {
         out += ": ";
         esc(out, v.conversation);
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     if (v.use.has_value()) {
         out += ',';
         out += '\n';
@@ -5505,11 +5505,11 @@ inline void enc_request_v3(std::string& out, const RequestV3& v, int depth) {
         out += ": ";
         esc(out, std::string(wire_name(*v.use)));
     }
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
     out += '\n';
     pad(out, depth);
     out += '}';
-    encoded_counter.check(out, 1048576);
+    encoded_counter.check(out, 67108864);
 }
 
 inline void enc_chat_timing(std::string& out, const ChatTiming& v, int depth) {
@@ -10783,7 +10783,7 @@ inline std::string write_timestamp(std::string_view s) {
 inline void check_encoded_size(const Reader& r, std::size_t limit) {
     auto depth = r.depth; bool quoted = false, escaped = false; std::size_t count = 0;
     for (auto i = r.pos; i < r.buf.size(); ++i) {
-        if (i-r.pos >= 1048576) r.refuse("encoded_size");
+        if (i-r.pos >= (limit > 1048576 ? limit : 1048576)) r.refuse("encoded_size");
         const auto c = r.buf[i];
         if (!quoted && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) continue;
         if (++count > limit) r.refuse("encoded_size");
@@ -12137,7 +12137,7 @@ inline ChatToolChoice decode_chat_tool_choice(Reader& r) {
 
 inline ChatTool decode_chat_tool(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
-    check_encoded_size(r, 1048576);
+    check_encoded_size(r, 67108864);
     r.enter();
     ++r.pos;
     ChatTool v;
@@ -12182,8 +12182,8 @@ inline ChatTool decode_chat_tool(Reader& r) {
     if ((seen & 7u) != 7u) r.refuse("missing_field");
     if (const auto n = static_cast<std::uint64_t>(v.name.size()); n < 1ULL || n > 64ULL) r.refuse("bad_value");
     for (const char ch : v.name) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) r.refuse("bad_value"); }
-    if (const auto n = static_cast<std::uint64_t>(v.description.size()); n > 1048576ULL) r.refuse("bad_value");
-    if (const auto n = static_cast<std::uint64_t>(v.parameters.size()); n < 1ULL || n > 1048576ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.description.size()); n > 67108864ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.parameters.size()); n < 1ULL || n > 67108864ULL) r.refuse("bad_value");
     return v;
 }
 
@@ -12534,7 +12534,7 @@ inline ServedBy decode_served_by(Reader& r) {
 
 inline ChatInputPart decode_chat_input_part(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
-    check_encoded_size(r, 1048576);
+    check_encoded_size(r, 67108864);
     r.enter();
     ++r.pos;
     ChatInputPart v;
@@ -12590,13 +12590,13 @@ inline ChatInputPart decode_chat_input_part(Reader& r) {
     ++r.pos;
     --r.depth;
     if ((seen & 1u) != 1u) r.refuse("missing_field");
-    if (const auto n = static_cast<std::uint64_t>(v.text.size()); n > 1048576ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.text.size()); n > 67108864ULL) r.refuse("bad_value");
     if (const auto n = static_cast<std::uint64_t>(v.digest.size()); n != 0 && (n < 71ULL || n > 135ULL)) r.refuse("bad_value");
     if (const auto n = static_cast<std::uint64_t>(v.media_type.size()); n != 0 && (n < 1ULL || n > 10ULL)) r.refuse("bad_value");
-    if (const auto n = static_cast<std::uint64_t>(v.call_id.size()); n != 0 && (n < 1ULL || n > 1048576ULL)) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.call_id.size()); n != 0 && (n < 1ULL || n > 67108864ULL)) r.refuse("bad_value");
     if (const auto n = static_cast<std::uint64_t>(v.name.size()); n != 0 && (n < 1ULL || n > 64ULL)) r.refuse("bad_value");
     for (const char ch : v.name) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) r.refuse("bad_value"); }
-    if (const auto n = static_cast<std::uint64_t>(v.arguments.size()); n > 1048576ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.arguments.size()); n > 67108864ULL) r.refuse("bad_value");
     if (wire_kind) {
         const auto parsed = parse_part_kind(*wire_kind);
         if (!parsed) r.refuse("bad_enum");
@@ -12648,7 +12648,7 @@ inline ChatReplay decode_chat_replay(Reader& r) {
 
 inline ChatMessage decode_chat_message(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
-    check_encoded_size(r, 1048576);
+    check_encoded_size(r, 67108864);
     r.enter();
     ++r.pos;
     ChatMessage v;
@@ -12688,8 +12688,8 @@ inline ChatMessage decode_chat_message(Reader& r) {
     ++r.pos;
     --r.depth;
     if ((seen & 3u) != 3u) r.refuse("missing_field");
-    if (const auto n = static_cast<std::uint64_t>(v.parts.size()); n < 1ULL || n > 64ULL) r.refuse("bad_value");
-    if (const auto n = static_cast<std::uint64_t>(v.reasoning.size()); n > 64ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.parts.size()); n < 1ULL || n > 4096ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.reasoning.size()); n > 4096ULL) r.refuse("bad_value");
     if (wire_role) {
         const auto parsed = parse_role(*wire_role);
         if (!parsed) r.refuse("bad_enum");
@@ -12741,7 +12741,7 @@ inline ChatTarget decode_chat_target(Reader& r) {
 
 inline ChatContent decode_chat_content(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
-    check_encoded_size(r, 1048576);
+    check_encoded_size(r, 67108864);
     r.enter();
     ++r.pos;
     ChatContent v;
@@ -12796,14 +12796,14 @@ inline ChatContent decode_chat_content(Reader& r) {
     ++r.pos;
     --r.depth;
     if ((seen & 33u) != 33u) r.refuse("missing_field");
-    if (const auto n = static_cast<std::uint64_t>(v.messages.size()); n < 1ULL || n > 512ULL) r.refuse("bad_value");
-    if (const auto n = static_cast<std::uint64_t>(v.tools.size()); n > 128ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.messages.size()); n < 1ULL || n > 65536ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.tools.size()); n > 4096ULL) r.refuse("bad_value");
     if (const auto n = static_cast<std::uint64_t>(v.extensions.size()); n > 1048576ULL) r.refuse("bad_value");
     for (const auto& oaEntry : v.extensions) { const auto& oaElement = oaEntry.first;
     if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
     }
     for (const auto& oaEntry : v.extensions) { const auto& oaElement = oaEntry.second;
-    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n > 1048576ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n > 67108864ULL) r.refuse("bad_value");
     }
     if (const auto n = static_cast<std::uint64_t>(v.required_extensions.size()); n > 1048576ULL) r.refuse("bad_value");
     for (const auto& oaElement : v.required_extensions) {
@@ -12817,7 +12817,7 @@ inline ChatContent decode_chat_content(Reader& r) {
 
 inline RequestV3 decode_request_v3(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
-    check_encoded_size(r, 1048576);
+    check_encoded_size(r, 67108864);
     r.enter();
     ++r.pos;
     RequestV3 v;
@@ -23028,7 +23028,7 @@ struct ChatV3Dispatcher:FrameWriter,FrameExchanger{ChatV3&handler;explicit ChatV
 template<class H,class=decltype(static_cast<ChatV3&>(*static_cast<H*>(nullptr)))>explicit ChatV3Dispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
 // This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
 DescribedService describe_service()const{DescribedService s{"abstraction.inference/chat@3",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
-std::string describe_service_definition_hash()const{return "sha256:bdf89faeb759ccccfb869294c76e2372ade6e57944050af67caab167fb039c29";}
+std::string describe_service_definition_hash()const{return "sha256:b1adade7fee4ed5e067727ab8b19bf1a62beb372f70388e56de360019dcd46df";}
 std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
 void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.inference/chat@3")throw DispatchError("unknown_service");
 if(v.method=="GetHistoryWindow"){

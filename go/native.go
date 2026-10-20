@@ -79,6 +79,9 @@ func (nativeChat) run(ctx context.Context, _ *http.Client, host *router.Host, mo
 	}
 	forwarded := nativeChatRequest(req, model, s.op)
 	admission, err := wire.NewChatClient(transport.WithContext(ctx)).Start(forwarded)
+	if reply, refused := requestRefused(err); refused {
+		return reply
+	}
 	if err != nil {
 		return streamBroken(ctx, err)
 	}

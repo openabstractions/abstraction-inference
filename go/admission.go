@@ -46,7 +46,7 @@ func (p *Provider) admitModel(ctx context.Context, host *router.Host, profile, m
 	if host.Wire == router.WireRemote {
 		credential = ""
 	}
-	if refusal, err := p.standing(ctx, authority, host, credential); err != nil {
+	if refusal, err := p.standingAwaited(ctx, authority, host, credential); err != nil {
 		return nil, wire.StartOutcomeUnavailable, "rights:unavailable"
 	} else if refusal != "" {
 		return nil, wire.StartOutcomeNotPermitted, refusal
@@ -96,7 +96,7 @@ func (p *Provider) admitModel(ctx context.Context, host *router.Host, profile, m
 		p.mu.Unlock()
 		p.wakeWatch()
 	}
-	if refusal, err := p.standing(ctx, authority, host, credential); err != nil {
+	if refusal, err := p.standingAwaited(ctx, authority, host, credential); err != nil {
 		return nil, wire.StartOutcomeUnavailable, "rights:unavailable"
 	} else if refusal != "" {
 		return nil, wire.StartOutcomeNotPermitted, refusal
@@ -118,19 +118,25 @@ func (p *Provider) admitHost(ctx context.Context, host *router.Host, profile, mo
 	if p.cfg.Admit == nil {
 		return "", true
 	}
+	ctx, cancel := withinReply(ctx)
+	defer cancel()
+	return p.cfg.Admit(WithAdmissionProfile(ctx, profile), host, model)
+}
+
+// withinReply bounds ctx by the caller's reply deadline less
+// admitReplyMargin, so an admission wait answers while the caller listens.
+func withinReply(ctx context.Context) (context.Context, context.CancelFunc) {
 	deadline, ok := ctx.Deadline()
 	if reply, set := ctx.Value(replyDeadlineKey{}).(time.Time); set && (!ok || reply.Before(deadline)) {
 		deadline, ok = reply, true
 	}
-	if ok {
-		if time.Until(deadline) > admitReplyMargin {
-			deadline = deadline.Add(-admitReplyMargin)
-		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
+	if !ok {
+		return ctx, func() {}
 	}
-	return p.cfg.Admit(WithAdmissionProfile(ctx, profile), host, model)
+	if time.Until(deadline) > admitReplyMargin {
+		deadline = deadline.Add(-admitReplyMargin)
+	}
+	return context.WithDeadline(ctx, deadline)
 }
 
 // StartFailedPrefix begins an admission or routing reason word for a

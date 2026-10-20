@@ -801,7 +801,7 @@ inline void read(Reader& r, Message& v, int depth) {
             seen[1] = true;
             if (type != 5) detail::Reader::fail_at(at, "wrong_type");
             const std::int64_t value = r.zigzag(32);
-            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 1048576LL) detail::Reader::fail_at(at, "bad_value");
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 67108864LL) detail::Reader::fail_at(at, "bad_value");
             v.text_bytes = static_cast<std::int32_t>(value);
             break;
         }
@@ -843,7 +843,7 @@ inline void read(Reader& r, Message& v, int depth) {
             seen[5] = true;
             if (type != 5) detail::Reader::fail_at(at, "wrong_type");
             const std::int64_t value = r.zigzag(32);
-            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 1048576LL) detail::Reader::fail_at(at, "bad_value");
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 67108864LL) detail::Reader::fail_at(at, "bad_value");
             v.reasoning_bytes = static_cast<std::int32_t>(value);
             break;
         }
@@ -916,7 +916,7 @@ inline void read(Reader& r, Tool& v, int depth) {
             seen[1] = true;
             if (type != 5) detail::Reader::fail_at(at, "wrong_type");
             const std::int64_t value = r.zigzag(32);
-            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 1048576LL) detail::Reader::fail_at(at, "bad_value");
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 67108864LL) detail::Reader::fail_at(at, "bad_value");
             v.description_bytes = static_cast<std::int32_t>(value);
             break;
         }
@@ -925,7 +925,7 @@ inline void read(Reader& r, Tool& v, int depth) {
             seen[2] = true;
             if (type != 5) detail::Reader::fail_at(at, "wrong_type");
             const std::int64_t value = r.zigzag(32);
-            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 1048576LL) detail::Reader::fail_at(at, "bad_value");
+            if (static_cast<std::int64_t>(value) < 0LL || static_cast<std::int64_t>(value) > 67108864LL) detail::Reader::fail_at(at, "bad_value");
             v.parameters_bytes = static_cast<std::int32_t>(value);
             break;
         }

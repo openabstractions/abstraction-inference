@@ -60,7 +60,7 @@ func chat3RelayOperationFor(t *testing.T, p *Provider, subject Subject) *operati
 	t.Helper()
 	r := chat3RequestFixture()
 	r.Identity.HistoryEpoch = p.chat3History.window().HistoryEpoch
-	e, owner, _, _, err := p.chat3History.reserveHistory(subject, r.Identity, []byte("body"), p.cfg.Now())
+	e, owner, _, _, err := p.chat3History.reserveHistory(subject, r.Identity, chat3Digest{1}, p.cfg.Now())
 	if err != nil || !owner {
 		t.Fatal("reserve relay identity")
 	}
@@ -217,6 +217,26 @@ func TestChat3NativeRelayKeepsTheRuntimesServedBy(t *testing.T) {
 		if got.ServedBy == nil || got.ServedBy.Server != "engine-check-engine-template" || got.ServedBy.Place != wire.ServedPlaceLocal || got.Outcome != wire.ChatResultOutcomeCompleted {
 			t.Fatalf("the native end named %+v (provider's end named %+v)", got.ServedBy, named)
 		}
+	}
+}
+
+// A host that names what is too large, the whole chat, one tool call or one
+// image, is read unchanged: the caller acts on the reason.
+func TestChat3RelayKeepsASizeReason(t *testing.T) {
+	for reason, outcome := range map[string]wire.ChatStartOutcome{
+		"tool_call:too_large:32768":            wire.ChatStartOutcomeUnsupported,
+		"upstream:context_length_exceeded:0:0": wire.ChatStartOutcomeInvalid,
+		"content:too-large":                    wire.ChatStartOutcomeInvalid,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			f := setup(t, router.WireOpenAICompatible, nil)
+			op := chat3RelayOperation(t, f.provider)
+			relay := &chat3RelayFixture{admission: wire.ChatAdmission{Outcome: outcome, Reason: reason}}
+			result := f.provider.runChat3Relay(context.Background(), op, wire.Request{}, func(context.Context) chat3RelayClient { return relay })
+			if result.Reason != reason || op.chat3.relayEnd == nil || op.chat3.relayEnd.Cause != reason {
+				t.Fatalf("refused start: %+v, end %+v", result, op.chat3.relayEnd)
+			}
+		})
 	}
 }
 

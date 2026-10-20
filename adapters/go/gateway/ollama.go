@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -478,8 +479,8 @@ func ollamaContent(c *wire.ChatContent, in ollamaCommon, model ollamaModel) erro
 }
 
 func jsonObject(raw json.RawMessage) bool {
-	var object map[string]json.RawMessage
-	return json.Unmarshal(raw, &object) == nil
+	// raw is one JSON value already.
+	return bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))
 }
 
 // fromOllamaChat translates an /api/chat request into chat@3, with the images

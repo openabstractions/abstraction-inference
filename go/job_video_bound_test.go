@@ -9,11 +9,11 @@ import (
 	"github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 )
 
-// TestNativeVideoJobStoresClipOverImageBound: a 100 MiB clip, above the
-// 64 MiB image output bound, completes and is committed to the content store
+// TestNativeVideoJobStoresClipOverImageBound: a clip one byte above the
+// 64 MiB image output bound completes and is committed to the content store
 // under the digest the job result names.
 func TestNativeVideoJobStoresClipOverImageBound(t *testing.T) {
-	clip := make([]byte, 100<<20)
+	clip := make([]byte, (64<<20)+1)
 	copy(clip, testWebM)
 	fake := &fakeVideoProvider{result: clip, media: "video/webm"}
 	v := newVideoRuntime(t, serveFakeVideoProvider(t, fake), nil)

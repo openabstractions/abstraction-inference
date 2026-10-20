@@ -152,6 +152,12 @@ func OpenJournal(path string, capacity int, now func() time.Time) (*Journal, err
 	if len(j.lines) > capacity {
 		j.lines = append([]journalLine(nil), j.lines[len(j.lines)-capacity:]...)
 	}
+	// An append that failed, or an unreadable line, leaves a number missing in
+	// the file. Page counts from the newest entry and its readers refuse a page
+	// with a hole, so the entries before one move up to close it.
+	for i := range j.lines {
+		j.lines[i].Sequence = j.next - int64(len(j.lines)-i)
+	}
 	// A torn last line would join the next append; rewrite the retained entries.
 	if len(data) > 0 && data[len(data)-1] != '\n' {
 		if err := j.compact(); err != nil {

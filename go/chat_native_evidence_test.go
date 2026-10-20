@@ -231,7 +231,7 @@ func TestNativeChatSessionCloseCancelsAcrossFirstDispatch(t *testing.T) {
 			request.Identity.HistoryEpoch = p.GetChatHistoryWindow(caller).Window.HistoryEpoch
 			op := newOperation("fixture-chat", caller, host, model, "", p.cfg.RetainedDeltas, time.Now())
 			op.authorizing = true
-			op.chat3 = &chat3Run{request: request, body: []byte("fixture-owned request")}
+			op.chat3 = &chat3Run{request: request, body: chat3Digest{1}}
 			op.chat3.nativeCaller = newNativeChatCaller(nativeChatEvidence{peer: &identity.Peer{}, boundAt: time.Now(), session: session}, caller, func() { op.stop("cancel") })
 			t.Cleanup(op.chat3.nativeCaller.close)
 			_, callerChanged := op.chat3.nativeCaller.read(time.Now)

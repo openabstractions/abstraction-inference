@@ -779,7 +779,7 @@ func (v *Message) decodeCompact(r *compactReader, depth int) error {
 			if err != nil {
 				return err
 			}
-			if int64(n) < 0 || int64(n) > 1048576 {
+			if int64(n) < 0 || int64(n) > 67108864 {
 				return r.failAt(at, "bad_value")
 			}
 			v.TextBytes = int32(n)
@@ -853,7 +853,7 @@ func (v *Message) decodeCompact(r *compactReader, depth int) error {
 			if err != nil {
 				return err
 			}
-			if int64(n) < 0 || int64(n) > 1048576 {
+			if int64(n) < 0 || int64(n) > 67108864 {
 				return r.failAt(at, "bad_value")
 			}
 			v.ReasoningBytes = int32(n)
@@ -956,7 +956,7 @@ func (v *Tool) decodeCompact(r *compactReader, depth int) error {
 			if err != nil {
 				return err
 			}
-			if int64(n) < 0 || int64(n) > 1048576 {
+			if int64(n) < 0 || int64(n) > 67108864 {
 				return r.failAt(at, "bad_value")
 			}
 			v.DescriptionBytes = int32(n)
@@ -972,7 +972,7 @@ func (v *Tool) decodeCompact(r *compactReader, depth int) error {
 			if err != nil {
 				return err
 			}
-			if int64(n) < 0 || int64(n) > 1048576 {
+			if int64(n) < 0 || int64(n) > 67108864 {
 				return r.failAt(at, "bad_value")
 			}
 			v.ParametersBytes = int32(n)

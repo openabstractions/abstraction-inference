@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	router "github.com/openabstractions/abstraction-router/go"
@@ -37,6 +38,11 @@ func (e *testImageEngine) Run(ctx context.Context, _ string, _ wire.ImageRequest
 
 func imageEngineFixture(t *testing.T, engine ImageEngine, decision string, report ...func(error)) (*Provider, *imageStore) {
 	t.Helper()
+	return imageEngineFixtureNow(t, engine, decision, nil, report...)
+}
+
+func imageEngineFixtureNow(t *testing.T, engine ImageEngine, decision string, now func() time.Time, report ...func(error)) (*Provider, *imageStore) {
+	t.Helper()
 	host, err := router.NewImageEngine("fixture-engine", []string{"stability/sdxl"})
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +55,7 @@ func imageEngineFixture(t *testing.T, engine ImageEngine, decision string, repor
 		onError = report[0]
 	}
 	p, err := New(Config{Router: routes, ImageEngine: engine, ImageEngineHost: host, OnError: onError,
-		Decide: func(context.Context, Subject, string, string) (string, error) { return decision, nil },
+		Decide: func(context.Context, Subject, string, string) (string, error) { return decision, nil }, Now: now,
 		Apply: func(context.Context, Subject, string, string, string) (map[string]string, string) {
 			return nil, "applied"
 		},

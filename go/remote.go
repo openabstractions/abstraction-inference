@@ -31,6 +31,31 @@ func remoteRequestReason(err error) string {
 	return "remote:uncertain"
 }
 
+// requestBusyReason is a receiver that holds as many request bytes as it
+// allows. Nothing was dispatched, so a later request may succeed.
+const requestBusyReason = "busy:request_bytes"
+
+// requestRefused is the reply to a Start refused for its size before it was
+// dispatched: too large ends as a context overflow, and a full receiver as
+// busy. A reply that was too large is no such refusal, since the Start ran.
+func requestRefused(err error) (wire.Reply, bool) {
+	var unencoded *wire.Refusal
+	// An encoder refuses at offset zero. A later offset is a place in a reply.
+	if errors.As(err, &unencoded) && unencoded.Word == "encoded_size" && unencoded.Offset == 0 {
+		return overflowed(0, 0), true
+	}
+	if !errors.Is(err, listen.ErrRequestNotSent) || errors.Is(err, listen.ErrRequestUncertain) {
+		return wire.Reply{}, false
+	}
+	switch {
+	case errors.Is(err, listen.ErrFrameTooLarge):
+		return overflowed(0, 0), true
+	case errors.Is(err, listen.ErrRequestBusy):
+		return failed(wire.ReplyOutcomeUnavailable, requestBusyReason), true
+	}
+	return wire.Reply{}, false
+}
+
 const engineStopUnconfirmed = "engine:stop_unconfirmed"
 
 func imageStopUnconfirmed(outcome wire.ReplyOutcome, reason string) bool {
@@ -71,6 +96,9 @@ func (remoteChat) run(ctx context.Context, _ *http.Client, host *router.Host, mo
 	forwarded.Model = model
 	forwarded.Extensions, forwarded.RequiredExtensions = forwardedRemoteExtensions(req.Extensions, req.RequiredExtensions, s.op.subject.Program)
 	admission, err := wire.NewChatClient(transport.WithContext(ctx)).Start(forwarded)
+	if reply, refused := requestRefused(err); refused {
+		return reply
+	}
 	if err != nil {
 		return failed(wire.ReplyOutcomeUnavailable, remoteRequestReason(err))
 	}

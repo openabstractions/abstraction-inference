@@ -2,6 +2,7 @@ package inference
 
 import (
 	"context"
+	"fmt"
 
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
@@ -134,6 +135,7 @@ func (p *Provider) acceptAuthorizingChat(ctx, runCtx context.Context, start *sta
 	}
 	p.chat3History.complete(state.history, a, p.cfg.Now())
 	state.admission, state.accepted, start.accepted = &a, true, true
+	op.releaseRequest = keepRequest(ctx)
 	go p.runAuthorizingChat(runCtx, op, *ownedRequest, wait, adapter, caller, callerChanged)
 	return admission
 }
@@ -217,6 +219,11 @@ func (p *Provider) runAuthorizingChat(ctx context.Context, op *operation, req wi
 			continue
 		}
 		if err != nil || ctx.Err() != nil {
+			if err != nil {
+				p.report(err)
+			} else {
+				p.report(fmt.Errorf("inference: chat on host %s ended rights:unavailable: caller ended (%w)", op.host.Name, ctx.Err()))
+			}
 			return
 		}
 		if !callerCurrent() {
@@ -250,6 +257,8 @@ func (p *Provider) runAuthorizingChat(ctx context.Context, op *operation, req wi
 				wait = nil
 				continue
 			}
+		} else {
+			p.report(fmt.Errorf("inference: chat on host %s ended rights:unavailable: decision %q", op.host.Name, word))
 		}
 		return
 	}
@@ -353,6 +362,14 @@ func (p *Provider) prepareAuthorizingDispatch(ctx context.Context, start *startA
 	if outcome != wire.StartOutcomeAccepted {
 		return observed, outcome, reason, wait
 	}
+	activity, reason := p.reserveModelActivity(op.model, &op.subject)
+	if activity == nil {
+		if reason == "capacity" {
+			return authorizingDispatch{}, wire.StartOutcomeExhausted, reason, nil
+		}
+		return authorizingDispatch{}, wire.StartOutcomeUnavailable, reason, nil
+	}
+	start.activity = activity
 	// Content is authorized for this attempt and the current caller proof.
 	// An interrupted attempt returns without its resolved image bytes.
 	images, outcome, reason := p.prepareChatImages(ctx, op.subject, req, op.host, p.modelCapabilities(op.host, op.model), true)
@@ -363,14 +380,6 @@ func (p *Provider) prepareAuthorizingDispatch(ctx context.Context, start *startA
 	if reason != "" {
 		return observed, outcome, reason, nil
 	}
-	activity, reason := p.reserveModelActivity(op.model, &op.subject)
-	if activity == nil {
-		if reason == "capacity" {
-			return authorizingDispatch{}, wire.StartOutcomeExhausted, reason, nil
-		}
-		return authorizingDispatch{}, wire.StartOutcomeUnavailable, reason, nil
-	}
-	start.activity = activity
 	if outcome, reason := p.currentStartOutcome(ctx); outcome != wire.StartOutcomeAccepted {
 		return authorizingDispatch{}, outcome, reason, nil
 	}
@@ -511,6 +520,7 @@ func (p *Provider) finishAuthorizingChat(start *startAdmission, end wire.Reply) 
 	op := start.op
 	defer p.runs.Done()
 	defer close(op.finished)
+	defer op.dropRequest()
 	defer op.cancel()
 	if start.activity != nil {
 		p.releasePendingStart(op, start.activity)

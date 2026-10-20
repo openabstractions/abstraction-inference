@@ -12,8 +12,8 @@ import (
 
 	cas "github.com/openabstractions/abstraction-cas/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
-	"github.com/openabstractions/abstraction-inference/go/abstraction/inference/speeds"
 	jobwire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/job"
+	"github.com/openabstractions/abstraction-inference/go/abstraction/inference/speeds"
 	"github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	router "github.com/openabstractions/abstraction-router/go"
 )
@@ -173,8 +173,7 @@ func TestSpeedsPictureTimeLeavesOutTheLoad(t *testing.T) {
 	now := time.Now()
 	engine := &loadingImageEngine{testImageEngine: testImageEngine{result: ImageEngineReply{Outcome: wire.ReplyOutcomeCompleted, Images: []ImageOutput{{Data: pngOne, MediaType: "image/png"}}}},
 		advance: func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }}
-	p, _ := imageEngineFixture(t, engine, "permitted")
-	p.cfg.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	p, _ := imageEngineFixtureNow(t, engine, "permitted", func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
 	req := imageEngineRequest()
 	req.Size = "1024x1024"
 	a := p.StartImage(context.Background(), caller, req)

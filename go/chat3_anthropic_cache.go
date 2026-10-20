@@ -18,8 +18,14 @@ type anthropicCacheControls struct {
 	Tools    map[int]json.RawMessage         `json:"tools,omitempty"`
 }
 
+// maxCacheControlsWeight bounds the decoded cache marks of one request.
+const maxCacheControlsWeight = 1 << 20
+
 func readAnthropicCacheControls(raw string) (anthropicCacheControls, bool) {
 	var controls anthropicCacheControls
+	if len(raw) > maxCacheControlsWeight || RequestWeight([]byte(raw)) > maxCacheControlsWeight {
+		return controls, false
+	}
 	if !validAnthropicCacheControl(json.RawMessage(raw)) || !json.Valid([]byte(raw)) {
 		return controls, false
 	}

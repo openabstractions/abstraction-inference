@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/openabstractions/abstraction-identity/listen"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	acceptance "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 )
@@ -39,8 +40,8 @@ func TestChat3RequestOverCapRefusesBeforeTransport(t *testing.T) {
 		size int
 		word string
 	}{
-		{chat3FrameBytes + 1, ""},
-		{chat3FrameBytes, "encoded_size"},
+		{int(listen.MaxRequestFrame) + 1, ""},
+		{int(listen.MaxRequestFrame), "encoded_size"},
 	} {
 		request := chat3RequestFixture()
 		request.Content.Messages[0].Parts[0].Text = strings.Repeat("x", tc.size)
