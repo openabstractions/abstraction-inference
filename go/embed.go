@@ -2,6 +2,7 @@ package inference
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -232,7 +233,7 @@ func embedOpenAI(ctx context.Context, client *http.Client, address, model string
 		} `json:"usage"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, embedReplyBytes)).Decode(&reply); err != nil {
-		return embedFailed(wire.EmbedOutcomeUnavailable, "upstream:malformed")
+		return embedFailed(wire.EmbedOutcomeUnavailable, cmp.Or(readCause(err), "upstream:malformed"))
 	}
 	if len(reply.Data) != len(req.Inputs) {
 		return embedFailed(wire.EmbedOutcomeUnavailable, "upstream:malformed")

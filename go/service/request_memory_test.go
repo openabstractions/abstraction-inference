@@ -28,6 +28,7 @@ const (
 	memoryEndpoint = "OA_TEST_MEMORY_ENDPOINT"
 	memoryCaller   = "OA_TEST_MEMORY_CALLER"
 	memoryHeld     = "every chat is held"
+	memoryStarted  = "every chat is started"
 	answerNow      = "answer now"
 )
 
@@ -157,6 +158,11 @@ func TestLargestChatCaller(t *testing.T) {
 		}
 		ids = append(ids, a.Request)
 	}
+	// The chat over the share goes once the host holds every chat.
+	fmt.Println(memoryStarted)
+	if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+		t.Fatalf("waiting for the host: %v", err)
+	}
 	if _, err := s.chat.Start(t.Context(), s.request("over", longTexts(4, 12*mib)...)); !errors.Is(err, listen.ErrRequestBusy) {
 		t.Fatalf("over the share: %v", err)
 	}
@@ -168,8 +174,9 @@ func TestLargestChatCaller(t *testing.T) {
 	}
 }
 
-// TestLargestChatMemory measures the endpoint's heap above its baseline while
-// other programs send it the largest chats it counts.
+// TestLargestChatMemory measures the endpoint's live heap above its baseline
+// while other programs send it the largest chats it counts. Each sample
+// collects first, so garbage not yet collected is not counted.
 func TestLargestChatMemory(t *testing.T) {
 	if testing.Short() {
 		t.Skip("sends hundreds of MiB")
@@ -201,11 +208,15 @@ func TestLargestChatMemory(t *testing.T) {
 				t.Skip("another process cannot name the fixture")
 			}
 			open := make(chan struct{})
+			arrived := make(chan struct{}, 64)
 			s.answers(func(w http.ResponseWriter, r *http.Request) {
 				body := bufio.NewReader(r.Body)
 				//unchecked: a short body is all there is to look at
 				head, _ := body.Peek(1024)
 				now := bytes.Contains(head, []byte(answerNow))
+				if !now {
+					arrived <- struct{}{}
+				}
 				io.Copy(io.Discard, body)
 				if !now {
 					select {
@@ -216,6 +227,7 @@ func TestLargestChatMemory(t *testing.T) {
 				}
 				sendText(w, "ok")
 			})
+			var held io.WriteCloser
 			run := func(program, caller string) (*exec.Cmd, *bufio.Reader, *bytes.Buffer) {
 				cmd := exec.CommandContext(t.Context(), program, "-test.run=^TestLargestChatCaller$")
 				cmd.Env = append(os.Environ(), memoryEndpoint+"="+s.transport.Endpoint, memoryCaller+"="+caller)
@@ -223,6 +235,9 @@ func TestLargestChatMemory(t *testing.T) {
 				cmd.Stderr = &said
 				out, err := cmd.StdoutPipe()
 				if err != nil {
+					t.Fatal(err)
+				}
+				if held, err = cmd.StdinPipe(); err != nil {
 					t.Fatal(err)
 				}
 				if err := cmd.Start(); err != nil {
@@ -247,8 +262,9 @@ func TestLargestChatMemory(t *testing.T) {
 				tick := time.NewTicker(5 * time.Millisecond)
 				defer tick.Stop()
 				for {
+					runtime.GC()
 					runtime.ReadMemStats(&seen)
-					peak = max(peak, seen.HeapInuse)
+					peak = max(peak, seen.HeapAlloc)
 					select {
 					case <-stop:
 						return
@@ -261,6 +277,18 @@ func TestLargestChatMemory(t *testing.T) {
 			if c.posts > 0 {
 				for {
 					line, err := out.ReadString('\n')
+					if strings.TrimSpace(line) == memoryStarted {
+						for range c.posts {
+							select {
+							case <-arrived:
+							case <-t.Context().Done():
+								t.Fatal("the host never held every chat")
+							}
+						}
+						if _, err := io.WriteString(held, "go\n"); err != nil {
+							t.Fatal(err)
+						}
+					}
 					if strings.TrimSpace(line) == memoryHeld {
 						finish(run(other, "another program"))
 						c.posts++
@@ -277,10 +305,10 @@ func TestLargestChatMemory(t *testing.T) {
 			close(stop)
 			<-stopped
 			if got := s.posts.Load() - posts; got != c.posts {
-				t.Errorf("%d chats reached the host, want %d", got, c.posts)
+				t.Errorf("%d chats reached the host, want %d\n%s", got, c.posts, said)
 			}
-			used := (peak - base.HeapInuse) / mib
-			t.Logf("MEMORY %s: peak %d MiB above %d MiB", c.caller, used, base.HeapInuse/mib)
+			used := (peak - base.HeapAlloc) / mib
+			t.Logf("MEMORY %s: live peak %d MiB above %d MiB", c.caller, used, base.HeapAlloc/mib)
 			if used > c.most {
 				t.Errorf("peak %d MiB above the baseline, at most %d", used, c.most)
 			}

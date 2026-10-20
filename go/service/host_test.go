@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,6 +241,9 @@ func serve(t *testing.T, hold bool) (*served, *[]string, *sync.Mutex) {
 	recorded := make(chan struct{}, 8)
 	p, err := inference.New(inference.Config{Router: r,
 		Decide: func(_ context.Context, s inference.Subject, action, resource string) (string, error) {
+			if hold := decideHold.Load(); hold != nil {
+				(*hold)()
+			}
 			if strings.EqualFold(s.Program, program) && action == inference.ActionComplete && resource == "host:openrouter" {
 				return "permitted", nil
 			}
@@ -847,51 +851,92 @@ func endedIdle(records []inference.Record, operation string) bool {
 }
 
 func TestNativeHostBoundsConcurrentConnectionsAndRecovers(t *testing.T) {
-	skipOverXPC(t, "it holds connections open with a partial frame header, and an XPC connection carries whole messages")
+	// A connection still sending its request holds no place; what bounds
+	// one caller's many half-sent requests is its charge for unread
+	// connections, which the branch 091/declared-waits brings.
 	s, _, _ := serve(t, false)
-	connections := make([]io.Closer, 0, 64)
-	defer func() {
-		for _, connection := range connections {
-			connection.Close()
-		}
-	}()
-	for i := 0; i < 64; i++ {
-		connection, err := listen.Dial(s.endpoint)
-		if err != nil {
-			t.Fatalf("occupy slot %d: %v", i, err)
-		}
-		connections = append(connections, connection)
-		// Session admission waits for the first header byte. A plain frame
-		// header then occupies a Host call slot while its body is missing.
-		if _, err := connection.Write([]byte{0}); err != nil {
-			t.Fatalf("start held call %d: %v", i, err)
-		}
-	}
-	deadline := time.Now().Add(eventWait(t))
-	for len(s.host.slots) != cap(s.host.slots) {
-		if time.Now().After(deadline) {
-			t.Fatalf("held calls occupy %d of %d slots", len(s.host.slots), cap(s.host.slots))
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	if _, err := s.client.Start(request()); err == nil {
-		t.Fatal("connection above the 64-slot bound was served")
-	}
-	for _, connection := range connections {
-		connection.Close()
-	}
-	deadline = time.Now().Add(eventWait(t))
-	for {
-		admission, err := s.client.Start(request())
-		if err == nil {
-			if admission.Outcome != wire.StartOutcomeAccepted {
-				t.Fatalf("recovered admission %+v", admission)
-			}
+	entered, free := make(chan struct{}, 128), make(chan struct{}, 128)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	release := func() { stopOnce.Do(func() { close(stop) }) }
+	defer release()
+	// Once a place frees, decisions pass: one call takes several.
+	var passing atomic.Bool
+	hold := func() {
+		if passing.Load() {
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("listener did not recover after releasing slots: %v", err)
+		entered <- struct{}{}
+		select {
+		case <-free:
+		case <-stop:
 		}
-		time.Sleep(20 * time.Millisecond)
+	}
+	decideHold.Store(&hold)
+	defer decideHold.Store(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), eventWait(t))
+	defer cancel()
+	enter := func(what string) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatalf("%s was not dispatched", what)
+		}
+	}
+	// Each call on a connection of its own, so 65 calls reach the host at once.
+	ended := make(chan error, 128)
+	call := func() {
+		go func() {
+			transport := listen.FrameClient{Endpoint: s.endpoint, Server: fixtureServer(s.endpoint),
+				Dialer: func(context.Context, string) (net.Conn, error) { return listen.Dial(s.endpoint) }}.WithDefaults(35*time.Second, MaxFrameBytes)
+			_, err := wire.NewChatClient(transport).Start(request())
+			ended <- err
+		}()
+	}
+	places := cap(s.host.slots)
+	for range places {
+		call()
+	}
+	for i := range places {
+		enter(fmt.Sprintf("call %d of %d", i+1, places))
+	}
+	call()
+	// The next call is whole and waits in the line: it is dispatched when a
+	// place frees, and not before.
+	select {
+	case <-entered:
+		t.Fatalf("a call past the %d places was dispatched while all were held", places)
+	case err := <-ended:
+		t.Fatalf("a call ended before a place freed: %v", err)
+	default:
+	}
+	passing.Store(true)
+	free <- struct{}{}
+	// The freed call and the one that waited in the line both run to their end.
+	for i := range 2 {
+		select {
+		case err := <-ended:
+			if err != nil {
+				t.Fatalf("call %d after a place freed: %v", i, err)
+			}
+		case <-ctx.Done():
+			t.Fatal("the call that waited in the line did not run after a place freed")
+		}
+	}
+	// Closing the host ends the running calls and the one still waiting.
+	call()
+	s.host.Close()
+	release()
+	for i := range places {
+		select {
+		case <-ended:
+		case <-ctx.Done():
+			t.Fatalf("%d of %d calls ended when the host closed", i, places)
+		}
 	}
 }
+
+// decideHold, when set, runs inside every rights decision of the host serve
+// starts, so a test can hold calls while they hold their places.
+var decideHold atomic.Pointer[func()]

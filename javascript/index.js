@@ -5,7 +5,6 @@
 // typed deltas; leaving a for-await loop early cancels the operation. start()
 // is never retried.
 import {ChatClient, ChatV2Client, DeltaKind, PageOutcome, ReplyOutcome, Role, StartOutcome, StopReason} from './js/abstraction/inference/api/index.mjs';
-import {ipcDefaultCallBudgetMs} from './js/abstraction/ipc/constants/index.mjs';
 import {ChatV3Client, ChatEventKind, ChatPartKind, ChatResultOutcome, FinishReason} from './js/abstraction/inference/api/index.mjs';
 export {ChatV3Client, ChatEventKind, ChatPartKind, ChatStartOutcome, ChatResultOutcome,
   ChatHistoryOutcome, ChatProgressPhase, FinishReason, SealOmission, ServedPlace,
@@ -71,8 +70,9 @@ function requireV3(ok, field) { if (!ok) throw new Error(`inconsistent chat@3 ${
 /** Explicit Start and resumable observation. Calls never retry or implicitly cancel. */
 export class ChatV3 {
   constructor(transport) { this.transport = transport; }
-  #client(waitMs = 0n) {
-    return new ChatV3Client(this.transport.withCallDeadline(performance.now() + ipcDefaultCallBudgetMs + Number(waitMs)));
+  // The caller's limit, if any, bounds each call; the library adds none (IPC-D1).
+  #client() {
+    return new ChatV3Client(this.transport);
   }
   start(request) { return this.#client().start(request); }
   cancel(request) { return this.#client().cancel(request); }
@@ -122,8 +122,6 @@ export {
 export const pageDeltas = 256n;
 export const pageBytes = 65536n;
 export const pageWaitMs = 25000n;
-// A call that waits gets the transport's call budget on top of its wait (IPC-D1).
-const callMarginMs = ipcDefaultCallBudgetMs;
 
 /** A reply whose outcome and fields contradict the contract. */
 export class InconsistentReply extends Error {
@@ -182,10 +180,11 @@ export class Chat {
   #binding;
   #Client;
   constructor(binding, Client = ChatClient) { this.#binding = binding; this.#Client = Client; }
+  // The caller's limit, if any, bounds each call; the library adds none (IPC-D1).
+  // A cancellation given to one call ends that call.
   #client(waitMs = 0n, cancellation = undefined) {
-    const deadline = performance.now() + callMarginMs + Number(waitMs);
-    const binding = cancellation === undefined ? this.#binding.withCallDeadline(deadline)
-      : this.#binding.withWaiting({deadline, cancellation});
+    const binding = cancellation === undefined ? this.#binding
+      : this.#binding.withWaiting({deadline: this.#binding.waiting?.deadline ?? null, cancellation});
     return new this.#Client(binding);
   }
   async start(request) {

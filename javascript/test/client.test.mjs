@@ -165,7 +165,7 @@ test('caller guarantees use the generated additive method once and never retry u
   }
 });
 
-test('stream cleanup cancels with a fresh bounded wait after caller abort', async () => {
+test('stream cleanup cancels without the aborted signal and adds no limit of its own', async () => {
   const abort = new AbortController();
   const state = {};
   const binding = new ScriptedBinding(state, {cancellation: abort.signal});
@@ -176,20 +176,20 @@ test('stream cleanup cancels with a fresh bounded wait after caller abort', asyn
   assert.equal((await iterator.next()).value.part.text, 'first');
   abort.abort();
   await iterator.return();
+  // RULING-2026-12-22-call-budget.md decision 3: the cleanup Cancel ends at
+  // its reply or the connection's close.
   assert.equal(state.cancelWaiting.cancellation, null);
-  assert.ok(Number.isFinite(state.cancelWaiting.deadline));
-  assert.ok(state.cancelWaiting.deadline > performance.now());
-  assert.ok(state.cancelWaiting.deadline <= performance.now() + 5000);
+  assert.equal(state.cancelWaiting.deadline, null);
 });
 
-test('ordinary inference calls forward their limit to the shared bounded-call owner', async () => {
+test('ordinary inference calls add no limit of their own', async () => {
   const state = {};
   const chat = new Chat(new ScriptedBinding(state, {}));
   await chat.start({model: 'fixture', messages: [], tools: [], options: null,
     extensions: {}, requiredExtensions: [], guarantees: [], credential: ''});
   await chat.observe('op', 0n, 1n, 1024n, 25000n);
   await chat.cancel('op');
-  assert.equal(state.boundedCalls, 3);
+  assert.equal(state.boundedCalls, undefined);
 });
 
 test('chat@2 resolves the generated client and exposes its single accepted admission', async () => {
@@ -247,7 +247,7 @@ test('chat@2 partial output followed by an observe error keeps one admission and
 // RULINGS-2026-11-24-generated-only-2.md, 1: resolveInferenceChat returns the
 // Chat, whose observe bounds each call by the call budget plus its wait; a
 // 30 s wait gets more than 35 s, a call that does not wait 5 s.
-test('resolveInferenceChat returns a Chat whose observe call covers its wait', async () => {
+test('resolveInferenceChat returns a Chat whose observe calls carry no limit of their own', async () => {
   const deadlines = [];
   const binding = {
     withCallDeadline(deadline) { deadlines.push(deadline - performance.now()); return this; },
@@ -264,6 +264,5 @@ test('resolveInferenceChat returns a Chat whose observe call covers its wait', a
   assert.ok(chat instanceof Chat);
   await chat.observe('operation', 0n, 1n, 1024n, 30000n).catch(() => undefined);
   await chat.observe('operation', 0n, 1n, 1024n, 0n).catch(() => undefined);
-  assert.ok(deadlines[0] > 34900 && deadlines[0] <= 35000, String(deadlines[0]));
-  assert.ok(deadlines[1] > 4900 && deadlines[1] <= 5000, String(deadlines[1]));
+  assert.deepEqual(deadlines, []);
 });

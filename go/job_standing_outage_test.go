@@ -26,6 +26,9 @@ type standingJob struct {
 	root    string
 	binding acceptanceprovider.Binding
 	outage  atomic.Bool
+	// outageAtRenewal turns the outage on at the next lease renewal, which
+	// is decided only for a held lease.
+	outageAtRenewal atomic.Bool
 	// unansweredRenewals counts the lease renewals decided while the outage
 	// was on.
 	unansweredRenewals atomic.Int64
@@ -49,8 +52,12 @@ func newStandingJob(t *testing.T, ttl time.Duration) *standingJob {
 	}
 	j.p = p
 	p.SetStanding(func(ctx context.Context, _ acceptanceprovider.AuthenticatedSubject, _ string) (string, error) {
+		renewal := acceptanceprovider.StandingCallOf(ctx) == acceptanceprovider.StandingRenew
+		if renewal && j.outageAtRenewal.CompareAndSwap(true, false) {
+			j.outage.Store(true)
+		}
 		if j.outage.Load() {
-			if acceptanceprovider.StandingCallOf(ctx) == acceptanceprovider.StandingRenew {
+			if renewal {
 				j.unansweredRenewals.Add(1)
 			}
 			return "", errors.New("rights unavailable")
@@ -143,15 +150,16 @@ func TestInferenceJobInitialClaimUsesKeeperLeaseDuration(t *testing.T) {
 // decision answers again.
 func TestAShortStandingOutageEndsNoInferenceJob(t *testing.T) {
 	j := newStandingJob(t, 600*time.Millisecond)
-	before := j.epoch(t)
-	j.outage.Store(true)
-	// The outage ends once one lease renewal met it, which is within the
-	// lease's lifetime.
+	// The outage starts at a renewal of a held lease, whatever became of
+	// the lease during setup, and ends once that renewal met it, which is
+	// within the lease's lifetime.
+	j.outageAtRenewal.Store(true)
 	for deadline := time.Now().Add(testWait(t)); j.unansweredRenewals.Load() == 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("no lease renewal was decided during the outage")
 		}
 	}
+	before := j.epoch(t)
 	j.outage.Store(false)
 	j.waitPolls(t, 3)
 	// A lost lease is claimed again under a new epoch before polling resumes.

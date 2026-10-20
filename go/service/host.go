@@ -392,7 +392,7 @@ func (h *Host) Serve(ctx context.Context) error {
 			defer release()
 			defer conn.Close()
 			accepted := time.Now()
-			callCtx, cancel := context.WithTimeout(h.ctx, callBudget)
+			callCtx, cancel := context.WithCancel(h.ctx)
 			defer cancel()
 			call, err := listen.ReceiveFramed(callCtx, conn, listen.Program, MaxFrameBytes)
 			if call != nil {
@@ -402,9 +402,9 @@ func (h *Host) Serve(ctx context.Context) error {
 				err = call.Weigh(inference.RequestWeight(call.Frame))
 			}
 			if err == nil {
-				// Handlers run until the caller's timeout_ms when the frame
-				// carries one, within this endpoint's own callBudget.
-				handlerCtx, done, replyBy := callerContext(callCtx, call.Frame, accepted)
+				// Handlers run until the caller closes or its timeout_ms runs
+				// out, or the host stops.
+				handlerCtx, done, replyBy := callerContext(call.WaitContext(), call.Frame, accepted)
 				defer done()
 				// Every handler's decisions carry the peer the call bound,
 				// so a decision about its subject can tell which process

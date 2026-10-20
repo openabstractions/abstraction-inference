@@ -128,6 +128,53 @@ jobs:
             echo 'No tests exist in this module; this result proves compilation only.' >> "$GITHUB_STEP_SUMMARY"
           fi
 
+  small-modules:
+    # Every published module gets a public run: the nested modules of the
+    # repositories sharing this workflow, each with its own sibling workspace.
+    if: github.event.repository.name == 'abstraction-identity' || github.event.repository.name == 'abstraction-rights'
+    name: Go small modules (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - name: locate public module
+        id: module
+        run: |
+          if [ -f go.mod ]; then dir=.; elif [ -f go/go.mod ]; then dir=go
+          else echo 'FAIL no public Go module'; exit 1; fi
+          printf 'dir=%s\n' "$dir" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: ${{ steps.module.outputs.dir }}/go.mod
+          cache: false
+      - name: select verified Windows Go SDK and smoke duplex pipes
+        if: runner.os == 'Windows'
+        run: python3 tools/windows_go_sdk.py --cache-dir "$RUNNER_TEMP/windows-go-sdk" --github-env --smoke-dir "$RUNNER_TEMP/windows-go-smoke" > windows-go-sdk-proof.json
+      - name: build and test
+        run: |
+          status=0
+          # A folder without a go.mod belongs to the other repository.
+          for module in probe go/abstraction/rights/refusal; do
+            [ -f "$module/go.mod" ] || continue
+            echo "::group::$module"
+            # The workflow step's sibling workspace for this module (GOWORK on a nightly ref).
+            env_file="$RUNNER_TEMP/small-module.env"
+            : > "$env_file"
+            GITHUB_ENV="$env_file" python3 tools/nightly_workspace.py --github "$module"
+            work=$(sed -n 's/^GOWORK=//p' "$env_file")
+            if ! (cd "$module" && export GOWORK="${work:-off}" &&
+                  go build -mod=readonly ./... && go test -mod=readonly -count=1 -timeout=5m ./...); then
+              status=1
+              printf '%s: %s FAILED (build or Go tests)\n' "$RUNNER_OS" "$module" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+
   inference-adapters:
     if: github.event.repository.name == 'abstraction-inference'
     name: Inference provider adapters (${{ matrix.os }})

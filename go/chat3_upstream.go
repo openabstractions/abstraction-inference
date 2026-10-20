@@ -1,6 +1,7 @@
 package inference
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -387,7 +388,7 @@ func runChat3OpenAI(ctx context.Context, client *http.Client, host *router.Host,
 		return r
 	}
 	if err != nil || (!done && !finished) {
-		r.Cause, r.Err = "upstream:stream", err
+		r.Cause, r.Err = cmp.Or(readCause(err), "upstream:stream"), err
 		return r
 	}
 	for _, b := range order {
@@ -623,7 +624,7 @@ func runChat3Anthropic(ctx context.Context, client *http.Client, host *router.Ho
 		return true
 	})
 	if r.Cause == "" && r.Err == nil && (err != nil || !stopped) {
-		r.Cause, r.Err = "upstream:stream", err
+		r.Cause, r.Err = cmp.Or(readCause(err), "upstream:stream"), err
 	}
 	return r
 }

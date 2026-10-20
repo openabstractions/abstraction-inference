@@ -3,6 +3,7 @@ package inference
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -243,7 +244,18 @@ func streamBroken(ctx context.Context, err error) wire.Reply {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return failed(wire.ReplyOutcomeCancelled, "caller")
 	}
-	return failed(wire.ReplyOutcomeUnavailable, "upstream:stream")
+	return failed(wire.ReplyOutcomeUnavailable, cmp.Or(readCause(err), "upstream:stream"))
+}
+
+// readCause is the detail word an upstream body's read error names itself,
+// such as a model host's part:proof_failed (storage STO-L10); "" for any
+// other error.
+func readCause(err error) string {
+	var named interface{ ReadCause() string }
+	if errors.As(err, &named) {
+		return named.ReadCause()
+	}
+	return ""
 }
 
 // micros counts currency in millionths, rounded up. It accepts a bounded JSON

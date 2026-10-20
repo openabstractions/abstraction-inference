@@ -109,14 +109,14 @@ public:
  Chat with_cancellation(ipc::CancellationToken token)const{auto copy=*this;copy.cancellation_=std::move(token);return copy;}
  Chat with_deadline(std::optional<ipc::Deadline> deadline)const{auto copy=*this;copy.deadline_=deadline;return copy;}
  api::Admission start(const api::Request& request)const{
-  auto transport=this->transport(kMarginMs);api::ChatClient<ipc::FrameTransport> client(transport);auto a=client.start(request);
+  auto transport=this->transport();api::ChatClient<ipc::FrameTransport> client(transport);auto a=client.start(request);
   const bool accepted=a.outcome==api::StartOutcome::Accepted;
   detail::require(accepted==!a.operation.empty(),"inconsistent admission");return a;
  }
- // The call's budget is the transport margin plus wait_ms.
+ // The caller's deadline, if any, bounds the call; the library adds none (IPC-D1).
  api::DeltaPage observe(const std::string& operation,std::int64_t cursor,std::int64_t max_deltas,std::int64_t max_bytes,std::int64_t wait_ms)const{
   if(max_deltas<1||max_deltas>256||max_bytes<1||max_bytes>65536||wait_ms<0||wait_ms>30000)throw api::ServiceError("invalid_request","max_deltas 1..256, max_bytes 1..65536, wait_ms 0..30000");
-  auto transport=this->transport(kMarginMs+static_cast<std::uint32_t>(wait_ms));api::ChatClient<ipc::FrameTransport> client(transport);
+  auto transport=this->transport();api::ChatClient<ipc::FrameTransport> client(transport);
   auto page=client.observe(operation,cursor,max_deltas,max_bytes,wait_ms);
   if(page.outcome==api::PageOutcome::Page){
    bool ok=static_cast<std::int64_t>(page.deltas.size())<=max_deltas&&page.next==cursor+static_cast<std::int64_t>(page.deltas.size());
@@ -127,7 +127,7 @@ public:
   return page;
  }
  api::Cancellation cancel(const std::string& operation)const{
-  auto transport=this->transport(kMarginMs);api::ChatClient<ipc::FrameTransport> client(transport);return client.cancel(operation);
+  auto transport=this->transport();api::ChatClient<ipc::FrameTransport> client(transport);return client.cancel(operation);
  }
  // Calls on_delta for each delta in sequence until the end delta, which
  // carries the reply. A start refusal is one end delta carrying that outcome.
@@ -157,9 +157,8 @@ public:
   auto reply=fold.reply();detail::require(reply.has_value(),"stream ended without an end delta");return *reply;
  }
 private:
- static constexpr std::uint32_t kMarginMs=ipc::kDefaultCallBudgetMs;
- ipc::FrameTransport transport(std::uint32_t timeout_ms)const{
-  auto result=ipc::FrameTransport(endpoint_,timeout_ms,ipc::kDefaultMaxFrame).with_server_expectation(server_).with_cancellation(cancellation_);
+ ipc::FrameTransport transport()const{
+  auto result=ipc::FrameTransport(endpoint_,ipc::kNoCallLimit,ipc::kDefaultMaxFrame).with_server_expectation(server_).with_cancellation(cancellation_);
   return deadline_?result.with_call_deadline(*deadline_):result;
  }
  static api::Reply refused(const api::Admission& admission){

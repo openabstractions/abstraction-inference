@@ -6,6 +6,8 @@ const ipcE2InternalHTTPStatus = 500
 
 func ipcE2HTTPStatus(word string) (int, bool) {
 	switch word {
+	case "caller_refused":
+		return 401, true
 	case "caller_unavailable":
 		return 401, true
 	case "conflict":
@@ -26,6 +28,8 @@ func ipcE2HTTPStatus(word string) (int, bool) {
 		return 500, true
 	case "invalid":
 		return 400, true
+	case "invalid_request":
+		return 400, true
 	case "invalid_result":
 		return 500, true
 	case "needs_person":
@@ -41,6 +45,8 @@ func ipcE2HTTPStatus(word string) (int, bool) {
 	case "unknown_action":
 		return 400, true
 	case "unknown_method":
+		return 501, true
+	case "unknown_operation":
 		return 501, true
 	case "unknown_service":
 		return 501, true
